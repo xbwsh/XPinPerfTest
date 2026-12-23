@@ -1,0 +1,941 @@
+import Foundation
+
+@main @MainActor
+struct Regression {
+    struct Failed: Error, CustomStringConvertible {
+        let description: String
+        init(_ description: String) { self.description = description }
+    }
+
+    static func require(_ value: Bool, _ message: String) throws {
+        if !value { throw Failed(message) }
+    }
+
+    static func main() async {
+        do {
+            let work = URL(fileURLWithPath: CommandLine.arguments[1])
+            let mock = ADB(executable: work.appendingPathComponent("adb"))
+            let ios = IOSBridge(python: URL(fileURLWithPath: CommandLine.arguments[2]),
+                                script: work.appendingPathComponent("bridge.py"))
+            try readings()
+            try edits(work)
+            try selectionLabels()
+            try chartGaps()
+            try hoverReadings()
+            try chartScalesAndViewport()
+            try liveMetricIndex()
+            try threeRounds()
+            try await connections(mock, ios, work)
+            try await wirelessControls(mock, ios, work)
+            try await groupDisconnect(mock, ios, work)
+            try await wirelessOwnership(mock, work)
+            try await appleDisconnect(ios, work)
+            try harmonyReadings()
+            try bundledHDC(work)
+            try await harmonyFrameLookup(work)
+            try await harmonyConnections(mock, ios, work)
+            try await harmonyWireless(work)
+            try await harmonyShutdown(work)
+            try configurationLookup(work)
+            try releases()
+            try await rollback(work)
+            print("Swift regression checks passed.")
+        } catch {
+            print("FAILED: \(error)")
+            exit(1)
+        }
+    }
+
+    static func readings() throws {
+        var window = FrameWindow()
+        let first = (1...120).map { Int64($0) * 16_666_667 } + [2_300_000_040]
+        try require(window.add(first, layer: "A").isEmpty, "pre-session frames")
+        let original = window.segment
+        var now = first.last!
+        var tracked = SlowFrames()
+        for i in 1...100 {
+            let durations = window.add([now, now + 16_666_667], layer: "A")
+            now += 16_666_667
+            try require(durations == [16_666_667], "wrong interval batch")
+            for duration in durations { tracked.add(duration) }
+            if i == 99 { try require(tracked.lowFPS == nil, "too few intervals") }
+        }
+        try require(abs((tracked.lowFPS ?? 0) - 60) < 0.001, "steady 60 Hz")
+        try require(window.add([now, now + 4_000_000_000], layer: "A").isEmpty, "long pause")
+        try require(window.add(first, layer: "B").isEmpty && window.segment != original, "new layer baseline")
+        let second = window.segment
+        window.reset()
+        try require(window.add(first, layer: "B").isEmpty && window.segment != second, "reset baseline")
+        var slow = SlowFrames()
+        var values: [Int64] = []
+        for i in 1...5_001 {
+            let ns = Int64((i * 107) % 991) * 10_000 + 8_000_000
+            values.append(ns)
+            slow.add(ns)
+            if i >= 100 && (i % 100 == 0 || i % 100 == 1) {
+                let k = (i + 99) / 100
+                let reference = Double(k) * 1e9 / Double(values.sorted(by: >).prefix(k).reduce(0, +))
+                try require(slow.lowFPS == reference, "incremental 1% Low at \(i)")
+            }
+        }
+        var units = BatteryUnits()
+        func watts(_ raw: Int, _ status: Int = 3) -> Double {
+            Sampler.batteryReading("voltage: 4000\nstatus: \(status)\nXPIN_CURRENT=\(raw)", units: &units).value ?? -1
+        }
+        try require(abs(watts(-10000) - watts(-10001)) < 0.00001 && watts(-10000) == 0.04, "µA boundary")
+        try require(watts(-500000) == 2 && watts(-500000, 2) == -1, "charge state")
+        try require(units.convert(-2100, from: .service) == -2.1, "vendor mA")
+        try require(units.convert(-10001, from: .service) == -10.001, "stable per-source unit")
+        try require(units.convert(-500000, from: .service) == -0.5 &&
+                    units.convert(-2100, from: .service) == -0.0021, "idle first reading pinned the wrong unit")
+        try require(units.convert(-10000, from: .dump) == nil, "ambiguous first reading")
+        let low = Reading(value: 48, detail: "")
+        let missing = Reading(detail: "")
+        let firstSample = Sample(id: 0, seconds: 0, fps: low, fpsRevision: 0, cpu: missing, lowFPS: low)
+        let newSegment = Sample(id: 1, seconds: 1, fps: missing, fpsRevision: 1, cpu: missing)
+        try require(RecordingSummary(samples: [firstSample, newSegment]).lowFPS == nil, "no cross-segment carry")
+        print("PASS: baselines, incremental statistics, power units, segment boundaries")
+    }
+
+    static func selectionLabels() throws {
+        let reading = Reading(value: 60, detail: "")
+        let samples = (0...552).map { index in
+            Sample(id: index, seconds: Double(index) * 680 / 552, fps: reading, fpsRevision: 0, cpu: reading)
+        }
+        let selected = samples.chartSelection(from: 277.9, to: 104.4)
+        try require(selected == samples.chartSelection(from: 104.4, to: 277.9), "backwards selection")
+        try require(selected == samples[85].seconds...samples[225].seconds &&
+                    samples.samples(in: selected).count == 141, "markers must match the selected samples")
+        try require(samples.chartSelection(from: 0.1, to: 0.9) == 0.1...0.9, "empty gap selected a neighbor")
+        let single = samples.chartSelection(from: 1, to: 2)
+        try require(single.lowerBound == samples[1].seconds && single.lowerBound == single.upperBound, "single point")
+
+        func axis(_ range: ClosedRange<Double>?, width: CGFloat = 300, end: Double = 680) throws -> [ChartTimeLabel] {
+            let labels = ChartTimeLabel.layout(width: width, duration: end,
+                                               ticks: [0, 300, 600, 900], selection: range) {
+                CGFloat($0 / max(end, 1)) * width
+            }.sorted { $0.center < $1.center }
+            let total = elapsedTimeText(end)
+            guard let last = labels.last else { throw Failed("missing duration") }
+            try require(last.text.hasSuffix(total) && last.kind != .tick &&
+                        abs(last.center + last.width / 2 - width) < 0.001, "duration not at right edge")
+            try require(labels.filter { $0.text.hasSuffix(total) }.count == 1, "repeated end timestamp")
+            for label in labels {
+                try require(label.center >= label.width / 2 && label.center + label.width / 2 <= width,
+                            "time label outside plot")
+            }
+            for (left, right) in zip(labels, labels.dropFirst()) {
+                try require(left.center + left.width / 2 < right.center - right.width / 2, "overlapping times")
+            }
+            return labels
+        }
+        func badges(_ range: ClosedRange<Double>, width: CGFloat = 300, end: Double = 680) throws -> [String] {
+            try axis(range, width: width, end: end).filter { $0.kind == .selection }.map(\.text)
+        }
+        try require(try axis(nil, width: 1_360, end: 756).map(\.text) == ["00:00", "05:00", "10:00", "12:36"],
+                    "non-tick duration")
+        try require(try axis(nil, end: 0).map(\.text) == ["00:00"], "empty chart showed a fabricated second")
+        try require(try axis(nil, end: 600).map(\.text) == ["00:00", "05:00", "10:00"], "exact final tick")
+        try require(try axis(nil, end: 601).map(\.text) == ["00:00", "05:00", "10:01"], "tick too near end")
+        try require(try axis(750...755, width: 260, end: 756).map(\.text).suffix(2) == ["12:30–12:35", "12:36"],
+                    "near-end selection hid duration")
+        try require(try axis(750...755.9, width: 260, end: 756).last?.text == "12:30–12:36",
+                    "selection and duration sharing a rounded second")
+        try require(try badges(selected) == ["01:45", "04:37"], "selected times")
+        try require(try badges(0...680) == ["00:00", "11:20"], "full range")
+        try require(try badges(single) == ["00:01"], "duplicate single marker")
+        try require(try badges(0...2) == ["00:00–00:02"], "short selection at left edge")
+        try require(try badges(17_995...18_000, end: 18_000) == ["4:59:55–5:00:00"], "long time at right edge")
+        try require(try badges(17_995...17_999, width: 250, end: 18_000) == ["4:59:55–4:59:59"],
+                    "long times colliding with duration")
+        try require(try badges(0...3_600, width: 1_600, end: 3_600) == ["00:00", "1:00:00"], "hour boundary")
+        print("PASS: right-aligned recording duration, selected sample times, reverse drag and tick collisions")
+    }
+
+    static func hoverReadings() throws {
+        func sample(_ id: Int, _ time: Double, fps: Double? = 120) -> Sample {
+            Sample(id: id, seconds: time, fps: Reading(value: fps, detail: ""), fpsRevision: 0,
+                   cpu: Reading(value: Double(id % 100), detail: ""),
+                   power: Reading(value: 4.325, detail: ""))
+        }
+        var timeline = RecordingTimeline()
+        try require(timeline.visible.hoverSample(at: 0, in: 0...0) == nil, "empty chart returned a reading")
+        timeline.append(sample(0, 0))
+        try require(timeline.visible.hoverSample(at: 0, in: 0...0)?.id == 0, "first and only sample")
+        timeline.append(sample(1, 1.25, fps: nil))
+        timeline.append(sample(2, 2.75))
+        timeline.append(sample(3, 12.5))
+        let data = timeline.visible
+        try require(data.hoverSample(at: 0.6, in: 0...12.5)?.id == 0 &&
+                    data.hoverSample(at: 0.7, in: 0...12.5)?.id == 1 &&
+                    data.hoverSample(at: 2, in: 0...12.5)?.id == 1 &&
+                    data.hoverSample(at: 12.5, in: 0...12.5)?.id == 3, "nearest timestamp or tie breaking")
+        let partial = data.hoverSample(at: 1.8, in: 1.1...3)
+        try require(partial?.fps.value == nil && partial?.cpu.value == 1, "borrowed a neighboring FPS value")
+        try require(data.hoverSample(at: 0.6, in: 0.4...2)?.id == 1 &&
+                    data.hoverSample(at: 1.5, in: 1.6...3) == nil &&
+                    data.hoverSample(at: 1.5, in: 1.4...1.6) == nil &&
+                    data.hoverSample(at: 6, in: 0...12.5) == nil, "hover escaped the viewport or crossed a gap")
+        timeline.apply(.delete(1.25...1.25))
+        timeline.setDualCell(true)
+        let edited = timeline.visible.hoverSample(at: 1.5, in: 0...2)
+        try require(edited?.id == 2 && edited?.seconds == 1.5 && edited?.power.value == 8.65, "stale hover after edit")
+        timeline.apply(.undo)
+        try require(timeline.visible.hoverSample(at: 1.5, in: 0...2)?.id == 1, "stale hover after undo")
+        let long = (0..<3_600).map { sample($0, Double($0)) }
+        let window: ClosedRange<Double> = 0...3_599
+        let rendered = long.chartPoints(for: \.fps, visible: window)
+        try require(!rendered.contains { $0.id == 429 } &&
+                    long.hoverSample(at: window.time(at: 429.0 / 3599), in: window)?.id == 429,
+                    "tooltip read decimated plot points instead of original samples")
+        print("PASS: hover uses raw timestamps, missing readings, zoom bounds, dual cell, edits and undo")
+    }
+
+    static func chartScalesAndViewport() throws {
+        for tier: Double in [30, 45, 60, 90, 120, 144, 165, 185, 240] {
+            let axis = MetricAxis.frames(peak: tier + 0.2)
+            try require(axis.ticks.first == 0 && axis.ticks.last == tier && axis.upper > tier + 0.2 &&
+                        axis.ticks == axis.ticks.sorted() && (4...5).contains(axis.ticks.count),
+                        "incorrect FPS tier or headroom at \(tier)")
+        }
+        try require(MetricAxis.frames(peak: 120.2).ticks == [0, 30, 60, 90, 120] &&
+                    MetricAxis.frames(peak: 123).ticks.last == 144 &&
+                    MetricAxis.frames(peak: 251).ticks.last == 270, "FPS jitter or extra-high refresh rate")
+        for value in [0.1, 0.4, 1.22, 3, 4.32, 6.1, 10.4, 12.05, 23, 32.25, 110] {
+            let axis = MetricAxis.power(peak: value)
+            try require(axis.upper > value && axis.ticks.last! >= value &&
+                        (4...6).contains(axis.ticks.count) && axis.ticks.first == 0, "power scale at \(value)")
+        }
+        try require(MetricAxis.power(peak: 4.3).ticks.last == 5 && MetricAxis.power(peak: 10.4).ticks.last == 12.5,
+                    "adaptive power axis")
+        var view = ChartViewport()
+        view.zoom(factor: 2, anchor: 0.25, duration: 120)
+        try require(view.visible(duration: 120) == 15...75, "zoom did not preserve pointer time")
+        view.drag(.pan, from: 15...75, by: -40, duration: 120)
+        try require(view.visible(duration: 130) == 0...60, "panning past start or latest-follow behavior")
+        view.drag(.end, from: 0...60, by: -90, duration: 120)
+        try require(view.visible(duration: 120) == 0...3, "right grip crossed the left grip")
+        view.drag(.start, from: 0...60, by: 80, duration: 120)
+        try require(view.visible(duration: 120) == 57...60, "left grip crossed the right grip")
+        view.drag(.pan, from: 57...60, by: 500, duration: 120)
+        try require(view.visible(duration: 123) == 120...123, "pinned view did not follow new samples")
+        let thumb = ChartThumb(track: 240, visible: 3_597...3_600, duration: 3_600)
+        try require(thumb.left + thumb.width == 240 && thumb.width >= 26 &&
+                    thumb.drag(at: thumb.left + 1) == .start && thumb.drag(at: 239) == .end &&
+                    thumb.drag(at: thumb.left + thumb.width / 2) == .pan &&
+                    abs(thumb.left * thumb.secondsPerPoint - 3_597) < 0.0001, "tiny slider not operable")
+        view.zoom(factor: 0.01, anchor: 0.5, duration: 120)
+        try require(view == ChartViewport() && view.visible(duration: 0) == 0...0, "zoom out to full view")
+        let visible: ClosedRange<Double> = 90...120
+        for (range, expected) in [(0.0...100.0, ["01:40"]), (100...180, ["01:40"]), (0...180, []), (0...50, [])] {
+            let labels = ChartTimeLabel.layout(width: 300, duration: visible.upperBound,
+                                               ticks: ChartViewport.ticks(in: visible), selection: range) {
+                visible.contains($0) ? visible.fraction(at: $0) * 300 : nil
+            }
+            try require(labels.filter { $0.kind == .selection }.map(\.text) == expected, "false clipped endpoint")
+        }
+        print("PASS: game modes, power scale, zoom anchor, range grips, panning and clipped endpoints")
+    }
+
+    static func liveMetricIndex() throws {
+        func reading(_ n: Double?) -> Reading { Reading(value: n, detail: "") }
+        var timeline = RecordingTimeline()
+        for i in 0..<2_048 {
+            let sample = Sample(id: i, seconds: Double(i), fps: reading(i % 7 == 4 ? nil : 120.2),
+                                fpsRevision: 0, cpu: reading(Double(i % 100)), lowFPS: reading(i % 3 == 0 ? nil : 80),
+                                power: reading(i == 1_007 ? 10.4 : (i % 11 == 0 ? nil : 4.32)))
+            timeline.append(sample)
+            try require(timeline.metrics.all.fps.total == i + 1, "full statistics did not advance with recording")
+        }
+        func validate(_ timeline: RecordingTimeline) throws {
+            let data = timeline.visible
+            let idx = timeline.metrics
+            for slice in [data[...], data[17..<17], data[34..<35], data[64..<128], data[10..<1_704], data[123...]] {
+                let summary = idx.summary(slice)
+                let checks: [(MetricSummary, KeyPath<Sample, Reading>)] = [
+                    (summary.fps, \.fps), (summary.lowFPS, \.lowFPS), (summary.power, \.power), (summary.cpu, \.cpu)
+                ]
+                for (result, field) in checks {
+                    let direct = MetricSummary(slice, metric: field)
+                    try require(result.count == direct.count && result.total == direct.total &&
+                                result.minimum == direct.minimum && result.maximum == direct.maximum &&
+                                abs((result.average ?? -1) - (direct.average ?? -1)) < 1e-8, "indexed and raw summaries differ")
+                }
+            }
+        }
+        try validate(timeline)
+        try require(timeline.visible.chartSelection(from: 1_620.0.nextDown, to: 540.0.nextUp) == 540...1_620,
+                    "panning round-off excluded a boundary sample")
+        let points = timeline.visible.chartPoints(for: \.power, visible: 1_005.4...1_009.6)
+        try require(points.first?.seconds == 1_005 && points.last?.seconds == 1_010 &&
+                    points.contains { $0.value == 10.4 }, "zoom lost adjacent data or peak")
+        try require(timeline.metrics.frameAxis == .frames(peak: 120.2) &&
+                    timeline.metrics.powerAxis == .power(peak: 10.4), "scale differs from measured maxima")
+        timeline.setDualCell(true)
+        try validate(timeline)
+        try require(timeline.metrics.powerAxis == .power(peak: 20.8), "dual cell axis")
+        timeline.apply(.delete(1_000...1_028))
+        try validate(timeline)
+        try require(timeline.metrics.powerAxis == .power(peak: 8.64), "stale deleted peak")
+        timeline.apply(.undo)
+        timeline.setDualCell(false)
+        try validate(timeline)
+        try require(timeline.metrics.powerAxis == .power(peak: 10.4), "lost peak after undo")
+        timeline.clear()
+        try require(timeline.metrics.all.power.average == nil && timeline.metrics.all.cpu.total == 0, "stale totals after reset")
+        print("PASS: live and selected summaries match raw values across gaps, edits, dual cell and reset")
+    }
+
+    static func chartGaps() throws {
+        func reading(_ value: Double?) -> Reading { Reading(value: value, detail: "") }
+        func sample(_ i: Int, _ fps: Double?, revision: Int = 0, segment: Int = 0) -> Sample {
+            Sample(id: i, seconds: Double(i), fps: reading(fps), fpsRevision: revision,
+                   cpu: reading(35), power: reading(4.2), frameIntervalsNS: fps == nil ? [] :
+                    Array(repeating: Int64(8_333_333), count: 120), frameSegment: segment)
+        }
+        let metrics: [KeyPath<Sample, Reading>] = [\.fps, \.lowFPS, \.power, \.cpu]
+        var timeline = RecordingTimeline()
+        for i in 0..<15 { timeline.append(sample(i, i == 8 ? nil : 120)) }
+        let original = timeline.visible
+        let stats = MetricSummary(original[...], metric: \.fps)
+        try require(stats.count == 14 && stats.total == 15 && stats.average == 120 &&
+                    stats.minimum == 120 && stats.maximum == 120, "missing FPS was counted as zero or filled in")
+        let missing = MetricSummary(original[8...8], metric: \.fps)
+        try require(missing.count == 0 && missing.average == nil && missing.minimum == nil && missing.maximum == nil,
+                    "missing-only selection showed measurements")
+        for metric in metrics {
+            let points = original.chartPoints(for: metric)
+            let starts = points.filter(\.startsSegment).map(\.id)
+            try require(starts == (metric == \Sample.fps ? [0, 9] : [0]), "wrong metric interrupted by missing FPS")
+            try require(points.count == (metric == \Sample.fps ? 14 : 15), "sample missing from another metric")
+        }
+        try require(timeline.apply(.delete(8...8)) == 1, "delete just the missing FPS row")
+        for metric in metrics {
+            let points = timeline.visible.chartPoints(for: metric)
+            try require(points.count == 14 && points[8].id == 9 && points[8].seconds == 8 &&
+                        points.allSatisfy { $0.segment == 1 }, "valid readings not connected after cut")
+        }
+        timeline.apply(.undo)
+        try require(timeline.visible.chartPoints(for: \.fps).filter(\.startsSegment).count == 2, "undo hid missing FPS")
+        let changes = [sample(0, 60), sample(1, 60, revision: 1), sample(2, 60, revision: 1, segment: 1),
+                       sample(5, 60, revision: 1, segment: 1), sample(6, .nan, revision: 1, segment: 1)]
+        try require(changes.chartPoints(for: \.fps).map(\.segment) == [1, 2, 3, 4] &&
+                    changes.chartPoints(for: \.cpu).map(\.segment) == [1, 1, 1, 2, 2],
+                    "frame source change, invalid reading or real time gap")
+        print("PASS: per-metric missing values, selection counts, splice, undo and source changes")
+    }
+
+    static func edits(_ work: URL) throws {
+        var session = RecordingTimeline()
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        func tick(_ i: Int, segment: Int = 0) -> Sample {
+            let lobby = (2...3).contains(i)
+            let count = i == 0 ? 0 : lobby ? 5 : 60
+            let intervals = Array(repeating: Int64(lobby ? 200_000_000 : 16_666_667), count: count)
+            return Sample(id: i, seconds: Double(i),
+                          fps: Reading(value: i == 0 ? nil : lobby ? 5 : 60, detail: ""),
+                          fpsRevision: 0, cpu: Reading(value: lobby ? 95 : 24, detail: ""),
+                          power: i == 5 ? Reading(detail: "外接供电", batteryFlowWatts: 1.234)
+                              : Reading(value: lobby ? 7 : 1.234, detail: ""),
+                          frameIntervalsNS: intervals, frameSegment: segment,
+                          capturedAt: start.addingTimeInterval(Double(i)))
+        }
+        for i in 0...5 { session.append(tick(i)) }
+        try require(!session.dualCell && session.visible[1].power.value == 1.234, "dual-cell default")
+        try require(session.visible.last?.lowFPS.value == 5, "fixture failed to show lobby stutter")
+        session.setDualCell(true)
+        session.setDualCell(true)
+        try require(session.visible[1].power.value == 2.468, "rounding before multiplication or compounded scale")
+        try require(session.visible[5].power.value == nil && session.visible[5].power.batteryFlowWatts == 2.468,
+                    "external power must be excluded from averages")
+        let preview = session.visible.samples(in: 1.2...3.6)
+        try require(preview.map(\.id) == [2, 3] && session.visible.durationAfterDeleting(preview) == 3,
+                    "selection preview mismatch")
+        try require(session.apply(.delete(2...3)) == 2, "cut range")
+        let kept = session.visible
+        try require(kept.map(\.id) == [0, 1, 4, 5] && kept.map(\.seconds) == [0, 1, 2, 3] &&
+                    kept.recordingDuration == 3 && kept.last?.power.value == nil, "compacted time with missing power")
+        try require(kept.chartSelection(from: 0.8, to: 2.3) == 1...2, "markers ignored compacted time")
+        try require(kept[2].followsCut && !kept[3].followsCut && kept[2].capturedAt == start.addingTimeInterval(4),
+                    "lost wall time or gap marker")
+        let stats = RecordingSummary(samples: kept)
+        try require(stats.averageFPS == 60 && stats.minFPS == 60 && stats.varianceFPS == 0 &&
+                    stats.averageCPU == 24 && abs((stats.averagePower ?? 0) - 2.468) < 1e-9,
+                    "lobby leaked into summary")
+        try require(kept[1].lowFPS.value == nil && abs((stats.lowFPS ?? 0) - 60) < 0.001,
+                    "low not rebuilt from retained frame intervals")
+        let report = SampleRecording(platform: "Android", device: "Phone", deviceModel: "", osVersion: "",
+                                     application: "Game", appVersion: "", bundleID: "org.test.app",
+                                     startedAt: start, samples: kept, dualCell: session.dualCell, removedCount: session.removedCount)
+        try SampleExcelExporter.workbookData(for: report).write(to: work.appendingPathComponent("edited.xlsx"))
+        var live = session
+        live.append(tick(6))
+        session.apply(.delete(1...2)) // Crosses the earlier splice.
+        session.catchUp(with: live)
+        try require(session.visible.map(\.id) == [0, 5, 6] && session.visible.last?.seconds == 2 &&
+                    session.visible[1].lowFPS.value == nil && session.visible.last?.power.value == 2.468,
+                    "live samples during a rebuild or nested cuts")
+        session.apply(.undo)
+        try require(session.visible.map(\.id) == [0, 1, 4, 5, 6], "undo resurrected previous cuts")
+        session.setDualCell(false)
+        session.apply(.undo)
+        try require(!session.canUndo && session.visible.count == 7 && session.visible.recordingDuration == 6 &&
+                    session.visible[4].power.value == 1.234 &&
+                    session.visible.last?.lowFPS.value == 5, "undo failed to restore original statistics")
+        let front = session.visible.samples(in: 0...3)
+        try require(session.visible.durationAfterDeleting(front) == 2, "trimmed beginning preview")
+        session.apply(.delete(0...3))
+        try require(session.visible.first?.seconds == 0 && session.visible.first?.capturedAt ==
+                    start.addingTimeInterval(4), "trimmed beginning")
+        session.apply(.delete(1...2))
+        session.append(tick(7))
+        try require(session.visible.map(\.seconds) == [0, 1] && session.visible.last?.followsCut == true, "trimmed end")
+        session.apply(.delete(0...1))
+        try require(session.hasRecording && session.visible.isEmpty && session.canUndo, "all removed")
+        session.append(tick(8))
+        try require(session.visible.count == 1 && session.visible[0].seconds == 0, "first point after cutting all")
+        session.apply(.undo)
+        session.append(tick(9, segment: 1))
+        try require(session.visible.last?.lowFPS.value == nil, "new layer inherited old slow frames")
+        try require(session.apply(.delete(0.2...0.3)) == 0, "empty edit")
+        session.setDualCell(true)
+        session.clear()
+        try require(session.dualCell && !session.hasRecording && !session.canUndo, "reset retained deleted samples")
+        print("PASS: precision, lobby removal, raw-frame rebuild, repeated cuts, undo, live catch-up and time")
+    }
+
+    static func threeRounds() throws {
+        // Three ten-minute rounds with 75 s and 45 s in the lobby.
+        var recording = RecordingTimeline()
+        let game = Array(repeating: Int64(16_666_667), count: 60)
+        let waiting = Array(repeating: Int64(100_000_000), count: 10)
+        for i in 0...1920 {
+            let lobby = (601...675).contains(i) || (1276...1320).contains(i)
+            recording.append(Sample(id: i, seconds: Double(i), fps: Reading(value: lobby ? 10 : 60, detail: ""),
+                                    fpsRevision: 0, cpu: Reading(value: lobby ? 10 : 56, detail: ""),
+                                    power: Reading(value: lobby ? 1 : 2.45, detail: ""),
+                                    frameIntervalsNS: i == 0 ? [] : lobby ? waiting : game))
+        }
+        try require(recording.visible.last?.lowFPS.value == 10, "lobby test data")
+        recording.setDualCell(true)
+        recording.apply(.delete(601...675))
+        recording.apply(.delete(1201...1245))
+        let stats = RecordingSummary(samples: recording.visible)
+        try require(recording.visible.last?.seconds == 1800 && recording.removedCount == 120 &&
+                    recording.visible.count == 1801 && recording.visible.filter(\.followsCut).count == 2,
+                    "three matches duration")
+        let points = recording.visible.chartPoints(for: \.fps)
+        try require(points.count < recording.visible.count && points.allSatisfy { $0.segment == 1 } &&
+                    [600, 676, 1275, 1321].allSatisfy { id in points.contains { $0.id == id } },
+                    "long chart lost the endpoints of a splice or broke a valid line")
+        try require(stats.averageFPS == 60 && abs((stats.lowFPS ?? 0) - 60) < 0.001 &&
+                    stats.averageCPU == 56 && abs((stats.averagePower ?? 0) - 4.9) < 1e-8,
+                    "three matches still include lobby readings")
+        print("PASS: 3 × 10 min gameplay + 2 lobbies → 30:00, 60 FPS, 1% Low 60, CPU 56%, 4.90 W")
+    }
+
+    static func connections(_ adb: ADB, _ ios: IOSBridge, _ work: URL) async throws {
+        let center = DeviceCenter(adb: adb, ios: ios, catalog: nil)
+        defer { center.stopAll() }
+        await center.refreshDevices(discoverWireless: false)
+        try require(center.connected.count == 2 && !center.running, "two discovered devices")
+        let android = center.connected[0], apple = center.connected[1]
+        try require(android.device.hardwareSerial == "serial2", "initial identity")
+        await center.pairAndroidWireless(address: "192.0.2.3:40001", code: "123456")
+        try require(!center.wirelessSuccess && center.selected === android, "pairing must not pick a bystander")
+        try Data().write(to: work.appendingPathComponent("target-present"))
+        await center.pairAndroidWireless(address: "192.0.2.3:40001", code: "123456")
+        try require(center.wirelessSuccess && center.selected?.selectedDevice == "192.0.2.3:44444",
+                    "paired target did not win over existing device")
+        await center.disconnectAndroidWireless(center.selected!.device)
+        try require(center.wirelessSuccess && center.connected.contains { $0 === android },
+                    "disconnect affected another handset")
+        await center.refreshDevices()
+        let calls = try String(contentsOf: work.appendingPathComponent("calls"), encoding: .utf8)
+        try require(calls.split(separator: "\n").filter { $0 == "connect 192.0.2.3:44444" }.count == 1,
+                    "manual disconnect was undone by discovery")
+        _ = try? await adb.disconnect(android.device)
+        _ = try? await adb.connect(address: android.selectedDevice)
+        let log = try String(contentsOf: work.appendingPathComponent("calls"), encoding: .utf8)
+        try require(!log.contains("kill-server") && !log.contains("start-server") &&
+                    !log.split(separator: "\n").contains("disconnect"), "unexpected global ADB operation")
+        let list = try await adb.applications(device: android.selectedDevice, catalog: adb.executable)
+        try require(!list.complete && list.apps.count == 1, "silent catalog failure")
+
+        await apple.loadPackages(for: apple.selectedDevice)
+        apple.package = "com.example.my-game"
+        try require(apple.canStart && !apple.packages.isEmpty, "hyphenated bundle ID")
+        android.package = "org.test.app"
+        let delayed = Task { await android.refreshForegroundApp(select: true) }
+        try await Task.sleep(for: .milliseconds(80))
+        center.start(android)
+        center.select(apple)
+        center.start(apple)
+        try require(center.monitoring.count == 2 && center.selected === apple, "concurrent recording")
+        let samePhone = TestDevice(id: "serial2", state: "device", model: "USB", transport: "USB")
+        let appleWifi = TestDevice(id: "wifi:phone", state: "device", model: "iPhone",
+                                   transport: "Wi-Fi", platform: .iPhone)
+        center.reconcile(.init(devices: [android.device, apple.device, samePhone, appleWifi]))
+        let usb = center.connected[2]
+        center.select(usb)
+        try require(center.selected === apple && center.notice?.message.contains("Wi-Fi") == true,
+                    "Android transport switch via another phone did not warn")
+        center.notice = nil
+        center.select(center.connected[3])
+        try require(center.selected === apple && center.notice?.message.contains("USB") == true,
+                    "iOS USB to Wi-Fi switch did not warn")
+        center.notice = nil
+        center.select(android)
+        center.select(android)
+        try require(center.selected === android && center.notice == nil && center.monitoring.count == 2,
+                    "unrelated or current row locked")
+        usb.package = "org.test.app"
+        center.start(usb)
+        try require(!usb.running && center.otherRecording(on: usb) === android, "USB/wireless duplicate")
+        let found = await delayed.value
+        try require(!found && android.package == "org.test.app" &&
+                    android.exportRecording.bundleID == android.package, "late foreground rewrite")
+        android.package = "org.other.app"
+        try require(android.package == "org.test.app", "immutable target")
+
+        for _ in 0..<60 where apple.history.count < 2 || android.history.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(apple.history.map(\.seconds) == [0, 1], "status included in history")
+        try require(apple.exportRecording.startedAt.timeIntervalSince1970 == 1700000000, "first sample anchor")
+        try require(abs((apple.summaryLowFPS?.value ?? 0) - 48) < 0.001, "missing tail Low")
+        try require(android.history.first?.lowFPS.value == nil && android.history.first?.power.value == 2,
+                    "independent Android samples")
+        apple.selectedRange = 0...1
+        center.select(android)
+        try require(android.selectedRange == nil && apple.selectedRange == 0...1, "selection leaked")
+        try require(center.unexported.count == 2, "missing concurrent unexported records")
+        await apple.export(to: work)
+        try require(apple.hasUnexportedChanges && apple.exportMessage.hasPrefix("导出失败"),
+                    "failed write marked as exported")
+        await apple.export(to: work.appendingPathComponent("report.xlsx"))
+        try require(apple.exportMessage.hasPrefix("已导出") && !apple.hasUnexportedChanges &&
+                    center.unexported.first === android, "async export")
+        apple.dualCell = true
+        try require(apple.hasUnexportedChanges, "changed power multiplier lost on exit")
+        apple.dualCell = false
+        try require(!apple.hasUnexportedChanges, "reverting power multiplier left a false warning")
+        android.dualCell = true
+        try require(android.history.first?.power.value == 4 && !apple.dualCell &&
+                    apple.history.first?.power.value == 2.3, "power scale leaked to another device")
+        apple.selectedRange = 0...0.5
+        await apple.deleteSelection()
+        try require(apple.recordedAt.timeIntervalSince1970 == 1700000001 && apple.history.count == 1 &&
+                    apple.recordingDuration == 0 && apple.summaryLowFPS?.value == nil && apple.canUndoDeletion &&
+                    apple.hasUnexportedChanges,
+                    "trimmed timeline did not refresh a running monitor")
+        await apple.undoDeletion()
+        try require(apple.history.count == 2 && apple.recordingDuration == 1 && apple.running &&
+                    !apple.hasUnexportedChanges,
+                    "live undo failed")
+        center.reset(apple)
+        center.reset(apple)
+        try require(!apple.hasUnexportedChanges, "empty record prompted at exit")
+        for _ in 0..<40 where apple.history.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        try require(apple.history.count == 1 && apple.history.first?.cpu.value == 17 &&
+                    apple.history.first?.power.value == nil && apple.history.first?.seconds == 0,
+                    "stale reset acknowledgement or old sample")
+        try require(apple.selectedRange == nil && !android.history.isEmpty && apple.hasUnexportedChanges,
+                    "reset affected another device or new samples marked exported")
+        center.reconcile(.init(devices: [android.device], usbComplete: false, wifiComplete: false))
+        try require(apple.running && android.running, "transient iPhone scan")
+        let androidHistory = android.history.count
+        apple.stop()
+        try require(center.monitoring.count == 1 && android.running, "stop affected another session")
+        center.reconcile(.init(devices: [apple.device], androidComplete: false))
+        try require(android.running, "transient ADB scan")
+        for _ in 0..<6 { center.reconcile(.init(devices: [apple.device])) }
+        try require(!android.running && center.disconnected.contains(where: { $0 === android }) &&
+                    android.history.count >= androidHistory && center.unexported.contains { $0 === android },
+                    "lost offline recording or missing export warning")
+        try Data().write(to: work.appendingPathComponent("changed"))
+        let replacement = try await adb.devices().first
+        try require(replacement?.hardwareSerial == "serial7" && replacement?.name == "phone7",
+                    "stale identity at reused IP")
+        center.reconcile(.init(devices: [replacement!, apple.device]))
+        try require(center.connected.count == 2 && center.disconnected.count == 1,
+                    "new device inherited old recording")
+        center.reset(android)
+        try require(center.disconnected.isEmpty && center.selected !== android, "stale offline selection")
+        let named = TestDevice(id: "C", state: "device", model: "HUAWEI · 典藏版", transport: "USB", platform: .harmonyOS)
+        let phone = TestDevice(id: "D", state: "device", model: "iPhone19,7 · iOS 27.3", transport: "Wi-Fi", platform: .iPhone)
+        try require(named.name == "HUAWEI · 典藏版" && named.label == "HUAWEI · 典藏版 · USB" &&
+                    named.systemLabel == "Harmony" && phone.name == "iPhone19,7" && phone.systemLabel == "iOS 27.3",
+                    "device name truncated at a separator or mixed with its operating system")
+        let one = TestDevice(id: "A", state: "device", model: "Same", transport: "USB")
+        let two = TestDevice(id: "B", state: "device", model: "Same", transport: "USB")
+        let wifi = TestDevice(id: "192.0.2.2:5555", state: "device", model: "Same",
+                              transport: "Wi-Fi", hardwareSerial: "B")
+        center.reconcile(.init(devices: [one, two, wifi]))
+        center.reconcile(.init(devices: [wifi, two, one]))
+        try require(center.displayName(for: one) == "Same #1" &&
+                    center.displayLabel(for: two) == "Same #2 · USB" &&
+                    center.displayLabel(for: wifi) == "Same #2 · Wi-Fi", "unstable device labels")
+        let idle = center.connected.first { $0.device.id == "A" }!
+        idle.package = "org.example.app"
+        center.reconcile(.init(devices: [two, wifi]), background: true)
+        try require(idle.connection == .checking && !idle.canStart, "idle transient removal")
+        center.reconcile(.init(devices: [one, two, wifi]), background: true)
+        try require(idle.connection == .online && idle.targetPackage == "org.example.app", "lost idle selection")
+        center.reconcile(.init(devices: [two, wifi]), background: true)
+        center.reconcile(.init(devices: [two, wifi]), background: true)
+        try require(idle.connection == .offline && center.connected.count == 2, "idle unplug not detected")
+        await center.beginShutdown().value
+        print("PASS: simultaneous Android/iPhone, identity, discovery failures, resets, stopped records, export")
+    }
+
+    static func appleDisconnect(_ ios: IOSBridge, _ work: URL) async throws {
+        let fm = FileManager.default
+        let dir = work.appendingPathComponent("ios-disconnect")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        let script = dir.appendingPathComponent("bridge.py")
+        try fm.copyItem(at: ios.script, to: script)
+        try Data().write(to: dir.appendingPathComponent("apple-wifi"))
+        let center = DeviceCenter(adb: nil, ios: IOSBridge(python: ios.python, script: script), catalog: nil)
+        await center.refreshDevices()
+        guard center.connected.count == 3 else { throw Failed("missing iPhone fixtures") }
+        let usb = center.connected[0], wifi = center.connected[1], other = center.connected[2]
+        center.select(wifi)
+        wifi.package = "com.example.my-game"
+        other.package = "com.example.my-game"
+        center.start(wifi)
+        center.start(other)
+        defer { center.stopAll() }
+        await center.disconnect(usb.device)
+        try require(!center.wirelessSuccess && usb.connection == .online && center.wirelessMessage.contains("停止"),
+                    "USB disconnect ignored a running iPhone Wi-Fi recording")
+        await center.disconnect(wifi.device)
+        try require(!center.wirelessSuccess && wifi.running, "active iPhone disconnect")
+        for _ in 0..<80 where wifi.history.count < 2 || other.history.count < 2 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(wifi.history.count == 2 && other.history.count == 2,
+                    "simultaneous iPhone reads stalled before disconnect (\(wifi.history.count), \(other.history.count)) \(wifi.sessionMessage) \(other.sessionMessage)")
+        wifi.stop()
+        await center.disconnect(wifi.device)
+        try require(center.wirelessSuccess && center.disconnected.first === wifi,
+                    "stale iPhone connection after disconnect \(center.wirelessMessage)")
+        try require(wifi.hasUnexportedChanges && wifi.history.count == 2, "iPhone detach lost samples")
+        try require(usb.connection == .online, "iPhone Wi-Fi detach removed its USB")
+        try require(other.running, "iPhone detach stopped another sampler \(other.sessionMessage)")
+        await center.refreshDevices(discoverWireless: false, userInitiated: false)
+        let args = try String(contentsOf: dir.appendingPathComponent("apple-args"), encoding: .utf8)
+        try require(args == "--exclude wifi:phone" && center.connected.count == 2 &&
+                    center.connected.contains(where: { $0 === usb }), "iPhone reappeared on background scan")
+        center.reconcile(.init(devices: [usb.device, wifi.device, other.device]), background: true)
+        try require(center.connected.count == 2 && other.running, "late iPhone scan undid explicit disconnect")
+        await center.refreshDevices()
+        try require(center.connected.count == 3 && center.disconnected.first === wifi && wifi.history.count == 2 &&
+                    center.connected.last?.hasRecording == false, "iPhone did not reconnect independently of its recording")
+        await center.disconnect(usb.device)
+        await center.refreshDevices(discoverWireless: false, userInitiated: false)
+        try require(usb.connection == .offline && center.connected.count == 2 && center.connected.allSatisfy { $0.device.isWireless },
+                    "iPhone USB detach interfered with Wi-Fi")
+        print("PASS: iPhone per-transport detach, capture locks, history, background suppression and manual rediscovery")
+    }
+
+    static func wirelessControls(_ mock: ADB, _ ios: IOSBridge, _ work: URL) async throws {
+        let dir = work.appendingPathComponent("wireless")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let path = dir.appendingPathComponent("adb")
+        try FileManager.default.copyItem(at: mock.executable, to: path)
+        let adb = ADB(executable: path)
+        let center = DeviceCenter(adb: adb, ios: ios, catalog: nil)
+        defer { center.stopAll() }
+        func flag(_ name: String) throws { try Data().write(to: dir.appendingPathComponent(name)) }
+        func calls() throws -> [Substring] {
+            try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8).split(separator: "\n")
+        }
+        try flag("usb")
+        await center.refreshDevices(discoverWireless: false)
+        let usb = center.connected[0], other = center.connected[1]
+        try require(usb.device.hardwareSerial == "serial9" && !usb.device.isWireless, "wrong USB fixture")
+        await center.connectAndroidWireless(address: "192.0.2.7")
+        guard let failed = center.wirelessRetry else { throw Failed("unreachable stderr not recognized") }
+        try require(failed.address == "192.0.2.7:5555", "did not preserve normalized retry address")
+        try flag("no-route")
+        try flag("target-present")
+        let mdns = "target _adb-tls-connect._tcp 192.0.2.3:44444"
+        try require(ADB.mdnsWirelessAddresses(mdns, excluding: ["target._adb-tls-connect._tcp"]).isEmpty,
+                    "mDNS name reconnected a suppressed phone")
+        try require(try await adb.connectDiscoveredWireless().isEmpty, "passive discovery failed")
+        await center.pairAndroidWireless(address: "192.0.2.3:40001", code: "123456")
+        try require(center.wirelessRetry?.address == "192.0.2.3:44444",
+                    "pairing retry did not use the discovered connection port")
+        await center.enableWireless(from: usb.device)
+        guard let retry = center.wirelessRetry else { throw Failed("unreachable stdout not recognized") }
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("No route to host")
+                    && retry.address == "192.0.2.3:5555" && retry.hardware == "serial9",
+                    "USB retry lost the target")
+        await center.restartADBAndReconnect(failed)
+        other.package = "org.test.app"
+        center.start(other)
+        await center.restartADBAndReconnect(retry)
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("停止") && other.running,
+                    "restart while recording")
+        try require(try !calls().contains("private-stop"), "automatic, stale or unsafe restart")
+        other.stop()
+        await center.restartADBAndReconnect(retry)
+        await center.restartADBAndReconnect(retry)
+        guard let wifi = center.selected, center.wirelessSuccess, center.wirelessRetry == nil,
+              wifi.device.isWireless, wifi.device.hardwareSerial == "serial9" else {
+            throw Failed("confirmed reconnect did not choose the expected phone")
+        }
+        let commands = try calls()
+        try require(commands.filter { $0.hasPrefix("private-") } == ["private-start", "private-stop", "private-start"]
+                    && !commands.contains("kill-server") && !commands.contains("start-server")
+                    && commands.filter { $0.contains("tcpip") }.count == 1, "unsafe restart or repeated USB action")
+
+        center.select(usb)
+        usb.package = "org.test.app"
+        center.start(usb)
+        center.select(wifi)
+        try require(center.selected === usb && center.notice?.message.contains("USB") == true && usb.running,
+                    "USB to Wi-Fi switch did not keep the recording selected")
+        center.notice = nil
+        await center.connectAndroidWireless(address: "192.0.2.3")
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("停止"), "direct connect bypassed lock")
+        await center.disconnectAndroidWireless(wifi.device)
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("停止"), "alternate link disconnect")
+        await center.disconnectAllAndroidWireless()
+        try require(!center.wirelessSuccess && usb.running, "global disconnect bypassed lock")
+        usb.stop()
+        center.select(wifi)
+        wifi.package = "org.test.app"
+        center.start(wifi)
+        center.select(usb)
+        try require(center.selected === wifi && center.notice?.message.contains("Wi-Fi") == true && wifi.running,
+                    "Wi-Fi to USB switch did not warn")
+        await center.enableWireless(from: usb.device)
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("停止"), "USB conversion bypassed lock")
+        await center.disconnectAndroidWireless(wifi.device)
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("停止"), "disconnect bypassed lock")
+        let whileLocked = try calls().dropFirst(commands.count)
+        try require(!whileLocked.contains { $0.hasPrefix("disconnect") || $0.hasPrefix("connect ")
+                || $0.contains("tcpip") || $0.hasSuffix("-server") }, "locked action reached ADB")
+        for _ in 0..<50 where wifi.history.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        try require(!wifi.history.isEmpty, "no wireless sample after blocked actions")
+        wifi.stop()
+        try flag("extra-ports")
+        await center.refreshDevices(discoverWireless: false)
+        center.select(other)
+        center.start(other)
+        // A bystander at the same host stops returning its serial on recheck.
+        try flag("unreadable-serial")
+        try flag("hold-disconnect")
+        let pending = Task { await center.disconnect(wifi.device) }
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: dir.appendingPathComponent("disconnecting").path) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try require(center.isDisconnecting(wifi.device) && !center.isDisconnecting(usb.device) &&
+                    !center.isDisconnecting(other.device) && !center.disconnectingAllAndroid,
+                    "Android disconnect marked the wrong row")
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("hold-disconnect"))
+        await pending.value
+        try require(center.wirelessSuccess && !center.wirelessBusy && center.selected === other && other.running &&
+                    center.disconnected.contains { $0 === wifi } && !wifi.history.isEmpty &&
+                    usb.connection == .online && center.devices.contains { $0.hardwareSerial == "serial11" },
+                    "targeted disconnect affected recording, USB or another phone")
+        other.stop()
+        try flag("reused")
+        await center.disconnectAndroidWireless(other.device)
+        guard let replacement = center.connected.first(where: { $0.device.hardwareSerial == "replacement" }) else {
+            throw Failed("stale identity cache on a recycled transport")
+        }
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("变化"),
+                    "same address, transport and model but different serial")
+        try flag("changed")
+        await center.disconnectAndroidWireless(replacement.device)
+        let targeted = try calls().filter { $0.hasPrefix("disconnect") }
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("变化") &&
+                    targeted == ["disconnect 192.0.2.3:44444", "disconnect 192.0.2.3:5555"],
+                    "wrong transport disconnected after an address change")
+        await center.beginShutdown().value
+        print("PASS: USB/Wi-Fi recording locks, targeted disconnect, stale actions, confirmed ADB recovery")
+    }
+
+    static func groupDisconnect(_ mock: ADB, _ ios: IOSBridge, _ work: URL) async throws {
+        let dir = work.appendingPathComponent("group-disconnect")
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("adb")
+        try fm.copyItem(at: mock.executable, to: path)
+        for name in ["usb", "second-owned", "hold-stop"] {
+            try Data().write(to: dir.appendingPathComponent(name))
+        }
+        let center = DeviceCenter(adb: ADB(executable: path), ios: ios, catalog: nil)
+        await center.connectAndroidWireless(address: "192.0.2.3:44444")
+        let owned = center.devices.filter { $0.adbSessionID != nil }
+        let shared = center.connected.filter { $0.device.adbSessionID == nil }
+        try require(owned.count == 2 && shared.count == 3, "expected two owned and three unrelated links")
+        let pending = Task { await center.disconnectAllAndroidWireless() }
+        for _ in 0..<100 where !fm.fileExists(atPath: dir.appendingPathComponent("stopping").path) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try require(center.disconnectingAllAndroid && owned.allSatisfy { center.isDisconnecting($0) } &&
+                    shared.allSatisfy { !center.isDisconnecting($0.device) }, "incorrect group progress")
+        try fm.removeItem(at: dir.appendingPathComponent("hold-stop"))
+        await pending.value
+        try require(center.wirelessSuccess && !center.wirelessBusy && !center.disconnectingAllAndroid &&
+                    center.connected.map(\.id) == shared.map(\.id), "disconnect changed unrelated transports")
+        print("PASS: disconnect progress for a single link or owned group, shared links preserved")
+    }
+
+    static func wirelessOwnership(_ mock: ADB, _ work: URL) async throws {
+        let fm = FileManager.default
+        let address = "192.0.2.3:44444"
+        for mode in ["existing", "manual", "discovered", "pending"] {
+            let dir = work.appendingPathComponent(mode)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            let path = dir.appendingPathComponent("adb")
+            try fm.copyItem(at: mock.executable, to: path)
+            let adb = ADB(executable: path)
+            let center = DeviceCenter(adb: adb, ios: nil, catalog: nil)
+            func mark(_ name: String) throws { try Data().write(to: dir.appendingPathComponent(name)) }
+            func lines(_ file: String) throws -> [Substring] {
+                try String(contentsOf: dir.appendingPathComponent(file), encoding: .utf8).split(separator: "\n")
+            }
+            var pending: Task<Void, Never>?
+            switch mode {
+            case "existing":
+                try mark("shared-target")
+                await center.connectAndroidWireless(address: address)
+                try require(center.wirelessSuccess && center.selected?.device.adbSessionID == nil,
+                            "shared transport unexpectedly claimed")
+            case "pending":
+                try mark("delayed-connect")
+                pending = Task { await center.connectAndroidWireless(address: address) }
+                let marker = dir.appendingPathComponent("connecting")
+                for _ in 0..<100 where !fm.fileExists(atPath: marker.path) {
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+                try require(fm.fileExists(atPath: marker.path), "did not start pending connection")
+            default:
+                if mode == "discovered" {
+                    try mark("target-present")
+                    await center.refreshDevices()
+                } else {
+                    await center.connectAndroidWireless(address: address)
+                }
+                guard let privateLink = center.connected.first(where: { $0.device.adbSessionID != nil }) else {
+                    throw Failed("new wireless connection not isolated")
+                }
+                center.select(privateLink)
+                privateLink.package = "org.test.app"
+                center.start(privateLink)
+                try mark("shared-target")
+                await center.refreshDevices(discoverWireless: false)
+                try require(center.monitoring.first === privateLink && center.connected.count == 2 &&
+                            center.selected === privateLink, "parallel shared connection took over active handset")
+            }
+            let start = Date()
+            await center.beginShutdown().value
+            await center.beginShutdown().value
+            await pending?.value
+            try require(!center.running && Date().timeIntervalSince(start) < 4, "unbounded shutdown")
+            await center.connectAndroidWireless(address: address)
+            await center.refreshDevices()
+            let calls = try lines("calls")
+            let servers = calls.filter { $0.hasPrefix("private-") }
+            try require(servers == (mode == "existing" ? [] : ["private-start", "private-stop"]),
+                        "unexpected server lifecycle \(mode)")
+            let routes = try lines("routes")
+            try require(!routes.contains { $0.hasPrefix("shared connect") || $0.contains("disconnect") ||
+                $0.contains("kill-server") || $0.contains("start-server") }, "shared ADB changed during \(mode)")
+            if mode == "manual" || mode == "discovered" {
+                try require(routes.contains { $0.hasPrefix("private -t 9 ") }, "wrong session for pinned transport")
+            }
+        }
+        print("PASS: export warnings, private ADB, shared endpoint reuse, cancellation during shutdown")
+    }
+
+    static func configurationLookup(_ work: URL) throws {
+        let fm = FileManager.default
+        let settings = AppSettings(environment: ["XPIN_IOS_HOME": "current"], home: work)
+        try require(settings["IOS_HOME"] == "current" && settings["IOS_PYTHON"] == nil, "environment lookup")
+        for file in ["ios-venv/bin/python", "update-mirrors.txt"] {
+            let path = work.appendingPathComponent("Library/Application Support/XPinPerfTest/" + file)
+            try require(settings.existingFiles(file).isEmpty, "missing file returned")
+            try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: path)
+            try require(settings.existingFiles(file) == [path], "incorrect configuration lookup")
+        }
+    }
+
+    static func releases() throws {
+        func release(_ site: String, _ version: String, complete: Bool) throws -> UpdateRelease {
+            let base = "XPinPerfTest-\(version)-arm64.zip"
+            let names = complete ? [base, base + ".sig", base + ".sha256"] : [base]
+            let data = try JSONSerialization.data(withJSONObject: ["tag_name": "v" + version, "assets":
+                names.map { ["name": $0, "browser_download_url": "https://\(site)/\(version)/\($0)"] }])
+            let wrong = try UpdateService.parseRelease(data, gitee: site == "gitee.com", architecture: "x86_64")
+            try require(!wrong.supportsInAppUpdate, "foreign architecture")
+            return try UpdateService.parseRelease(data, gitee: site == "gitee.com", architecture: "arm64")
+        }
+        let gh = try release("github.com", "0.2.19", complete: true)
+        let partial = try release("gitee.com", "0.2.19", complete: false)
+        let full = try release("gitee.com", "0.2.19", complete: true)
+        let merged = UpdateService.preferred(gitee: full, github: gh)
+        try require(gh.pageURL.path == "/xbwsh/XPinPerfTest/releases/tag/v0.2.19" &&
+                    full.pageURL.path == gh.pageURL.path, "release pages point to the old project")
+        try require(merged?.sources.count == 2 && merged?.archiveURL?.host == "gitee.com", "channel priority")
+        let groups = UpdateService.downloads(for: merged!)
+        try require(groups.count >= 2 && groups.allSatisfy {
+            $0.signature.absoluteString == $0.archive.absoluteString + ".sig" &&
+            $0.checksum?.absoluteString == $0.archive.absoluteString + ".sha256"
+        }, "a source inherited unrelated checksum or signature URLs")
+        try require(UpdateService.preferred(gitee: partial, github: gh)?.archiveURL?.host == "github.com",
+                    "incomplete preferred channel")
+        let next = try release("github.com", "0.2.20", complete: true)
+        try require(UpdateService.preferred(gitee: full, github: next)?.version == "0.2.20", "highest version")
+        let digest = String(repeating: "ab", count: 32)
+        try require(UpdateService.parseDigest("<html>") == nil &&
+                    UpdateService.parseDigest("sha256:" + digest) == digest, "digest format")
+        print("PASS: complete update assets, versions, architectures, SHA-256 format")
+    }
+
+    static func rollback(_ work: URL) async throws {
+        let fm = FileManager.default
+        let current = work.appendingPathComponent("mock-current.app", isDirectory: true)
+        let ready = work.appendingPathComponent("mock-next.app", isDirectory: true)
+        try fm.createDirectory(at: current, withIntermediateDirectories: false)
+        try Data().write(to: current.appendingPathComponent("original"))
+        func original(_ app: URL) -> Bool { fm.fileExists(atPath: app.appendingPathComponent("original").path) }
+        do {
+            try await UpdateTransaction.replace(target: current, staged: ready) { _ in }
+            throw Failed("missing staging accepted")
+        } catch is POSIXError {}
+        try require(original(current), "failed first exchange lost current")
+        try fm.createDirectory(at: ready, withIntermediateDirectories: false)
+        do {
+            try await UpdateTransaction.replace(target: current, staged: ready) { _ in throw Failed("mock launch") }
+            throw Failed("failed launch accepted")
+        } catch UpdateTransaction.Failure.startup {}
+        try require(original(current) && !original(ready), "rollback did not restore original")
+        try await UpdateTransaction.replace(target: current, staged: ready) { target in
+            try require(original(ready) && !original(target), "backup missing during launch")
+        }
+        try require(!fm.fileExists(atPath: ready.path), "confirmed launch did not clean up")
+        try fm.createDirectory(at: ready, withIntermediateDirectories: false)
+        try Data().write(to: current.appendingPathComponent("original"))
+        do {
+            try await UpdateTransaction.replace(target: current, staged: ready) { target in
+                try fm.moveItem(at: target, to: work.appendingPathComponent("unavailable"))
+                throw Failed("mock rollback failure")
+            }
+            throw Failed("rollback failure was ignored")
+        } catch UpdateTransaction.Failure.restore(let backup) {
+            try require(original(backup), "backup lost after failed rollback")
+        }
+        let built = URL(fileURLWithPath: "dist/XPinPerfTest.app")
+        if fm.fileExists(atPath: built.path) {
+            _ = try UpdateTransaction.validate(built)
+        }
+        print("PASS: real same-volume exchange, failed staging, launch rollback, backup preservation")
+    }
+}

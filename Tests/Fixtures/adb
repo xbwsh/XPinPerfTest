@@ -1,0 +1,139 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+scope=shared
+if test "$1" = -L; then
+    scope=private
+    socket=$(printf '%s' "$2" | sed 's/^localfilesystem://')
+    shift 2
+    if test "$1" = --one-device; then
+        test "$3 $4" = "server nodaemon"
+        test "$ADB_USB:$ADB_EMU:$ADB_MDNS:$ADB_MDNS_AUTO_CONNECT" = 0:0:0:0
+        exec python3 -B -c '
+import os, signal, sys, time
+from pathlib import Path
+def log(line):
+    with open("calls", "a") as f:
+        print(line, file=f)
+def stop(*args):
+    log("private-stop")
+    if Path("hold-stop").exists():
+        Path("stopping").touch()
+        for _ in range(35):
+            if not Path("hold-stop").exists():
+                break
+            time.sleep(.02)
+    Path("server-stopped").touch()
+    sys.exit()
+signal.signal(signal.SIGTERM, stop)
+if Path("server-stopped").exists():
+    Path("server-restarted").touch()
+log("private-start")
+Path(sys.argv[1]).touch()
+while os.getppid() != 1:
+    time.sleep(.05)
+' "$socket"
+    fi
+    test -f "$socket"
+fi
+printf '%s %s\n' "$scope" "$*" >> routes
+printf '%s\n' "$*" >> calls
+case "$1" in
+    devices)
+        echo 'List of devices attached'
+        if test "$scope" = private; then
+            if test -f "$socket.target" && ! test -f target-disconnected; then
+                echo '192.0.2.3:44444 device model:Target transport_id:9'
+            fi
+            if test -f extra-ports && ! test -f alias-disconnected; then
+                echo '192.0.2.3:5555 device model:Target transport_id:10'
+            fi
+            if test -f second-owned; then
+                echo '192.0.2.5:5555 device model:Second transport_id:15'
+            fi
+            exit 0
+        fi
+        if test -f usb; then
+            echo 'serial9 device model:Target transport_id:12'
+        fi
+        if test -f shared-target; then
+            echo '192.0.2.3:44444 device model:Target transport_id:9'
+        fi
+        if test -f extra-ports; then
+            echo '192.0.2.3:5556 device model:Other transport_id:11'
+        fi
+        if test -f changed; then
+            echo '192.0.2.1:5555 device model:New transport_id:7'
+        else
+            echo '192.0.2.1:5555 device model:Old transport_id:2'
+        fi
+        ;;
+    disconnect)
+        if test -f hold-disconnect; then
+            touch disconnecting
+            for _ in {1..100}; do
+                test -f hold-disconnect || break
+                sleep 0.02
+            done
+        fi
+        if test "$#" -eq 1; then echo 'disconnected everything'
+        elif test "$2" = "192.0.2.3:44444"; then
+            touch target-disconnected
+            echo "disconnected $2"
+        elif test "$2" = "192.0.2.3:5555"; then
+            touch alias-disconnected
+            echo "disconnected $2"
+        else exit 1
+        fi
+        ;;
+    kill-server|start-server) exit 1 ;;
+    pair) test "$scope" = private; echo 'Successfully paired' ;;
+    connect)
+        test "$scope" = private
+        if test -f delayed-connect; then
+            touch connecting
+            exec sleep 10
+        fi
+        if test -f no-route && ! test -f server-restarted; then
+            echo "failed to connect to '$2': No route to host"
+        elif test "$2" = "192.0.2.3:44444" || test "$2" = "192.0.2.3:5555"; then
+            if test -f target-disconnected; then mv target-disconnected previous-disconnect; fi
+            touch "$socket.target"
+            echo "connected to $2"
+        else echo 'no route to host' >&2; exit 1
+        fi
+        ;;
+    mdns)
+        echo 'unrelated _adb-tls-connect._tcp 192.0.2.1:5555'
+        if test -f target-present; then echo 'target _adb-tls-connect._tcp 192.0.2.3:44444'; fi
+        ;;
+    -t|-s)
+        case "$*" in
+            *getprop*)
+                case "$2" in
+                    10|12) echo "XPIN_SERIAL=serial9" ;;
+                    11) if test -f unreadable-serial; then echo 'XPIN_SERIAL=unknown'; else echo 'XPIN_SERIAL=serial11'; fi ;;
+                    2) if test -f reused; then echo 'XPIN_SERIAL=replacement'; else echo 'XPIN_SERIAL=serial2'; fi ;;
+                    *) echo "XPIN_SERIAL=serial$2" ;;
+                esac
+                echo "XPIN_MODEL=code$2"
+                echo "XPIN_OS=15"
+                echo "ro.product.marketname=phone$2"
+                ;;
+            *'ip -f inet'*) printf '1: wlan0: <UP>\n    inet 192.0.2.3/24\n' ;;
+            *'dumpsys activity'*)
+                sleep 0.45
+                echo 'topResumedActivity=ActivityRecord{abc u0 org.new.app/.Demo t10}'
+                ;;
+            *'pm list packages'*) echo 'package:org.test.app' ;;
+            *'--list'*) echo 'SurfaceView[org.test.app/Main]#12' ;;
+            *'--latency'*)
+                echo 16666667
+                awk 'BEGIN {for(i=1; i<=125; i++) printf "0 %d 0\n", i*16666667}'
+                ;;
+            *'dumpsys battery'*) printf 'voltage: 4000\nstatus: 3\nXPIN_CURRENT=-500000\n' ;;
+            *'/proc/stat'*) echo 'cpu 20 4 10 100 2' ;;
+        esac
+        ;;
+    *) exit 1 ;;
+esac

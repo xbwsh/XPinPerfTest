@@ -1,0 +1,94 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+app="dist/XPinPerfTest.app"
+if [ ! -d "$app" ]; then
+    echo "先运行 ./scripts/build-app.sh 构建应用" >&2
+    exit 1
+fi
+
+version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")
+arch=$(uname -m)
+codesign --verify --strict "$app"
+/usr/bin/lipo "$app/Contents/MacOS/XPinPerfTest" -verify_arch "$arch"
+resources="$app/Contents/Resources"
+/usr/bin/lipo "$resources/hdc" -verify_arch "$arch"
+/usr/bin/lipo "$resources/libusb-1.0.0.dylib" -verify_arch "$arch"
+test -s "$resources/HDC-Licenses/NOTICE.txt"
+cmp LICENSE "$resources/LICENSE.txt"
+env -i PATH=/usr/bin:/bin "$resources/hdc" -v
+base="XPinPerfTest-${version}-${arch}"
+work=$(mktemp -d "$PWD/dist/.xpin-package.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/dist" "$work/image"
+zip="$work/dist/${base}.zip"
+dmg="$work/dist/${base}.dmg"
+
+openssl_bin="${XPIN_OPENSSL:-}"
+if [ -z "$openssl_bin" ]; then
+    if [ -x /opt/homebrew/bin/openssl ]; then openssl_bin=/opt/homebrew/bin/openssl; else openssl_bin=$(command -v openssl); fi
+fi
+key="${XPIN_UPDATE_SIGNING_KEY:-}"
+if [ -z "$key" ]; then
+    key="$HOME/.config/xpinperftest/update-signing-key.pem"
+fi
+if [ ! -f "$key" ]; then
+    echo "缺少更新签名私钥：$key" >&2
+    echo "可用以下命令生成：$openssl_bin genpkey -algorithm ED25519 -out \"$key\"" >&2
+    exit 1
+fi
+signed_archive() {
+    /usr/bin/ditto -c -k --keepParent "$1" "$2"
+    /usr/bin/shasum -a 256 < "$2" | awk '{print $1}' > "$2.sha256"
+    "$openssl_bin" pkeyutl -sign -inkey "$key" -rawin -in "$2" -out "$2.sig"
+}
+signed_archive "$app" "$zip"
+
+/usr/bin/ditto "$app" "$work/image/XPinPerfTest.app"
+install -m 644 LICENSE "$work/image/LICENSE.txt"
+cat > "$work/image/使用说明.txt" <<TXT
+XPinPerfTest ${version}（${arch}，macOS 13 及以上）
+
+安装：
+1. 把 XPinPerfTest 拖到「应用程序」文件夹。
+2. 首次打开前请确认安装包来源和校验结果。
+3. 开源协议为 GNU GPL 3.0。应用内可从「帮助」查看协议，源码见 https://github.com/xbwsh/XPinPerfTest
+
+Android：
+- 应用已内置 adb，目标 Mac 无需另装 Android Platform Tools。
+- 如需改用其他版本 adb，可设置环境变量 XPIN_ADB=/path/to/adb。
+- 手机开启 USB 调试 / 无线调试后即可连接。
+
+iPhone：
+- 采集还需要配套的 Python 采集组件（运行仓库中的 scripts/setup-ios.sh，默认安装到 ~/Library/Application Support/XPinPerfTest/ios-venv），本安装包未包含。
+
+Harmony
+- 已内置 HDC 和 USB 运行库，无需安装 DevEco Studio 或 OpenHarmony SDK。可用 XPIN_HDC 指定其他版本的 hdc。
+- 开启 USB 调试并授权后查找设备，或在「手动连接 → Harmony」中填写手机显示的 IP 地址和端口。
+- 可按应用名、包名选择应用或读取前台应用。测量放电功耗请在 Wi-Fi 连接成功后拔掉 USB 线。
+
+监控和剪辑
+- 点击「查找设备」，选中设备和应用后开始采集。采集中的手机要先停止采集才能切换 USB 和 Wi-Fi，其他手机仍可同时监控。
+- 在 Android、Harmony 的 USB 设备卡片上点「转无线」，必要时会开启手机的 5555 调试端口。已有无线连接时可点「切换」。
+- 点设备卡片的「…」确认断开。等待设备响应时，卡片会显示「正在断开」。已有记录和 iPhone 配对会保留，可点「查找设备」恢复。
+- 关闭窗口、退出或重启安装前会提醒未导出的记录。退出时会清理 XPinPerfTest 新建的无线连接，保留共享 ADB 和已有的 HDC 连接。
+- 在下方的图表区上下滚动，顶部设备信息和选区信息始终可见。默认实时显示全程统计，框选后显示选区统计与起止时间。
+- 在曲线上滚动鼠标滚轮可缩放时间轴。拖动下方滑块可平移，拖动滑块两端可调整时间范围，双击恢复全程。
+- 设备只上报单电芯功率时可打开「双电芯」，整段记录的功率乘 2。
+- 在图表拖出选区后右键删除，换局大厅等时段会从记录中移除。可逐次撤销删除。
+
+更新
+- 把 XPinPerfTest 放到「应用程序」或 ~/Applications 后，可在应用内通过「检查更新」自动下载、校验并重启安装（同版本优先 Gitee，失败回退 GitHub）。
+- 从 DMG 直接运行或位于桌面/文稿/下载目录时，macOS 不允许自动替换，请先拖入「应用程序」。
+TXT
+/usr/bin/hdiutil create -volname "XPinPerfTest" -srcfolder "$work/image" -ov -format UDZO "$dmg" >/dev/null
+checker="$PWD/scripts/publish-gitee.py"
+( cd "$work" && python3 "$checker" "$version" --arch "$arch" --check )
+
+# Do not disturb any existing build until all new artifacts validate.
+for path in "$zip.sha256" "$zip.sig" "$dmg" "$zip"; do
+    target="${path#"$work/"}"
+    mv -f "$path" "$target"
+    printf '%s\n' "$target"
+done

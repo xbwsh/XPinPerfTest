@@ -1,0 +1,183 @@
+import Foundation
+
+/// One device's original samples and editable, time-compressed presentation.
+/// IDs always refer to the original samples, including after repeated cuts.
+struct RecordingTimeline: Sendable {
+    enum Edit: Sendable {
+        case delete(ClosedRange<Double>)
+        case undo
+    }
+
+    private var originals: [Sample] = []
+    private var excluded = IndexSet()
+    private var edits: [IndexSet] = []
+    private var slowFrames = SlowFrames()
+    private(set) var visible: [Sample] = []
+    private(set) var metrics = MetricIndex()
+    private(set) var dualCell = false
+
+    var hasRecording: Bool { !originals.isEmpty }
+    var canUndo: Bool { !edits.isEmpty }
+    var removedCount: Int { excluded.count }
+
+    // Originals only grow until the next recording/reset. Saving the actual
+    // set of cuts also recognizes an undo back to the exported data.
+    struct ExportState: Equatable {
+        let count: Int
+        let excluded: IndexSet
+        let dualCell: Bool
+    }
+
+    var exportState: ExportState {
+        ExportState(count: originals.count, excluded: excluded, dualCell: dualCell)
+    }
+
+    mutating func clear() {
+        self = RecordingTimeline(dualCell: dualCell)
+    }
+
+    init(dualCell: Bool = false) {
+        self.dualCell = dualCell
+    }
+
+    mutating func setDualCell(_ enabled: Bool) {
+        guard enabled != dualCell else { return }
+        dualCell = enabled
+        metrics = MetricIndex()
+        for index in visible.indices {
+            let raw = originals[visible[index].id].power
+            visible[index].power = raw.scaledPower(dualCell: enabled)
+            metrics.append(visible[index])
+        }
+    }
+
+    mutating func append(_ sample: Sample) {
+        guard sample.seconds.isFinite, sample.seconds >= 0,
+              originals.last.map({ sample.seconds > $0.seconds }) ?? true else { return }
+        var raw = sample
+        raw.id = originals.count
+        originals.append(raw)
+        present(raw)
+    }
+
+    private mutating func present(_ raw: Sample) {
+        var sample = raw
+        sample.power = raw.power.scaledPower(dualCell: dualCell)
+        if let previous = visible.last {
+            sample.followsCut = previous.id + 1 != raw.id
+            // Retain each kept sample's own interval. Never bridge the two
+            // sides of a cut with a fabricated long or zero-length frame.
+            let delta = raw.seconds - originals[raw.id - 1].seconds
+            sample.seconds = previous.seconds + delta
+            if !raw.sameFrameSegment(as: previous) { slowFrames = SlowFrames() }
+        } else {
+            sample.seconds = 0
+            slowFrames = SlowFrames()
+        }
+
+        if let intervals = raw.frameIntervalsNS {
+            for interval in intervals where interval > 0 && interval <= 3_000_000_000 {
+                slowFrames.add(interval)
+            }
+            sample.frameIntervalsNS = nil // Only the original needs the batch.
+            if let low = slowFrames.lowFPS {
+                sample.lowFPS = Reading(value: low, detail: "全程累计 · 最慢 1% 帧间隔")
+            } else if raw.lowFPS.value != nil || raw.lowFPS.detail.isEmpty {
+                sample.lowFPS = Reading(detail: "等待 100 个有效帧间隔")
+            }
+        } else if canUndo, raw.lowFPS.value != nil {
+            // Never reuse a pre-cut aggregate from a legacy bridge.
+            sample.lowFPS = Reading(detail: "缺少逐帧数据")
+        }
+        visible.append(sample)
+        metrics.append(sample)
+    }
+
+    @discardableResult
+    mutating func apply(_ edit: Edit) -> Int {
+        let ids: IndexSet
+        switch edit {
+        case .delete(let range):
+            ids = IndexSet(visible.samples(in: range).lazy.map(\.id))
+            guard !ids.isEmpty else { return 0 }
+            edits.append(ids)
+            excluded.formUnion(ids)
+        case .undo:
+            guard let last = edits.popLast() else { return 0 }
+            ids = last
+            excluded.subtract(ids)
+        }
+        visible = []
+        metrics = MetricIndex()
+        visible.reserveCapacity(originals.count - excluded.count)
+        slowFrames = SlowFrames()
+        for raw in originals where !excluded.contains(raw.id) { present(raw) }
+        return ids.count
+    }
+
+    /// A background rebuild can race with a live sampler. Only append the new
+    /// tail, without reintroducing anything the user has cut out.
+    mutating func catchUp(with newer: RecordingTimeline) {
+        for raw in newer.originals.dropFirst(originals.count) { append(raw) }
+    }
+}
+
+extension Array where Element == Sample {
+    /// Elapsed time on the edited timeline, even when the last metric is missing.
+    var recordingDuration: Double { last?.seconds ?? 0 }
+
+    /// Use the same two samples as the selection steppers, even during a
+    /// backwards drag. Keep the dragged region visible across an empty gap.
+    func chartSelection(from anchor: Double, to current: Double) -> ClosedRange<Double> {
+        let drag = Swift.min(anchor, current)...Swift.max(anchor, current)
+        // Inverting a panned axis can turn a tick such as 540 into
+        // 540.0000000000001. Preserve the sample at that exact endpoint.
+        let tolerance = Swift.max(drag.upperBound.ulp * 8, 1e-10)
+        let window = samples(in: (drag.lowerBound - tolerance)...(drag.upperBound + tolerance))
+        guard let first = window.first, let last = window.last else { return drag }
+        return first.seconds...last.seconds
+    }
+
+    private func boundary(_ predicate: (Double) -> Bool) -> Int {
+        var lower = startIndex
+        var upper = endIndex
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if predicate(self[middle].seconds) { upper = middle }
+            else { lower = middle + 1 }
+        }
+        return lower
+    }
+
+    /// Pick a timestamp before looking at any metric so a missing value
+    /// cannot silently borrow a reading from another sample.
+    func hoverSample(at time: Double, in visible: ClosedRange<Double>) -> Sample? {
+        guard visible.contains(time) else { return nil }
+        let next = boundary { $0 >= time }
+        var closest: Sample?
+        if next < endIndex, self[next].seconds <= visible.upperBound { closest = self[next] }
+        if next > startIndex, self[next - 1].seconds >= visible.lowerBound,
+           time - self[next - 1].seconds <= (closest?.seconds ?? .infinity) - time {
+            closest = self[next - 1]
+        }
+        guard let closest, abs(closest.seconds - time) <= ChartPoint.maximumInterval / 2 else { return nil }
+        return closest
+    }
+
+    /// All four charts, the preview and the destructive action must agree on
+    /// which timestamps belong to the selection, including both endpoints.
+    func samples(in range: ClosedRange<Double>) -> ArraySlice<Sample> {
+        let start = boundary { $0 >= range.lowerBound }
+        let end = boundary { $0 > range.upperBound }
+        return self[start..<end]
+    }
+
+    func durationAfterDeleting(_ window: ArraySlice<Sample>) -> Double {
+        let current = recordingDuration
+        guard let end = window.last else { return current }
+        if window.startIndex == startIndex {
+            return window.endIndex == endIndex ? 0 : current - self[window.endIndex].seconds
+        }
+        return Swift.max(0, current - (end.seconds - self[window.startIndex - 1].seconds))
+    }
+}
