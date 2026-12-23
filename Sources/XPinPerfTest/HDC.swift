@@ -1,3 +1,4 @@
+import XPinCore
 import Foundation
 
 /// HarmonyOS uses HDC connect keys, independent of the Android ADB server.
@@ -104,12 +105,6 @@ actor HDC {
         try Self.targets(await run(["list", "targets", "-v"]))
     }
 
-    static func identity(from data: String) -> String? {
-        data.split(whereSeparator: \.isNewline).lazy.map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-        }.first { $0.count == 64 && $0.allSatisfy(\.isHexDigit) && $0.contains(where: { $0 != "0" }) }?.lowercased()
-    }
-
     nonisolated private func describe(_ target: TestDevice) async throws -> TestDevice {
         let command = """
             for k in const.product.name const.product.model const.product.os.dist.name const.product.os.dist.version const.product.software.version const.ohos.fullname; do
@@ -143,8 +138,8 @@ actor HDC {
         return device
     }
 
-    func devices(excluding skipped: Set<String> = []) async throws -> [TestDevice] {
-        let list = try await targets().filter { !skipped.contains($0.id) }
+    func devices(excluding skipped: Set<String> = [], only scope: String? = nil) async throws -> [TestDevice] {
+        let list = try await targets().filter { !skipped.contains($0.id) && (scope == nil || $0.id == scope) }
         var result = list
         let indices = list.indices.filter { list[$0].state == "device" }
         for start in stride(from: 0, to: indices.count, by: 4) {
@@ -159,7 +154,8 @@ actor HDC {
         }
         try Task.checkCancellation()
         owned = owned.filter { key, identity in
-            result.contains { $0.isWireless && $0.id == key && $0.state == "device" &&
+            if let scope, scope != key { return true }
+            return result.contains { $0.isWireless && $0.id == key && $0.state == "device" &&
                 ($0.hardwareSerial == nil || $0.hardwareSerial == identity) }
         }
         for index in result.indices {
@@ -244,31 +240,6 @@ actor HDC {
         return nil
     }
 
-    static func address(_ input: String) throws -> String {
-        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = raw.split(separator: ":", omittingEmptySubsequences: false)
-        let octets = parts.first?.split(separator: ".", omittingEmptySubsequences: false) ?? []
-        guard parts.count == 2, octets.count == 4,
-              octets.allSatisfy({ UInt8($0).map(String.init) == String($0) }),
-              let port = UInt16(parts[1]), port > 0, String(port) == parts[1] else {
-            throw CommandError.failed("请填写 Harmony 无线调试中的 IPv4 地址和端口，例如 192.168.1.20:5555。")
-        }
-        return raw
-    }
-
-    // Read only the Wi-Fi interface. Some phones provide ifconfig but no ip.
-    static func wifiIPv4(_ output: String) -> String? {
-        for line in output.split(whereSeparator: \.isNewline) {
-            let words = line.split(whereSeparator: \.isWhitespace)
-            guard let i = words.firstIndex(of: "inet"), i + 1 < words.count else { continue }
-            var value = words[i + 1].prefix { $0 != "/" }
-            if value.hasPrefix("addr:") { value = value.dropFirst(5) }
-            guard (try? address("\(value):5555")) != nil, let first = value.split(separator: ".").first,
-                  let octet = UInt8(first), octet > 0, octet != 127, octet < 224 else { continue }
-            return String(value)
-        }
-        return nil
-    }
 
     private func usbAddress(_ source: TestDevice) async throws -> String {
         let output = try await shell(source.id, """
@@ -288,7 +259,7 @@ actor HDC {
         var errorDescription: String? { "HDC 连接失败，请检查无线调试开关、IP 地址和端口。" }
     }
 
-    func enableWireless(from source: TestDevice, existing: TestDevice? = nil) async throws -> String {
+    func enableWireless(from source: TestDevice, existing: TestDevice? = nil, allowPortRestart: Bool = false) async throws -> String {
         guard source.platform == .harmonyOS, source.transport == "USB", source.state == "device",
               let identity = source.hardwareSerial else {
             throw CommandError.failed("请先连接 Harmony 手机并授权 USB 调试，再重新查找设备。")
@@ -305,6 +276,7 @@ actor HDC {
             do {
                 return try await self.open(key, expected: identity)
             } catch is Unreachable {
+                guard allowPortRestart else { throw WirelessPortClosed() }
                 return try await self.enablePortAndConnect(source, key: key, identity: identity)
             }
         }
@@ -323,7 +295,12 @@ actor HDC {
             throw CommandError.failed("设备连接或 Wi-Fi 地址已变化，请重新查找，或改用「输入地址」。")
         }
         guard !closed else { throw CancellationError() }
-        let reply = try? await run(["-t", source.id, "tmode", "port", "5555"])
+        let reply: String?
+        do {
+            let lease = try DeviceLease("hdc:" + identity, exclusive: true)
+            defer { withExtendedLifetime(lease) {} }
+            reply = try? await run(["-t", source.id, "tmode", "port", "5555"])
+        }
         guard reply?.localizedCaseInsensitiveContains("set device run mode successful") == true else {
             throw CommandError.failed("无法自动开启无线调试，请在手机「开发者选项」中开启后重试，或改用「输入地址」。")
         }
@@ -335,6 +312,27 @@ actor HDC {
             } catch is Unreachable where attempt < 3 { continue }
         }
         throw Unreachable()
+    }
+
+    // History retries may read existing transports but must never switch debug modes.
+    func reconnect(_ peer: WirelessPeer, known: [TestDevice]) async throws -> String {
+        return try await perform {
+            let key = try await peer.harmonyEndpoint(live: self.targets(), known: known,
+                identity: { try await self.shell($0, "bm get -u", timeout: 3) },
+                currentAddress: { target in
+                    var usb = target
+                    usb.hardwareSerial = peer.serial
+                    return try await self.usbAddress(usb)
+                })
+            try Task.checkCancellation()
+            do {
+                return try await self.open(key, expected: peer.serial, history: true)
+            } catch CommandError.timeout {
+                throw CommandError.failed("连接 \(key) 超时。请检查同一 Wi-Fi 和手机无线调试端口，或接 USB 授权后重试。")
+            } catch is Unreachable {
+                throw CommandError.failed("无法连接 \(key)。请确认手机和 Mac 在同一 Wi-Fi，并在「开发者选项 → 无线调试」检查开关与端口。地址变化时可接 USB 授权后重连，或在「手动连接 → Harmony」输入新地址。")
+            }
+        }
     }
 
     func connect(_ input: String, expected: String? = nil) async throws {
@@ -353,11 +351,11 @@ actor HDC {
     private func checkIdentity(_ key: String, expected: String) async throws {
         let output = try await shell(key, "bm get -u", timeout: 3)
         guard Self.identity(from: output) == expected else {
-            throw CommandError.failed("无法确认 Wi-Fi 和 USB 是同一台手机，已取消切换。")
+            throw CommandError.failed("无法核实目标设备身份，已保留现有连接。请核对无线调试地址或通过 USB 确认原设备。")
         }
     }
 
-    private func open(_ key: String, expected: String? = nil) async throws -> String {
+    private func open(_ key: String, expected: String? = nil, history: Bool = false) async throws -> String {
         // HDC can retain an Offline row long after -remove has succeeded.
         if let previous = try await targets().first(where: { $0.id == key && $0.state != "offline" }) {
             guard previous.isWireless, previous.state == "device" else {
@@ -382,8 +380,8 @@ actor HDC {
         let output = try? await shell(key, "bm get -u", timeout: 3)
         if let identity = output.flatMap(Self.identity) {
             if let expected, expected != identity {
-                try? await remove(key, identity: identity)
-                throw CommandError.failed("Wi-Fi 地址对应的是另一台手机，已取消切换。")
+                if !history { _ = try? await remove(key, identity: identity) }
+                throw CommandError.failed("地址对应的是另一台手机，已取消连接。请核对无线调试地址或接入原手机的 USB 后重试。")
             }
             owned[key] = identity
         } else if expected != nil {
@@ -398,7 +396,7 @@ actor HDC {
             throw CommandError.failed("这条连接由共享 HDC 管理，已保留。")
         }
         _ = try await perform {
-            try await self.remove(device.id, identity: identity)
+            guard try await self.remove(device.id, identity: identity) else { return device.id }
             if try await self.targets().contains(where: { $0.id == device.id && $0.state == "device" }) {
                 throw CommandError.failed("HDC 尚未断开此设备，请重试。")
             }
@@ -407,12 +405,21 @@ actor HDC {
         owned.removeValue(forKey: device.id)
     }
 
-    nonisolated private func remove(_ key: String, identity: String) async throws {
+    // A peer using this transport keeps it alive. Only detach locally in that case.
+    @discardableResult
+    nonisolated private func remove(_ key: String, identity: String) async throws -> Bool {
+        guard let lease = try? DeviceLease("hdc:" + identity, exclusive: true),
+              let endpoint = try? DeviceLease("wifi:" + ADB.hostPart(key), exclusive: true) else { return false }
+        defer { withExtendedLifetime(endpoint) {} }
+        defer { withExtendedLifetime(lease) {} }
         let output = try await shell(key, "bm get -u", timeout: 2)
         guard Self.identity(from: output) == identity else {
             throw CommandError.failed("Harmony 设备身份已变更，已保留当前连接。")
         }
+        // Only detach locally if another XPin app is recording or discovery failed.
+        guard (try? CapturePresence.requireIdle("hdc:" + identity)) != nil else { return false }
         _ = try await run(["tconn", key, "-remove"], timeout: 3)
+        return true
     }
 
     func closeWirelessSession() async {
@@ -426,8 +433,10 @@ actor HDC {
         await withTaskGroup(of: Void.self) { group in
             for target in current where target.isWireless && target.state == "device" {
                 guard let identity = links[target.id] else { continue }
-                group.addTask { try? await self.remove(target.id, identity: identity) }
+                group.addTask { _ = try? await self.remove(target.id, identity: identity) }
             }
         }
     }
 }
+
+extension HDC: HDCParsing {}

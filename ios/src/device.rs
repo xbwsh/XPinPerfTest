@@ -147,9 +147,12 @@ async fn lan_jobs(allowed: BTreeSet<String>) -> Result<LanJobs> {
     if allowed.is_empty() {
         return Ok(jobs);
     }
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
     for ips in bonjour::targets().await? {
+        let slots = slots.clone();
         let ids = allowed.clone();
         jobs.spawn(async move {
+            let _slot = slots.acquire().await?;
             let mut timed_out = false;
             for ip in ips {
                 match timeout(Duration::from_secs(2), direct(ip, &ids)).await {
@@ -201,12 +204,21 @@ pub async fn open(target: &str) -> Result<Phone> {
 
 #[derive(Default)]
 struct Options {
+    only: Option<String>,
     known: BTreeSet<String>,
     excluded: BTreeSet<String>,
 }
 impl Options {
     fn parse(args: &[&str]) -> Result<Self> {
         let mut opts = Self::default();
+        if args.first() == Some(&"--only") {
+            ensure!(args.len() == 2, "只能指定一台无线设备");
+            let serial = args[1].strip_prefix("wifi:").filter(|s| !s.is_empty())
+                .context("缺少 iPhone 无线设备标识")?;
+            opts.only = Some(args[1].into());
+            opts.known.insert(serial.into());
+            return Ok(opts);
+        }
         let mut it = args.iter().copied();
         while let Some(arg) = it.next() {
             if arg == "--exclude" {
@@ -314,11 +326,15 @@ pub async fn devices(args: &[&str]) -> Result<Value> {
     let mut opts = Options::parse(args)?;
     let mut scan = Scan::default();
     let mut jobs = JoinSet::new();
+    let mut trust_failed = false;
     if let Ok(Ok(list)) = timeout(Duration::from_millis(1100), mux()).await {
         for d in list {
             let Some(id) = key(&d) else {
                 continue;
             };
+            if opts.only.as_ref().is_some_and(|target| target != &id) {
+                continue;
+            }
             opts.known.insert(d.udid.clone());
             if opts.excluded.contains(&id) {
                 continue;
@@ -337,7 +353,10 @@ pub async fn devices(args: &[&str]) -> Result<Value> {
     }
     while let Some(job) = jobs.join_next().await {
         match job {
-            Ok((id, result)) => scan.record(id, result),
+            Ok((id, result)) => {
+                trust_failed |= result.as_ref().is_err_and(|e| e.to_string() == TRUST);
+                scan.record(id, result);
+            }
             Err(_) => {
                 scan.usb_incomplete = true;
                 scan.wifi_incomplete = true;
@@ -350,6 +369,15 @@ pub async fn devices(args: &[&str]) -> Result<Value> {
         Ok(Ok(()))
     ) {
         scan.wifi_incomplete = true;
+    }
+    if opts.only.is_some() && scan.found.is_empty() {
+        if trust_failed {
+            bail!("iPhone 信任验证未通过。请解锁手机，必要时接入 USB 并确认信任此电脑。");
+        }
+        if scan.wifi_incomplete || !scan.failed.is_empty() {
+            bail!("未能确认 iPhone 无线连接。请解锁手机，检查同一 Wi-Fi 和本地网络权限后重试。");
+        }
+        bail!("未发现这台 iPhone。请唤醒手机并确认同一 Wi-Fi，必要时通过 USB 检查信任和 Finder 无线连接设置。");
     }
     Ok(scan.finish())
 }
@@ -382,6 +410,14 @@ pub async fn apps(target: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_wifi_limits_fallback_to_selected_phone() {
+        let opt = Options::parse(&["--only", "wifi:A"]).unwrap();
+        assert_eq!(opt.only.as_deref(), Some("wifi:A"));
+        assert_eq!(opt.fallback(&BTreeMap::new()), BTreeSet::from(["A".into()]));
+        assert!(Options::parse(&["--only", "wifi:"]).is_err());
+        assert!(Options::parse(&["--only", "wifi:A", "--known", "B"]).is_err());
+    }
     #[test]
     fn exclusions_are_transport_specific() {
         let opt = Options::parse(&[

@@ -1,3 +1,4 @@
+import XPinCore
 import SwiftUI
 
 struct ManualConnectionButton: View {
@@ -19,11 +20,7 @@ struct ManualConnectionButton: View {
 
 @MainActor
 struct WirelessPanel: View {
-    private enum Method: String {
-        case pair = "配对码"
-        case address = "输入地址"
-    }
-
+    private typealias Method = LinkMethod
     @ObservedObject var center: DeviceCenter
     @ViewState private var platform: DevicePlatform
     @ViewState private var method: Method
@@ -57,14 +54,12 @@ struct WirelessPanel: View {
                 }
                 .buttonStyle(.plain).foregroundStyle(muted).accessibilityLabel("关闭手动连接")
             }
-            platformPicker
-            Group {
-                if platform == .android { methodPicker }
-                else { harmonyHeader }
+            LinkPicker(platform: $platform, method: $method, hasHDC: center.hasHDC, busy: busy) {
+                showStatus = false
             }
-            .frame(height: 26, alignment: .bottom)
             VStack(alignment: .leading, spacing: 10) {
                 feedback.frame(height: 44, alignment: .center)
+                    .motion(center.wirelessMessage)
                 Group {
                     if platform == .harmonyOS && !center.hasHDC {
                         Button(center.refreshing ? "正在检测…" : "重新检测 HDC") {
@@ -97,56 +92,6 @@ struct WirelessPanel: View {
         }
     }
 
-    private var platformPicker: some View {
-        HStack(spacing: 4) {
-            ForEach([DevicePlatform.android, .harmonyOS]) { item in
-                let selected = platform == item
-                Button {
-                    if !selected { platform = item; showStatus = false }
-                } label: {
-                    Text(item.rawValue)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(selected ? accent : muted)
-                        .frame(maxWidth: .infinity).frame(height: 32)
-                        .background(selected ? accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .padding(4)
-        .background(canvas, in: RoundedRectangle(cornerRadius: 10))
-        .disabled(busy)
-    }
-
-    private var methodPicker: some View {
-        let methods: [Method] = [.pair, .address]
-        return HStack(spacing: 0) {
-            ForEach(methods, id: \.self) { item in
-                let selected = method == item
-                Button {
-                    method = item
-                    showStatus = false
-                } label: {
-                    Text(item.rawValue)
-                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? Color.primary : muted)
-                        .padding(.bottom, 10)
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                        .overlay(alignment: .bottom) {
-                            Capsule().fill(selected ? accent : .clear).frame(width: 40, height: 2)
-                        }
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .background(alignment: .bottom) { Rectangle().fill(hairline).frame(height: 1) }
-        .disabled(busy)
-    }
-
     private func hint(_ message: String, color: Color = muted) -> some View {
         Text(message).font(.system(size: 12)).foregroundStyle(color).lineSpacing(2)
             .fixedSize(horizontal: false, vertical: true)
@@ -160,17 +105,6 @@ struct WirelessPanel: View {
             .background(canvas, in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairline))
             .accessibilityLabel(title)
-    }
-
-    private var harmonyHeader: some View {
-        HStack(spacing: 6) {
-            Label("无线调试", systemImage: "wifi").font(.system(size: 13, weight: .semibold))
-            Spacer()
-            Circle().fill(center.hasHDC ? accent : warningColor).frame(width: 6, height: 6)
-            Text(center.hasHDC ? "HDC 可用" : "HDC 不可用").font(.caption).foregroundStyle(muted)
-        }
-        .padding(.bottom, 10)
-        .background(alignment: .bottom) { Rectangle().fill(hairline).frame(height: 1) }
     }
 
     private var instructions: String {

@@ -1,3 +1,4 @@
+import XPinCore
 import SwiftUI
 
 struct MetricPane: View {
@@ -127,6 +128,8 @@ struct MetricPane: View {
         }
     }
 
+    private enum Card { case fps, low, power, cpu }
+
     private func metricGrid(_ stats: MetricSummaries?) -> some View {
         GeometryReader { viewport in
             // Fit the rows to the space left by the fixed controls and selection.
@@ -141,16 +144,17 @@ struct MetricPane: View {
 
             ScrollView(.vertical) {
                 LazyVGrid(columns: grid, spacing: spacing) {
-                    fpsChart(cardHeight, stats?.fps)
-                    if columns == 1 {
-                        lowFPSChart(cardHeight, stats?.lowFPS)
-                        powerChart(cardHeight, stats?.power)
-                    } else {
-                        powerChart(cardHeight, stats?.power)
-                        lowFPSChart(cardHeight, stats?.lowFPS)
+                    ForEach(columns == 1 ? [Card.fps, .low, .power, .cpu] : [.fps, .power, .low, .cpu], id: \.self) { card in
+                        switch card {
+                        case .fps: fpsChart(cardHeight, stats?.fps)
+                        case .low: lowFPSChart(cardHeight, stats?.lowFPS)
+                        case .power: powerChart(cardHeight, stats?.power)
+                        case .cpu: cpuChart(cardHeight, stats?.cpu)
+                        }
                     }
-                    cpuChart(cardHeight, stats?.cpu)
                 }
+                .motion(columns, duration: 0.25)
+                .modifier(EditFeedback(revision: monitor.editRevision))
                 .allowsHitTesting(!monitor.editing)
                 .contextMenu { chartMenu }
                 // Leave the trailing margin for Macs with always-visible scroll bars.
@@ -223,6 +227,7 @@ struct MetricPane: View {
             }
             .lineLimit(1).minimumScaleFactor(0.75)
             .frame(width: 202, alignment: .leading)
+            .fadingLabel(window != nil, duration: 0.15)
             Rectangle()
                 .fill(hairline)
                 .frame(width: 1)

@@ -85,6 +85,7 @@ struct MetricChart: View {
         }
         .padding(.vertical, 14)
         .padding(.horizontal, 16)
+        .transaction { $0.animation = nil }
         .frame(height: height)
         .background(panel, in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).stroke(hairline))

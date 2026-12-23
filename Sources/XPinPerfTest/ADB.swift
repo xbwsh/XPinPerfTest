@@ -1,3 +1,4 @@
+import XPinCore
 import Foundation
 import Darwin
 
@@ -98,7 +99,8 @@ struct ApplicationList: Sendable {
     var complete: Bool { catalogError == nil }
 }
 
-struct ADB: Sendable {
+struct ADB: Sendable, AndroidLink {
+    typealias Row = TestDevice
     let executable: URL
     private let identityCache = IdentityCache()
     private let wireless: WirelessADBServer
@@ -109,7 +111,7 @@ struct ADB: Sendable {
     init(executable: URL, checkSharedServer: Bool = false) {
         sharedCheck = checkSharedServer ? SharedADBCheck() : nil
         self.executable = executable
-        wireless = WirelessADBServer(executable: executable)
+        wireless = WirelessADBServer(executable: executable, application: "XPinPerfTest")
     }
 
     /// Use a specific transport while recording. Reusing an IP should never
@@ -159,22 +161,6 @@ struct ADB: Sendable {
             entries[Key(device)] = (transport, device.model, identity)
         }
     }
-
-    private static let nameProperties = [
-        "ro.product.marketname",
-        "ro.vivo.market.name",
-        "ro.oppo.market.name",
-        "ro.vendor.oplus.market.name",
-        "ro.vendor.oplus.market.enname",
-        "ro.oplus.market.name",
-        "ro.product.market_name",
-        "ro.config.marketing_name",
-        "ro.semc.product.name",
-        "ro.product.vendor.marketname",
-        "ro.product.odm.marketname",
-        "ro.product.system.marketname",
-        "persist.sys.device_name",
-    ]
 
     static func locate() -> ADB? {
         let environment = ProcessInfo.processInfo.environment
@@ -305,99 +291,6 @@ struct ADB: Sendable {
         return "\(a)/\(b)"
     }
 
-    static func hardwareSerial(from output: String) -> String? {
-        for line in output.split(separator: "\n") {
-            let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard text.hasPrefix("XPIN_SERIAL=") else { continue }
-            let value = text.dropFirst("XPIN_SERIAL=".count)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty, value.lowercased() != "unknown" { return value }
-        }
-        return nil
-    }
-
-    static func marketingName(from output: String) -> String? {
-        var values: [String: String] = [:]
-        for line in output.split(separator: "\n") {
-            let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let equals = text.firstIndex(of: "="), equals > text.startIndex else { continue }
-            let key = String(text[..<equals])
-            let value = text[text.index(after: equals)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty { values[key] = value }
-        }
-        for key in nameProperties {
-            if let value = values[key], !value.isEmpty { return value }
-        }
-        return nil
-    }
-
-    static func marketingName(from output: String, key: String) -> String? {
-        for line in output.split(separator: "\n") {
-            let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard text.hasPrefix(key + "=") else { continue }
-            let value = text.dropFirst(key.count + 1)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty, value.lowercased() != "unknown" { return value }
-        }
-        return nil
-    }
-
-    static func isWirelessSerial(_ serial: String) -> Bool {
-        serial.contains(":") || serial.contains("_adb-tls-connect._tcp")
-    }
-
-    static func normalizedConnectAddress(_ raw: String) -> String {
-        let address = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !address.isEmpty, !address.contains(":") else { return address }
-        return address + ":5555"
-    }
-
-    static func mdnsWirelessAddresses(_ output: String, excluding: Set<String> = []) -> [String] {
-        var seen = Set<String>()
-        var addresses: [String] = []
-        for line in output.split(separator: "\n") {
-            let fields = line.split(whereSeparator: { $0.isWhitespace })
-            guard fields.count >= 3, String(fields[1]) == "_adb-tls-connect._tcp" else { continue }
-            let address = String(fields[fields.count - 1])
-            // adb devices can list a service name instead of its IP address.
-            let service = "\(fields[0]).\(fields[1])"
-            guard address.contains(":"), !excluding.contains(service),
-                  !isExcluded(address, excluding: excluding) else { continue }
-            if seen.insert(address).inserted { addresses.append(address) }
-        }
-        return addresses
-    }
-
-    static func wifiIPv4(_ output: String) -> String? {
-        var interface = ""
-        var preferred: String?
-        var fallback: String?
-        for rawLine in output.split(separator: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if !line.hasPrefix("inet ") && !line.hasPrefix("inet6 ") {
-                if let colon = line.firstIndex(of: ":") {
-                    let tail = line[line.index(after: colon)...]
-                        .drop(while: { $0 == " " || $0 == "\t" })
-                    if let end = tail.firstIndex(where: { $0 == ":" || $0 == " " || $0 == "<" }) {
-                        let name = String(tail[..<end])
-                        if !name.isEmpty { interface = name }
-                    }
-                }
-            }
-            guard !line.hasPrefix("inet6 "),
-                  let range = line.range(of: #"(?<![0-9])(?:\d{1,3}\.){3}\d{1,3}(?![0-9])"#,
-                                         options: .regularExpression) else { continue }
-            let ip = String(line[range])
-            if ip.hasPrefix("127.") { continue }
-            if interface.localizedCaseInsensitiveContains("wlan") || interface.localizedCaseInsensitiveContains("wifi") {
-                if preferred == nil { preferred = ip }
-            } else if fallback == nil {
-                fallback = ip
-            }
-        }
-        return preferred ?? fallback
-    }
-
     private func connectOnce(address: String) async throws -> String {
         let output = try await run(["connect", address], timeout: 8)
         let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -436,27 +329,22 @@ struct ADB: Sendable {
         (try? await run(["mdns", "services"], timeout: 3)) ?? ""
     }
 
-    func reconnect(address: String, serial: String) async throws {
-        let before = try await devices(verifyWireless: true, onlyAddress: address)
-        if before.contains(where: { $0.isWireless && $0.state == "device" && $0.hardwareSerial == serial }) { return }
-        guard !before.contains(where: { $0.id == address && $0.state != "offline" }) else {
-            throw CommandError.failed("无线地址已占用，无法确认原设备。")
-        }
-        _ = try await connect(address: address)
-        let after = try await devices(verifyWireless: true, onlyAddress: address)
-        guard let link = after.first(where: { $0.id == address && $0.state == "device" }) else {
-            throw CommandError.failed("尚未确认无线连接，请检查手机的调试授权。")
-        }
-        guard link.hardwareSerial == serial else {
-            // Never remove a shared transport or other ports of a different phone.
-            if let session = link.adbSessionID, let transport = link.transportID {
-                let client = scoped(to: session)
-                if let list = try? await client.transports(),
-                   list.contains(where: { $0.id == address && $0.transportID == transport }) {
-                    _ = try? await client.run(["disconnect", address], timeout: 3)
-                }
+    typealias PortClosed = WirelessPortClosed
+
+    func sharedTransports() async throws -> [TestDevice] { try await scoped(to: nil).transports() }
+    func verifiedTransports(_ address: String) async throws -> [TestDevice] {
+        try await devices(verifyWireless: true, onlyAddress: address)
+    }
+    func usbInfo(_ source: TestDevice, command: String) async throws -> String {
+        try await pinned(to: source).shell(source.id, command)
+    }
+    func discardNewTransport(_ link: TestDevice, address: String) async {
+        if let session = link.adbSessionID, let transport = link.transportID {
+            let client = scoped(to: session)
+            if let list = try? await client.transports(),
+               list.contains(where: { $0.id == address && $0.transportID == transport }) {
+                _ = try? await client.run(["disconnect", address], timeout: 3)
             }
-            throw CommandError.failed("无线地址对应的设备身份不符或无法确认，请检查手机地址。")
         }
     }
 
@@ -487,12 +375,6 @@ struct ADB: Sendable {
         return try await scoped(to: id).pairOnce(address: address, code: code)
     }
 
-    static func isExcluded(_ address: String, excluding: Set<String>) -> Bool {
-        if excluding.contains(address) { return true }
-        let host = hostPart(address)
-        return excluding.contains(host) || excluding.contains { $0.hasPrefix(host + ":") }
-    }
-
     func connectDiscoveredWireless(retries: Int = 1, excluding: Set<String> = [], host: String) async throws -> [String] {
         var unreachable: Unreachable?
         for attempt in 0..<max(1, retries) {
@@ -518,15 +400,6 @@ struct ADB: Sendable {
         // Offer recovery only for a phone the user explicitly paired.
         if let unreachable { throw unreachable }
         return []
-    }
-
-    static func hostPart(_ address: String) -> String {
-        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("["), let bracket = trimmed.firstIndex(of: "]") {
-            return String(trimmed[...bracket])
-        }
-        guard let colon = trimmed.lastIndex(of: ":"), !trimmed[..<colon].contains(":") else { return trimmed }
-        return String(trimmed[..<colon])
     }
 
     func disconnect(_ device: TestDevice) async throws -> Set<String> {
@@ -565,30 +438,25 @@ struct ADB: Sendable {
         await wireless.stop()
     }
 
-    func wifiIPv4Address(device: String) async throws -> String {
-        let output = try await shell(device,
-            "ip -f inet addr show wlan0 2>/dev/null || ip -f inet addr show 2>/dev/null")
-        guard let ip = Self.wifiIPv4(output) else {
-            throw CommandError.failed("未找到手机的 Wi‑Fi IP，请确认手机和 Mac 连接同一 Wi‑Fi。")
+    func openConfirmedPort(_ source: TestDevice, serial: String) async throws -> TestDevice {
+        let address = try await usbEndpoint(source, serial: serial, fallback: 5555)
+        guard address.hasSuffix(":5555"), source.transportID != nil else {
+            throw CommandError.failed("调试端口或 USB 连接已变化，请重新查找。")
         }
-        return ip
-    }
-
-    func enableWireless(device: String, port: Int = 5555) async throws -> String {
-        let ip = try await wifiIPv4Address(device: device)
-        _ = try await run(selector(device) + ["tcpip", String(port)], timeout: 10)
-        let address = "\(ip):\(port)"
-        var lastError: Error = CommandError.failed("无法连接 \(address)")
+        try Task.checkCancellation()
+        let client = pinned(to: source)
+        do {
+            let phone = try DeviceLease("android:" + serial, exclusive: true)
+            let endpoint = try DeviceLease("wifi:" + Self.hostPart(address), exclusive: true)
+            defer { withExtendedLifetime((phone, endpoint)) {} }
+            _ = try await client.run(client.selector(source.id) + ["tcpip", "5555"], timeout: 10)
+        }
         for attempt in 0..<5 {
-            if attempt > 0 { try? await Task.sleep(for: .milliseconds(800)) }
-            do {
-                _ = try await connect(address: address)
-                return address
-            } catch {
-                lastError = error
-            }
+            try await Task.sleep(for: .milliseconds(800))
+            do { return try await reconnect(address: address, serial: serial) }
+            catch let error as CommandError where attempt < 4 && error.localizedDescription.localizedCaseInsensitiveContains("connection refused") { continue }
         }
-        throw lastError
+        throw PortClosed()
     }
 
     func applications(device: String, catalog: URL?) async throws -> ApplicationList {
@@ -672,10 +540,6 @@ struct ADB: Sendable {
         try await run(selector(device) + ["shell", command], timeout: timeout)
     }
 
-    static func quote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
     private func run(_ arguments: [String], timeout: Double = 6, input: URL? = nil) async throws -> String {
         if let sessionID {
             return try await wireless.run(on: sessionID, arguments, timeout: timeout, input: input)
@@ -688,71 +552,4 @@ struct ADB: Sendable {
     }
 }
 
-/// Query the shared server without invoking an ADB client that could restart it.
-/// Only the independently managed private server bypasses this check.
-actor SharedADBCheck {
-    private var clientVersion: Int?
-    static let incompatible = CommandError.failed("共享 ADB 版本不兼容或无法核实，已跳过访问以保护其他工具的连接。请使用与现有服务兼容的 ADB。")
-
-    static func version(_ reply: [UInt8]) throws -> Int {
-        guard reply.count == 12, reply.starts(with: "OKAY0004".utf8),
-              let value = Int(String(decoding: reply.suffix(4), as: UTF8.self), radix: 16),
-              value > 0 else { throw incompatible }
-        return value
-    }
-
-    func validate(_ executable: URL) async throws {
-        let env = ProcessInfo.processInfo.environment
-        guard env["ADB_SERVER_SOCKET"] == nil,
-              ["localhost", "127.0.0.1"].contains(env["ANDROID_ADB_SERVER_ADDRESS"] ?? "127.0.0.1"),
-              let port = UInt16(env["ANDROID_ADB_SERVER_PORT"] ?? "5037"), port > 0 else {
-            throw Self.incompatible
-        }
-        if clientVersion == nil {
-            let output = try await Subprocess.run(executable, ["version"], timeout: 2)
-            guard let first = output.split(separator: "\n").first, first.hasPrefix("Android Debug Bridge version "),
-                  let number = first.split(separator: ".").last, let value = Int(number) else {
-                throw Self.incompatible
-            }
-            clientVersion = value
-        }
-        // Keep blocking socket I/O off the main actor and the sampling executor.
-        let server = try await Task.detached(priority: .utility) { try Self.readVersion(port: port) }.value
-        try Self.check(server: server, client: clientVersion)
-    }
-
-    static func check(server: Int?, client: Int?) throws {
-        if let server, server != client { throw incompatible }
-    }
-
-    static func readVersion(port: UInt16) throws -> Int? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw incompatible }
-        defer { Darwin.close(fd) }
-        var limit = timeval(tv_sec: 0, tv_usec: 500000)
-        var one: Int32 = 1
-        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0
-        else { throw incompatible }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        addr.sin_port = port.bigEndian
-        let result = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if result != 0 {
-            if errno == ECONNREFUSED { return nil }
-            throw incompatible
-        }
-        let request = Array("000chost:version".utf8)
-        var response = [UInt8](repeating: 0, count: 12)
-        guard Darwin.send(fd, request, request.count, 0) == request.count,
-              Darwin.recv(fd, &response, 12, MSG_WAITALL) == 12 else { throw incompatible }
-        return try version(response)
-    }
-}
+typealias SharedADBCheck = XPinCore.SharedADBCheck

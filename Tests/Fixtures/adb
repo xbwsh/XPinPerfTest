@@ -37,7 +37,11 @@ case "$1" in
         echo 'List of devices attached'
         if test "$scope" = private; then
             if test -f "$socket.target" && ! test -f target-disconnected; then
-                echo '192.0.2.3:44444 device model:Target transport_id:9'
+                if test -f default-port; then
+                    echo '192.0.2.3:5555 device model:Target transport_id:9'
+                else
+                    echo '192.0.2.3:44444 device model:Target transport_id:9'
+                fi
             fi
             if test -f extra-ports && ! test -f alias-disconnected; then
                 echo '192.0.2.3:5555 device model:Target transport_id:10'
@@ -88,7 +92,9 @@ case "$1" in
             touch connecting
             exec sleep 10
         fi
-        if test -f no-route && ! test -f server-restarted; then
+        if test -f port-closed; then
+            echo "failed to connect to '$2': Connection refused"
+        elif test -f no-route && ! test -f server-restarted; then
             echo "failed to connect to '$2': No route to host"
         elif test "$2" = "192.0.2.3:44444" || test "$2" = "192.0.2.3:5555"; then
             if test -f target-disconnected; then mv target-disconnected previous-disconnect; fi
@@ -98,11 +104,17 @@ case "$1" in
         fi
         ;;
     mdns)
+        if test -f fresh-advert; then echo "adb-serial9-mdns _adb-tls-connect._tcp 192.168.2.3:44444"; fi
         echo 'unrelated _adb-tls-connect._tcp 192.0.2.1:5555'
         if test -f target-present; then echo 'target _adb-tls-connect._tcp 192.0.2.3:44444'; fi
         ;;
     -t|-s)
         case "$*" in
+            *tcpip*) rm -f port-closed; echo restarting ;;
+            *service.adb.tcp.port*)
+                echo "XPIN_SERIAL=serial9"
+                printf '1: wlan0: <UP>\n    inet 192.0.2.3/24\n'
+                ;;
             *getprop*)
                 case "$2" in
                     10|12) echo "XPIN_SERIAL=serial9" ;;

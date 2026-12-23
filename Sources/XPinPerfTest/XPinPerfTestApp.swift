@@ -1,4 +1,6 @@
+import XPinCore
 import AppKit
+import QuartzCore
 import UniformTypeIdentifiers
 import SwiftUI
 
@@ -28,6 +30,7 @@ struct XPinPerfTestApp: App {
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 struct Dashboard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
     @AppStorage("appAppearance") private var appearance = AppAppearance.system
     @ObservedObject var center: DeviceCenter
@@ -58,19 +61,8 @@ struct Dashboard: View {
                 .padding(.bottom, 19)
 
                 HStack(spacing: 8) {
-                    Button(action: search) {
-                        HStack(spacing: 7) {
-                            if center.refreshing {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                            Text(center.refreshing ? "查找中…" : "查找设备")
-                        }.frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(MonitorButtonStyle())
-                    .disabled(center.refreshing || center.wirelessBusy)
-                    .accessibilityLabel("查找设备")
+                    FindDevicesButton(scanning: center.refreshing, action: search)
+                        .disabled(center.refreshing || center.wirelessBusy)
                     ManualConnectionButton(center: center)
                 }.padding(.horizontal, 12)
                 DeviceSidebar(center: center)
@@ -150,24 +142,38 @@ struct Dashboard: View {
             .frame(width: 256)
             .background(sidebar)
             Rectangle().fill(hairline).frame(width: 1)
-            if let monitor = center.selected {
-                if monitor.unloaded != nil {
-                    ProgressView("正在载入测试记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            ZStack {
+                if let monitor = center.selected {
+                    if monitor.unloaded != nil {
+                        ProgressView("正在载入测试记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        SessionPane(center: center, monitor: monitor)
+                            .id(monitor.id)
+                            .transition(.opacity)
+                    }
                 } else {
-                    SessionPane(center: center, monitor: monitor)
-                        .id(monitor.id)
+                    ConnectionGuide(center: center, search: search)
                 }
-            } else {
-                ConnectionGuide(center: center, search: search)
             }
+            .motion(center.selection)
         }
         .background(canvas.ignoresSafeArea())
         .onAppear {
+            if automaticTasks { CapturePresence.shared.start() }
             appearance.apply()
             AppArtwork.updateDock(scheme)
         }
         .onChange(of: appearance) { $0.apply() }
-        .onChange(of: scheme) { AppArtwork.updateDock($0) }
+        .onChange(of: scheme) { newScheme in
+            // Crossfade the rendered window once, without interpolating chart data.
+            if !reduced, let layer = NSApp.mainWindow?.contentView?.layer {
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = 0.25
+                layer.add(fade, forKey: "appearance")
+            }
+            AppArtwork.updateDock(newScheme)
+        }
         .task { if automaticTasks { await center.discoverAtLaunch() } }
         .task(id: center.hasSearched ? center.running : nil) {
             if automaticTasks { await center.watchDevices() }

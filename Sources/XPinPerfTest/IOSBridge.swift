@@ -77,6 +77,14 @@ struct IOSBridge: Sendable {
         return try await list(arguments, timeout: 12)
     }
 
+    func reconnect(_ peer: WirelessPeer) async throws -> TestDevice {
+        let result: DeviceList = try await list(["devices", "--only", peer.address], timeout: 12)
+        guard let match = result.devices.first(where: { WirelessPeer($0)?.id == peer.id }) else {
+            throw CommandError.failed("未发现目标 iPhone，请唤醒手机并检查同一 Wi-Fi 和信任状态。")
+        }
+        return match
+    }
+
     func apps(device: String) async throws -> [InstalledApp] {
         let items: [InstalledApp] = try await list(["apps", device], timeout: 18)
         return items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

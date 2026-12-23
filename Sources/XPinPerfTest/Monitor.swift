@@ -1,13 +1,9 @@
+import XPinCore
 import Foundation
 import CoreGraphics
 import Combine
 
-enum DevicePlatform: String, CaseIterable, Identifiable, Codable {
-    case android = "Android"
-    case iPhone = "iPhone"
-    case harmonyOS = "Harmony"
-    var id: Self { self }
-}
+typealias DevicePlatform = XPinCore.DevicePlatform
 
 /// Only the four annotation overlays observe pointer motion. Relative coordinates
 /// keep charts of different sizes aligned as the visible time range changes.
@@ -72,6 +68,8 @@ final class Monitor: ObservableObject, Identifiable {
         get { chartInteraction.selection }
         set { chartInteraction.selection = newValue }
     }
+    private(set) var editRevision: UInt64 = 0
+    private(set) var exportSuccessRevision: UInt64 = 0
     private(set) var sampleRevision: UInt64 = 0
     var metricIndex: MetricIndex { timeline.metrics }
     @Published var exportMessage = ""
@@ -204,8 +202,15 @@ final class Monitor: ObservableObject, Identifiable {
             exportMessage = ""
         }
     }
+    private var announcedKey: String?
     @Published private(set) var running = false {
-        didSet { if running != oldValue { onStateChange?() } }
+        didSet {
+            guard running != oldValue else { return }
+            let key = announcedKey ?? device.physicalID
+            announcedKey = running ? key : nil
+            CapturePresence.shared.set(key, kind: .performance, active: running)
+            onStateChange?()
+        }
     }
     var onStateChange: (() -> Void)?
     @Published private(set) var packageMessage = ""
@@ -247,13 +252,24 @@ final class Monitor: ObservableObject, Identifiable {
         self.ios = ios
         self.hdc = hdc
         self.catalog = catalog
+        protectSharedHarmony()
+    }
+
+    // Preserve a link borrowed from another dashboard even between recordings.
+    private var borrowedLink: DeviceLease?
+    private func protectSharedHarmony() {
+        borrowedLink = nil
+        guard hdc != nil, device.platform == .harmonyOS, device.isWireless,
+              device.hdcOwned != true, let serial = device.hardwareSerial else { return }
+        borrowedLink = try? DeviceLease("hdc:" + serial)
     }
 
     func confirm(_ newDevice: TestDevice, adb: ADB?) {
         misses = 0
-        if connection != .online { connection = .online }
+        if connection != .online { connection = .online; protectSharedHarmony() }
         if newDevice != device {
             device = newDevice
+            protectSharedHarmony()
             self.adb = adb?.pinned(to: newDevice)
         }
     }
@@ -274,6 +290,7 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     func disconnect() {
+        borrowedLink = nil
         connection = .offline
         packages = packages.filter { $0.id == recordedBundleID }
         invalidateForeground()
@@ -526,14 +543,25 @@ final class Monitor: ObservableObject, Identifiable {
         return true
     }
 
+    private var connectionLeases: [DeviceLease] = []
+
     func start() {
         guard canStart, !running else { return }
+        let leases: [DeviceLease]
+        do {
+            leases = device.platform == .iPhone ? [] : try DeviceLease.reading(
+                device.physicalID, endpoint: device.isWireless ? ADB.hostPart(device.id) : nil)
+        } catch {
+            sessionMessage = error.localizedDescription
+            return
+        }
         invalidateForeground()
         sessionMessage = ""
         if hasRecording {
             guard let onArchive else { return }
             onArchive(archivedRecording())
         }
+        connectionLeases = leases
         beginRecording()
         switch selectedPlatform {
         case .android:
@@ -700,6 +728,7 @@ final class Monitor: ObservableObject, Identifiable {
         }.value
         updated.catchUp(with: timeline)
         timeline = updated
+        editRevision &+= 1
         checkpoint()
         sampleRevision &+= 1
         chartInteraction.reset()
@@ -771,6 +800,7 @@ final class Monitor: ObservableObject, Identifiable {
             // Samples may have arrived while the workbook was being written.
             lastExport = state
             checkpoint()
+            exportSuccessRevision &+= 1
             exportMessage = "已导出 \(snapshot.samples.count) 条记录 · \(url.lastPathComponent)"
         } catch {
             exportMessage = "导出失败：\(error.localizedDescription)"
@@ -780,6 +810,7 @@ final class Monitor: ObservableObject, Identifiable {
     func stop() {
         session?.cancel()
         session = nil
+        connectionLeases.removeAll()
         running = false
         misses = 0
         sessionMessage = ""

@@ -32,6 +32,7 @@ struct Regression {
             try correctedPower()
             try reviewRegressions(mock)
             try await poolChecks()
+            try await androidPortTests(work)
             try await historyLinks(work)
             try await recovery(ios, work)
             try intervalStatistics()
@@ -280,6 +281,96 @@ struct Regression {
         print("PASS: 220 device history, search, bounded probes and backoff")
     }
 
+    static func harmonyHistory(_ work: URL, tool: URL) async throws {
+        for mode in ["usb", "shared", "port", "auth", "changed", "occupied", "wireless", "busy"] {
+            let dir = work.appendingPathComponent("history-harmony-" + mode)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent("hdc")
+            try FileManager.default.copyItem(at: tool, to: url)
+            func mark(_ name: String) throws { try Data().write(to: dir.appendingPathComponent(name)) }
+            let center = DeviceCenter(adb: nil, ios: nil, hdc: HDC(executable: url), catalog: nil)
+            let id = String(repeating: "a", count: 64)
+            let old = ["wireless", "occupied"].contains(mode) ? "192.0.2.4:5555" : "192.0.2.99:5555"
+            let original = TestDevice(id: old, state: "device", model: "Test", transport: "Wi-Fi",
+                                      platform: .harmonyOS, hardwareSerial: id)
+            center.reconcile(.init(devices: [original]))
+            if ["shared", "wireless", "occupied"].contains(mode) { try mark("no-usb") }
+            if mode == "port" { try mark("needs-port") }
+            if mode == "auth" { try mark("auth-failed") }
+            if mode == "changed" { try mark("usb-changed") }
+            if mode == "occupied" { try mark("wifi"); try mark("replacement") }
+            await center.refreshDevices()
+            if mode == "shared" { try mark("wifi") }
+            guard let peer = center.offlinePeers.first(where: { $0.serial == id }) else { throw Failed("lost history") }
+            if mode == "busy", let usb = center.connected.first {
+                usb.package = "com.example.game.hw"
+                center.start(usb)
+                try require(usb.running, "missing active capture")
+            }
+            await center.reconnect(peer)
+            let success = ["usb", "shared", "wireless"].contains(mode)
+            try require(center.wirelessSuccess == success, "Harmony \(mode): \(center.wirelessMessage)")
+            if success {
+                try require(center.selected?.device.id == "192.0.2.4:5555" &&
+                            center.selected?.device.hdcOwned == (mode != "shared") &&
+                            center.remembered.first?.address == "192.0.2.4:5555" &&
+                            center.remembered.count == 1, "incorrect Harmony history \(mode)")
+            }
+            if mode == "usb" { try require(center.connected.count == 2, "USB disappeared") }
+            if mode == "port" { try require(center.wirelessMessage.contains("无线调试"), "no port help") }
+            if mode == "auth" { try require(center.wirelessMessage.contains("授权"), "no auth help") }
+            if mode == "busy" { try require(center.running, "capture interrupted") }
+            await center.beginShutdown().value
+            let calls = try String(contentsOf: dir.appendingPathComponent("hdc-calls"), encoding: .utf8)
+            try require(!calls.contains("tmode") && !calls.contains("kill") && !calls.contains("192.0.2.99"),
+                        "disruptive command or stale IP: \(mode)")
+            if ["shared", "occupied", "changed", "busy"].contains(mode) {
+                try require(!calls.contains("tconn"), "modified shared or busy transport: \(mode)")
+            }
+        }
+        print("PASS: Harmony history IP recovery, shared links, USB identity, auth, closed port and capture locks")
+    }
+
+    static func androidPortTests(_ work: URL) async throws {
+        for mode in ["open", "closed", "history", "shared"] {
+            let dir = work.appendingPathComponent("android-ports-" + mode)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tool = dir.appendingPathComponent("adb")
+            try FileManager.default.copyItem(at: work.appendingPathComponent("adb"), to: tool)
+            let center = DeviceCenter(adb: ADB(executable: tool), ios: nil, catalog: nil)
+            func mark(_ name: String) throws { try Data().write(to: dir.appendingPathComponent(name)) }
+            func calls() throws -> String { try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8) }
+            try mark("usb")
+            if mode == "closed" { try mark("port-closed") }
+            if mode == "closed" || mode == "open" { try mark("default-port") }
+            if mode == "shared" { try mark("shared-target") }
+            if mode == "history" {
+                center.reconcile(.init(devices: [TestDevice(id:"192.168.2.99:44444", state:"device",
+                    transport:"Wi-Fi", hardwareSerial:"serial9")]))
+            }
+            center.linkProbe = { _ in false }
+            await center.refreshDevices()
+            guard let usb = center.devices.first(where: { !$0.isWireless }) else { throw Failed("USB missing") }
+            if mode == "history" {
+                await center.reconnect(center.offlinePeers.first { $0.serial == "serial9" }!)
+                try require(try !calls().contains("connect 192.168.2.99"), "used stale address")
+            } else {
+                let confirm = await center.enableWireless(from: usb)
+                try require(confirm == (mode == "closed"), "wrong restart prompt \(mode)")
+                try require(try !calls().contains("tcpip"), "unconfirmed port change")
+                if confirm { await center.enableWireless(from: usb, allowPortRestart: true) }
+            }
+            try require(center.wirelessSuccess && center.selected?.device.hardwareSerial == "serial9"
+                && center.selected?.device.isWireless == true, "Wi-Fi \(mode): \(center.wirelessMessage)")
+            await center.beginShutdown().value
+            let log = try calls()
+            try require(log.split(separator: "\n").filter { $0.contains("tcpip") }.count == (mode == "closed" ? 1 : 0),
+                        "unnecessary restart")
+            if mode == "shared" { try require(!log.contains("private-start"), "shared link replaced") }
+        }
+        print("PASS: Android USB IP recovery, shared transport, open port, explicit restart only")
+    }
+
     static func historyLinks(_ work: URL) async throws {
         let suite = "XPinPerfTest.test." + UUID().uuidString
         let prefs = UserDefaults(suiteName: suite)!
@@ -320,6 +411,13 @@ struct Regression {
         let third = center()
         await third.discoverAtLaunch()
         try require(!third.devices.contains(where: { $0.id == phone.id }), "legacy preference reconnected")
+        try Data().write(to: dir.appendingPathComponent("fresh-advert"))
+        let stale = TestDevice(id: "192.168.2.99:5555", state: "device", model: "Test", transport: "Wi-Fi", hardwareSerial: "serial9")
+        let mdnsClient = ADB(executable: tool)
+        let fresh = try await mdnsClient.resolveWireless(serial: row.serial, usb: nil, stored: stale.id)
+        await mdnsClient.closeWirelessSession()
+        try require(fresh.id == row.address, "fresh mDNS address or port ignored")
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("fresh-advert"))
         await third.reconnect(row)
         guard let wifi = third.devices.first(where: { $0.id == phone.id }) else { throw Failed("opt-in reconnect") }
         try require(!third.running, "auto capture started")
@@ -340,7 +438,7 @@ struct Regression {
         try require(fourth.wirelessSuccess && fourth.devices.contains(where: { $0.id == phone.id }), "manual retry failed")
         let actions = try String(contentsOf: calls, encoding: .utf8)
         try require(!actions.contains("kill-server") && !actions.contains("tcpip") &&
-                    actions.split(separator:"\n").filter { $0.hasPrefix("connect ") }.count == 2, "disruptive reconnect")
+                    actions.split(separator:"\n").filter { $0.hasPrefix("connect ") }.count == 3, "disruptive reconnect")
         await fourth.beginShutdown().value
         let fifth = center()
         unknown.hardwareSerial = "new-phone"
@@ -354,6 +452,7 @@ struct Regression {
         for to in [hdcURL, bridgeURL] {
             try FileManager.default.copyItem(at: work.appendingPathComponent(to.lastPathComponent), to: to)
         }
+        try await harmonyHistory(work, tool: hdcURL)
         let harmony = DeviceCenter(adb: nil, ios: nil, hdc: HDC(executable: hdcURL), catalog: nil)
         let key = "192.0.2.4:5555"
         await harmony.connectHarmonyWireless(address: key)
@@ -387,6 +486,8 @@ struct Regression {
         await reopened.discoverAtLaunch()
         try require(!reopened.devices.contains(where: { $0.id == pairedPhone.id }), "detached iPhone returned on startup")
         await apple.reconnect(detached)
+        let targetArgs = try String(contentsOf: dir.appendingPathComponent("apple-args"), encoding: .utf8)
+        try require(targetArgs == "--only wifi:phone", "iPhone retry queried unrelated devices")
         try require(apple.wirelessSuccess && apple.selected?.device.id == pairedPhone.id && apple.offlinePeers.isEmpty,
                     "iPhone rediscovery")
         print("PASS: Harmony history identity, no tmode, iPhone detach and rediscovery")
@@ -996,7 +1097,7 @@ struct Regression {
                     named.systemLabel == "Harmony" && phone.name == "iPhone19,7" && phone.systemLabel == "iOS 27.3",
                     "device name truncated at a separator or mixed with its operating system")
         let one = TestDevice(id: "A", state: "device", model: "Same", transport: "USB")
-        let two = TestDevice(id: "B", state: "device", model: "Same", transport: "USB")
+        let two = TestDevice(id: "B", state: "device", model: "Same", transport: "USB", hardwareSerial: "B")
         let wifi = TestDevice(id: "192.0.2.2:5555", state: "device", model: "Same",
                               transport: "Wi-Fi", hardwareSerial: "B")
         center.reconcile(.init(devices: [one, two, wifi]))
@@ -1013,6 +1114,10 @@ struct Regression {
         center.reconcile(.init(devices: [two, wifi]), background: true)
         center.reconcile(.init(devices: [two, wifi]), background: true)
         try require(idle.connection == .offline && center.connected.count == 2, "idle unplug not detected")
+        center.select(center.connected.first { $0.device == two }!)
+        center.reconcile(.init(devices: [wifi]), background: true)
+        try require(center.selected?.device == wifi && center.monitors.allSatisfy { $0.connection != .checking },
+                    "verified USB handoff left ghost row")
         await center.beginShutdown().value
         print("PASS: simultaneous Android/iPhone, identity, discovery failures, resets, stopped records, export")
     }
@@ -1117,7 +1222,7 @@ struct Regression {
         let commands = try calls()
         try require(commands.filter { $0.hasPrefix("private-") } == ["private-start", "private-stop", "private-start"]
                     && !commands.contains("kill-server") && !commands.contains("start-server")
-                    && commands.filter { $0.contains("tcpip") }.count == 1, "unsafe restart or repeated USB action")
+                    && !commands.contains { $0.contains("tcpip") }, "unsafe restart or repeated USB action")
 
         center.select(usb)
         usb.package = "org.test.app"

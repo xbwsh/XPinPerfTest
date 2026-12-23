@@ -25,6 +25,7 @@ case "devices":
         try args.dropFirst().joined(separator: " ").write(
             to: root.appendingPathComponent("apple-args"), atomically: true, encoding: .utf8)
     }
+    if args.contains("--only") { items = items.filter { $0["id"] == args.last } }
     try emit(["devices": items.filter { !excluded.contains($0["id"]!) }, "usbComplete": true, "wifiComplete": wifi])
 case "apps":
     try emit([["id": "com.example.my-game", "name": "A&B 游戏"]])

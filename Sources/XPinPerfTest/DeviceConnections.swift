@@ -1,3 +1,4 @@
+import XPinCore
 import SwiftUI
 
 private enum RowActions {
@@ -7,17 +8,6 @@ private enum RowActions {
     static let inset = badge + menu + 2 * gap
 }
 
-private extension View {
-    func connectionBadge() -> some View {
-        font(.system(size: 11, weight: .medium))
-            .lineLimit(1)
-            .fixedSize()
-            .frame(width: RowActions.badge, height: 24)
-            .foregroundStyle(accent)
-            .background(accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
-    }
-}
-
 /// Selection, USB-to-Wi-Fi and disconnection are separate hit targets.
 struct ConnectedDeviceRow: View {
     @ObservedObject var center: DeviceCenter
@@ -25,6 +15,7 @@ struct ConnectedDeviceRow: View {
     let name: String
     @ViewState private var hovered = false
     @ViewState private var connecting = false
+    @ViewState private var restartTarget: TestDevice?
 
     private var selected: Bool { center.selection == monitor.id }
 
@@ -44,6 +35,7 @@ struct ConnectedDeviceRow: View {
                         .foregroundStyle(selected ? accent : Color.primary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
+                    CaptureNotice(device.physicalID)
                     HStack(spacing: compact ? 3 : 5) {
                         if !online {
                             Image(systemName: "exclamationmark.triangle").foregroundStyle(warningColor)
@@ -89,23 +81,19 @@ struct ConnectedDeviceRow: View {
         .background(selected ? accent.opacity(0.11) : Color.primary.opacity(hovered ? 0.05 : 0),
                     in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? accent.opacity(0.29) : .clear))
+        .motion(selected)
+        .motion(hovered, duration: 0.1)
         .onHover { hovered = $0 }
     }
 
     private func wifiButton(_ device: TestDevice) -> some View {
         let connected = center.devices.contains { $0.isWireless && $0.samePhone(as: device) }
         let title = connected ? "切换至 Wi-Fi" : "一键无线连接"
-        let detail = connected ? "使用已连接的 Wi-Fi" :
+        let detail = connected ? "使用已连接的 Wi-Fi" : device.platform == .android ?
+            "先尝试已有无线端口，需要重启手机调试服务时会请你确认。" :
             "手机与 Mac 需连接同一 Wi-Fi。必要时会开启手机的 5555 端口，调试服务将短暂重连。"
         return Button {
-            connecting = true
-            Task {
-                defer { connecting = false }
-                await center.enableWireless(from: device)
-                if !center.wirelessSuccess {
-                    center.notice = .init(title: "无法切换到 Wi-Fi", message: center.wirelessMessage)
-                }
-            }
+            switchWireless(device)
         } label: {
             Group {
                 if connecting {
@@ -123,6 +111,26 @@ struct ConnectedDeviceRow: View {
         .buttonStyle(.plain).disabled(center.wirelessBusy || center.refreshing || connecting)
         .accessibilityLabel("\(title) · \(name)")
         .help("\(title)\n\(detail)")
+        .alert("开启 5555 端口并重启手机调试服务？", isPresented: Binding(
+            get: { restartTarget != nil }, set: { if !$0 { restartTarget = nil } }
+        ), presenting: restartTarget) { target in
+            Button("取消", role: .cancel) {}
+            Button("开启并重启", role: .destructive) { switchWireless(target, confirmed: true) }
+        } message: { target in
+            Text("「\(target.name)」未接受无线连接。继续会短暂中断这台手机的 USB 调试，可能影响性能狗等工具的采集。也可以取消后使用手动连接。")
+        }
+    }
+
+    private func switchWireless(_ device: TestDevice, confirmed: Bool = false) {
+        connecting = true
+        Task {
+            defer { connecting = false }
+            if await center.enableWireless(from: device, allowPortRestart: confirmed) {
+                restartTarget = device
+            } else if !center.wirelessSuccess {
+                center.notice = .init(title: "无法切换到 Wi-Fi", message: center.wirelessMessage)
+            }
+        }
     }
 }
 
@@ -151,12 +159,7 @@ struct DisconnectButton: View {
         Button { presented = true } label: {
             switch target {
             case .device(let device):
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(presented ? accent : muted)
-                    .frame(width: RowActions.menu, height: 24)
-                    .background(Color.primary.opacity(presented ? 0.11 : 0.05), in: RoundedRectangle(cornerRadius: 7))
-                    .contentShape(Rectangle())
+                LinkMenuIcon(presented: presented)
                     .accessibilityLabel("断开 \(center.displayLabel(for: device)) 的连接")
                     .help("断开 \(center.displayLabel(for: device)) 的连接")
             case .androidGroup:

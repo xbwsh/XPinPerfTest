@@ -1,3 +1,4 @@
+import XPinCore
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -5,6 +6,7 @@ import UniformTypeIdentifiers
 struct SessionPane: View {
     @ObservedObject var center: DeviceCenter
     @ObservedObject var monitor: Monitor
+    @ViewState private var exported = false
     private let panelInset: CGFloat = 24
     @ViewState private var showResetConfirm = false
     @ViewState private var showApplications = false
@@ -25,6 +27,13 @@ struct SessionPane: View {
         .padding(.top, 24)
         .padding(.bottom, 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: monitor.exportSuccessRevision) { _ in exported = true }
+        .onChange(of: monitor.exporting) { if $0 { exported = false } }
+        .task(id: exported) {
+            guard exported else { return }
+            try? await Task.sleep(for: .seconds(1.6))
+            if !Task.isCancelled { exported = false }
+        }
         .onChange(of: monitor.targetPackage) { _ in center.touch(monitor) }
         .onChange(of: showApplications) { _ in center.touch(monitor) }
         .task(id: monitor.layerTarget) { await monitor.watchLayers(for: monitor.layerTarget) }
@@ -50,8 +59,8 @@ struct SessionPane: View {
                         .font(.system(size: 23, weight: .semibold)).lineLimit(1)
                         .truncationMode(.middle).help(center.displayLabel(for: device))
                     HStack(spacing: 5) {
-                        Circle().fill(color).frame(width: 6, height: 6)
-                        Text(status).font(.system(size: 11, weight: .medium))
+                        StatusDot(live: monitor.running && monitor.connection == .online)
+                        Text(status).font(.system(size: 11, weight: .medium)).fadingLabel(status)
                     }
                     .foregroundStyle(color).padding(.horizontal, 9).frame(height: 22)
                     .background(color.opacity(0.1), in: Capsule())
@@ -75,7 +84,17 @@ struct SessionPane: View {
                 Label(monitor.isArchived ? "移除记录" : "重置", systemImage: monitor.isArchived ? "trash" : "arrow.counterclockwise")
             }.buttonStyle(MonitorButtonStyle()).disabled(!monitor.canReset || monitor.exporting)
             Button(action: exportExcel) {
-                Label(monitor.exporting ? "导出中" : "导出 Excel", systemImage: "square.and.arrow.up")
+                HStack(spacing: 5) {
+                    if monitor.exporting {
+                        ProgressView().controlSize(.small)
+                        Text("导出中")
+                    } else {
+                        Label(exported ? "已导出" : "导出 Excel",
+                              systemImage: exported ? "checkmark.circle.fill" : "square.and.arrow.up")
+                    }
+                }
+                .frame(minWidth: 76)
+                .fadingLabel(monitor.exporting ? 2 : exported ? 1 : 0)
             }.buttonStyle(MonitorButtonStyle()).disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
         }
     }
@@ -160,6 +179,10 @@ struct SessionPane: View {
                 message(monitor.exportMessage, color: muted)
             }
         }
+        .motion(monitor.sessionMessage.isEmpty)
+        .motion(monitor.packageMessage.isEmpty)
+        .motion(monitor.exportMessage.isEmpty)
+        .motion(monitor.validPackage)
         .padding(.horizontal, 16).padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(panel, in: RoundedRectangle(cornerRadius: 13))
@@ -174,8 +197,10 @@ struct SessionPane: View {
             Label(monitor.running ? "停止采集" : "开始采集",
                   systemImage: monitor.running ? "stop.fill" : "play.fill")
                 .fontWeight(.semibold).frame(minWidth: 84)
+                .fadingLabel(monitor.running)
         }
         .buttonStyle(MonitorButtonStyle(tint: monitor.running ? destructiveFill : accent))
+        .motion(monitor.running, duration: 0.2)
         .disabled(!monitor.running && (!monitor.canStart || center.wirelessBusy ||
                                       center.otherRecording(on: monitor) != nil || monitor.exporting))
     }
@@ -183,15 +208,18 @@ struct SessionPane: View {
     private var appTarget: some View {
         let app = monitor.isArchived ? (monitor.activeApp ?? InstalledApp(id: monitor.recordedBundleID, name: monitor.recordedApp)) : monitor.activeApp
         return HStack(spacing: 10) {
-            if let app { ApplicationIcon(app: app, size: 34) }
-            else {
-                Image(systemName: "square.grid.2x2").font(.system(size: 17)).foregroundStyle(muted)
-                    .frame(width: 34, height: 34)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            }
+            Group {
+                if let app { ApplicationIcon(app: app, size: 34) }
+                else {
+                    Image(systemName: "square.grid.2x2").font(.system(size: 17)).foregroundStyle(muted)
+                        .frame(width: 34, height: 34)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }.fadingLabel(app?.id)
             VStack(alignment: .leading, spacing: 4) {
                 Text(app?.name ?? (monitor.selectedPlatform == .iPhone ? "Bundle ID" : "应用包名"))
                     .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    .fadingLabel(app?.name)
                 if monitor.running || monitor.isArchived {
                     Text(monitor.recordedBundleID).foregroundStyle(muted)
                         .font(.system(size: 12, design: .monospaced))
@@ -210,7 +238,7 @@ struct SessionPane: View {
 
     private func message(_ text: String, color: Color) -> some View {
         Text(text).font(.caption).foregroundStyle(color).textSelection(.enabled)
-            .lineLimit(2).help(text)
+            .lineLimit(2).help(text).transition(.opacity)
     }
 
     private var resetConfirmationText: String {

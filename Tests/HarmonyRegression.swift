@@ -310,7 +310,12 @@ extension Regression {
             if mode == "pending" { try mark("delayed") }
             await center.refreshDevices(includeDetached: false)
             guard let usb = center.connected.first, !usb.device.isWireless else { throw Failed("USB source missing") }
-            let action = Task { await center.enableWireless(from: usb.device) }
+            let action = Task {
+                if await center.enableWireless(from: usb.device) {
+                    precondition(!exists("listening"), "HDC restarted before confirmation")
+                    await center.enableWireless(from: usb.device, allowPortRestart: true)
+                }
+            }
             if mode == "pending" {
                 for _ in 0..<80 where !exists("opening") { try await Task.sleep(for: .milliseconds(30)) }
                 try require(exists("opening"), "USB tconn never started")

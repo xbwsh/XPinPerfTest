@@ -1,33 +1,12 @@
 import SwiftUI
 import AppKit
+import XPinCore
 
-enum AppAppearance: String, CaseIterable, Identifiable {
-    case system, light, dark
+typealias AppAppearance = XPinAppearance
 
-    var id: Self { self }
-    var title: String {
-        switch self {
-        case .system: return "跟随系统"
-        case .light: return "浅色模式"
-        case .dark: return "深色模式"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max.fill"
-        case .dark: return "moon.fill"
-        }
-    }
-
-    @MainActor func apply() {
-        switch self {
-        case .system: NSApp.appearance = nil
-        case .light: NSApp.appearance = NSAppearance(named: .aqua)
-        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
-        }
-    }
+extension AppAppearance {
+    var title: String { label }
+    var symbol: String { icon }
 }
 
 @MainActor
@@ -50,14 +29,14 @@ private func adaptive(_ light: Int, _ dark: Int) -> Color {
     })
 }
 
-let canvas = adaptive(0xF5F7FA, 0x0D1116)
-let panel = adaptive(0xFFFFFF, 0x171D24)
-let sidebar = adaptive(0xEDF1F5, 0x13171D)
-let accent = adaptive(0x008F78, 0x52DEBF)
-let muted = adaptive(0x546476, 0x9EB0BD)
-let hairline = Color.primary.opacity(0.105)
-let warningColor = adaptive(0x994C00, 0xFFAB42)
-let destructiveFill = adaptive(0xB82C35, 0xFF8580)
+let canvas = XPin.background
+let panel = XPin.surface
+let sidebar = XPin.rail
+let accent = XPin.brand
+let muted = XPin.muted
+let hairline = XPin.line
+let warningColor = XPin.warning
+let destructiveFill = XPin.danger
+let cpuColor = XPin.blue
 let lowColor = adaptive(0x7344BA, 0xBFA3FF)
 let powerColor = adaptive(0x996000, 0xFAC973)
-let cpuColor = adaptive(0x1F66B8, 0x6BADFF)

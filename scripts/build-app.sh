@@ -56,7 +56,8 @@ xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-ma
     -module-name XPinPerfTestUpdate -module-cache-path "$PWD/.build/module-cache" \
     Sources/XPinPerfTest/UpdateTransaction.swift Sources/XPinPerfTestUpdate/main.swift -o "$app/Contents/Helpers/XPinPerfTestUpdate"
 codesign --force --sign - "$app/Contents/Helpers/XPinPerfTestUpdate"
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
+source ../XPinCore/link.sh
+xcrun swiftc "${core_flags[@]}" -O -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
     -module-name XPinPerfTest -module-cache-path "$PWD/.build/module-cache" \
     Sources/XPinPerfTest/*.swift -o .build/XPinPerfTest
 install -m 755 .build/XPinPerfTest "$app/Contents/MacOS/XPinPerfTest"
@@ -72,17 +73,18 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>XPinPerfTest</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.5</string>
-    <key>CFBundleVersion</key><string>5</string>
+    <key>CFBundleShortVersionString</key><string>0.0.6</string>
+    <key>CFBundleVersion</key><string>6</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>XPinPerfTest 需要访问本地网络，通过 Wi-Fi 发现并连接 Android、iPhone 和 Harmony 设备。</string>
+    <string>XPinPerfTest 需要访问本地网络，通过 Wi-Fi 发现并连接手机，并通过 Bonjour 检测其他 XPin 应用的采集状态。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_adb-tls-connect._tcp</string>
         <string>_adb-tls-pairing._tcp</string>
         <string>_adb._tcp</string>
+        <string>_xpin-cap._udp</string>
         <string>_apple-mobdev2._tcp</string>
     </array>
 </dict>

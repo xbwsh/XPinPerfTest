@@ -1,4 +1,5 @@
 mod archive;
+#[path = "../../../XPinCore/ios/bonjour.rs"]
 mod bonjour;
 mod developer;
 mod device;

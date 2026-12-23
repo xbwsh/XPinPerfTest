@@ -1,3 +1,4 @@
+import XPinCore
 import Foundation
 import Combine
 
@@ -211,9 +212,37 @@ final class DeviceCenter: ObservableObject {
         return task
     }
 
+    private var sharedHistory: WirelessHistoryStore?
+    private var syncing = false
+
+    private func syncHistory(importLegacy: Bool = false, adding: [WirelessPeer] = [], forgetting: Set<String> = []) {
+        guard let store = sharedHistory else { return }
+        do {
+            let rows = try store.update(adding: importLegacy ? remembered : adding,
+                                        forgetting: forgetting, importOnly: importLegacy)
+            let paused = Set(remembered.filter(\.paused).map(\.id))
+            let local = rows.map { peer in
+                var copy = peer
+                copy.paused = paused.contains(peer.id)
+                return copy
+            }
+            syncing = true
+            defer { syncing = false }
+            if remembered != local { remembered = local }
+            preferences?.set(true, forKey: "sharedHistoryImported")
+        } catch { NSLog("历史设备同步失败 %@", error.localizedDescription) }
+    }
+
     private var preferences: UserDefaults?
     @Published private(set) var remembered: [WirelessPeer] = [] {
         didSet {
+            if !syncing, sharedHistory != nil {
+                let old = Dictionary(oldValue.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                let promoted = oldValue.count == remembered.count && oldValue.first?.id != remembered.first?.id
+                let changed = remembered.filter { !$0.paused && (old[$0.id] != $0 || (promoted && $0.id == remembered.first?.id)) }
+                let removed = Set(old.keys).subtracting(remembered.map(\.id))
+                if !changed.isEmpty || !removed.isEmpty { syncHistory(adding: changed, forgetting: removed) }
+            }
             if let data = try? JSONEncoder().encode(remembered) {
                 preferences?.set(data, forKey: "wirelessPeers.v1")
             }
@@ -247,10 +276,10 @@ final class DeviceCenter: ObservableObject {
     }
 
     @Published private(set) var availability: [String: LinkAvailability] = [:]
-    private var endpoints: [String: String] = [:]
     private var discoveredOnce = false
 
     func loadHistory(_ defaults: UserDefaults) {
+        sharedHistory = nil
         preferences = defaults
         defaults.removeObject(forKey: "autoReconnect")
         if let minutes = defaults.object(forKey: "wirelessIdleMinutes") as? Int, [0, 5, 10, 15, 30, 60].contains(minutes) {
@@ -263,6 +292,10 @@ final class DeviceCenter: ObservableObject {
                 detached[peer.platform, default: []].insert(peer.address)
             }
         }
+        if defaults === UserDefaults.standard {
+            sharedHistory = WirelessHistoryStore()
+            syncHistory(importLegacy: !defaults.bool(forKey: "sharedHistoryImported"))
+        }
     }
 
     var offlinePeers: [WirelessPeer] {
@@ -270,15 +303,20 @@ final class DeviceCenter: ObservableObject {
         return remembered.filter { !online.contains($0.id) }
     }
 
+    // A passive rescan must not undo a forget or address change made by the other app.
+    private var lastObserved: [String: WirelessPeer] = [:]
     private func remember(_ devices: [TestDevice]) {
         var known = Dictionary(remembered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var added: [WirelessPeer] = []
         for device in devices {
             guard let peer = WirelessPeer(device) else { continue }
+            if sharedHistory != nil {
+                guard lastObserved[peer.id] != peer || known[peer.id]?.paused == true else { continue }
+                lastObserved[peer.id] = peer
+            }
             if known[peer.id] == nil { added.append(peer) }
             known[peer.id] = peer
             if availability[peer.id] != nil { availability.removeValue(forKey: peer.id) }
-            endpoints.removeValue(forKey: peer.id)
             probeSchedule.removeValue(forKey: peer.id)
         }
         let updated = added + remembered.compactMap { known[$0.id] }
@@ -293,7 +331,6 @@ final class DeviceCenter: ObservableObject {
     func forget(_ peer: WirelessPeer) {
         remembered.removeAll { $0.id == peer.id }
         probeSchedule.removeValue(forKey: peer.id)
-        endpoints.removeValue(forKey: peer.id)
         availability.removeValue(forKey: peer.id)
     }
 
@@ -336,14 +373,12 @@ final class DeviceCenter: ObservableObject {
         for peer in peers where remembered.contains(peer) {
             guard !running, !wirelessBusy, !Task.isCancelled, !shuttingDown else { return }
             guard let address = peer.endpoint(services: services) else {
-                endpoints.removeValue(forKey: peer.id)
                 availability[peer.id] = peer.paused ? .detached : .unknown
                 probeSchedule[peer.id, default: RetrySchedule()].update(now: now, reachable: false)
                 continue
             }
             if occupied.contains(address) {
                 availability[peer.id] = .changed
-                endpoints.removeValue(forKey: peer.id)
                 continue
             }
             addresses[address, default: []].append(peer)
@@ -358,7 +393,6 @@ final class DeviceCenter: ObservableObject {
                 for await (address, reachable) in group {
                     guard !running, !wirelessBusy, !Task.isCancelled, !shuttingDown else { group.cancelAll(); return }
                     for peer in addresses[address] ?? [] where remembered.contains(peer) {
-                        endpoints[peer.id] = address
                         let status: LinkAvailability = reachable ? .reachable : .unavailable
                         if availability[peer.id] != status { availability[peer.id] = status }
                         probeSchedule[peer.id, default: RetrySchedule()].update(now: now, reachable: reachable)
@@ -370,41 +404,46 @@ final class DeviceCenter: ObservableObject {
 
     func reconnect(_ peer: WirelessPeer) async {
         guard !shuttingDown, !refreshing, !wirelessBusy, offlinePeers.contains(peer) else { return }
-        let address = endpoints[peer.id] ?? peer.address
         availability[peer.id] = .connecting
         await performLink("正在重连…", target: .phone(peer.device)) {
-            guard self.offlinePeers.contains(peer) else {
-                throw CancellationError()
-            }
-            if self.devices.contains(where: { $0.isWireless && $0.id == address && $0.physicalID != peer.device.physicalID }) {
-                throw CommandError.failed("该地址已被其他设备使用，请重新确认手机地址。")
-            }
+            guard offlinePeers.contains(peer) else { throw CancellationError() }
+            let device: TestDevice
             switch peer.platform {
             case .android:
-                guard let adb, WirelessPeer.isLAN(address) else {
-                    throw CommandError.failed("未发现有效的无线调试地址，请检查手机上的地址或重新配对。")
-                }
-                try await adb.reconnect(address: address, serial: peer.serial)
+                guard let adb else { throw CommandError.failed("找不到 ADB，请检查安装。") }
+                let usb = devices.first { $0.platform == .android && $0.transport == "USB" && $0.hardwareSerial == peer.serial }
+                device = try await adb.resolveWireless(serial: peer.serial, usb: usb, stored: peer.address)
             case .harmonyOS:
                 guard let hdc else { throw CommandError.failed(HDC.missingToolMessage) }
-                try await hdc.connect(address, expected: peer.serial)
+                let key = try await hdc.reconnect(peer, known: devices)
+                guard let verified = try await hdc.devices(only: key).first(where: {
+                    $0.isWireless && $0.state == "device" && $0.hardwareSerial == peer.serial
+                }) else {
+                    throw CommandError.failed("未能再次确认 Harmony 设备，请解锁手机并确认无线调试授权。")
+                }
+                device = verified
             case .iPhone:
-                break // usbmuxd owns the paired Wi-Fi transport.
+                guard let ios else { throw CommandError.failed("内置 iPhone 组件不可用，请检查安装。") }
+                device = try await ios.reconnect(peer)
             }
-            detached[peer.platform]?.remove(address)
-            await scan(requestedPhone: peer.platform == .iPhone ? peer.address : nil)
-            guard let match = connected.first(where: { WirelessPeer($0.device)?.id == peer.id }) else {
-                throw CommandError.failed("未能确认原设备，请检查同一 Wi-Fi、调试授权及手机连接状态。")
-            }
-            if let index = remembered.firstIndex(where: { $0.id == peer.id }) { remembered[index].paused = false }
-            select(match)
-            return "已连接「\(peer.name)」。"
+            return try acceptWireless(device)
         }
         guard !shuttingDown else { return }
         if !wirelessSuccess {
             availability[peer.id] = .failed
             notice = Notice(title: "无法重连「\(peer.name)」", message: wirelessMessage)
         }
+    }
+
+    private func acceptWireless(_ device: TestDevice) throws -> String {
+        guard !shuttingDown, device.isWireless, device.state == "device" else { throw CancellationError() }
+        detached[device.platform]?.remove(device.id)
+        reconcile(Scan(devices: [device]), only: device.platform, onlyAddress: device.id)
+        guard let match = connected.first(where: { $0.device == device }) else {
+            throw CommandError.failed("连接状态已变化，请重新查找设备。")
+        }
+        select(match)
+        return "「\(displayName(for: device))」已连接 Wi-Fi。"
     }
 
     func watchDevices() async {
@@ -449,18 +488,19 @@ final class DeviceCenter: ObservableObject {
         if !running { await checkHistory(force: userInitiated) }
     }
 
-    private func scan(background: Bool = false, requestedPhone: String? = nil) async {
+    private func scan(background: Bool = false) async {
         while scanning, !shuttingDown, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
         guard !shuttingDown, !Task.isCancelled else { return }
         scanning = true
         defer { scanning = false }
+        syncHistory()
         let skipped = detached
         async let android = Self.androidScan(adb: adb,
                                             excludingUSB: skipped[.android] ?? [])
         // Keep per-session hints for a paired phone when usbmuxd drops its Wi-Fi row.
         let activeIDs = monitors.filter { !$0.isArchived && $0.device.platform == .iPhone }.map { $0.device.id }
         let pairedIDs = running ? [] : remembered.prefix(5).filter { $0.platform == .iPhone && !$0.paused }.map { $0.address }
-        let known = activeIDs + pairedIDs + [requestedPhone].compactMap { $0 }
+        let known = activeIDs + pairedIDs
         async let apple = Self.iosScan(ios, known: known, excluding: Array(skipped[.iPhone] ?? []))
         async let harmony = Self.harmonyScan(hdc, excluding: skipped[.harmonyOS] ?? [])
         let (a, i, h) = await (android, apple, harmony)
@@ -530,8 +570,9 @@ final class DeviceCenter: ObservableObject {
         return result
     }
 
-    func reconcile(_ scan: Scan, background: Bool = false, only platform: DevicePlatform? = nil) {
-        if platform == nil || platform == .harmonyOS { harmonyScanSucceeded = scan.harmonyComplete }
+    func reconcile(_ scan: Scan, background: Bool = false, only platform: DevicePlatform? = nil,
+                   onlyAddress: String? = nil) {
+        if onlyAddress == nil && (platform == nil || platform == .harmonyOS) { harmonyScanSucceeded = scan.harmonyComplete }
         hasSearched = true
         // A scan already in flight at the time of a local detach may still
         // return the old transport. Filter again before creating monitors.
@@ -592,8 +633,20 @@ final class DeviceCenter: ObservableObject {
             matched.insert(monitor.id)
         }
         for monitor in monitors where !matched.contains(monitor.id) &&
-            (platform == nil || monitor.selectedPlatform == platform) {
-            monitor.missedScan(complete: scan.complete(for: monitor.device), background: background)
+            (platform == nil || monitor.selectedPlatform == platform) &&
+            (onlyAddress == nil || monitor.selectedDevice == onlyAddress) {
+            let device = monitor.device
+            if device.transport == "USB", !monitor.running, scan.complete(for: device),
+               let wifi = connected.first(where: {
+                   matched.contains($0.id) && $0.device.isWireless && $0.selectedPlatform == device.platform &&
+                   $0.device.samePhone(as: device) && (device.platform == .iPhone ||
+                       (device.hardwareSerial != nil && device.hardwareSerial == $0.device.hardwareSerial))
+               }) {
+                if selected === monitor && !monitor.hasRecording { selection = wifi.id }
+                monitor.disconnect()
+            } else {
+                monitor.missedScan(complete: scan.complete(for: device), background: background)
+            }
         }
         prune()
         if visible.contains(where: { $0.platform == .harmonyOS && $0.state == "unauthorized" }) {
@@ -601,7 +654,7 @@ final class DeviceCenter: ObservableObject {
         } else if visible.contains(where: { $0.state == "unauthorized" }) {
             deviceMessage = "请解锁设备，允许 USB 调试或信任此电脑。"
         } else if monitors.contains(where: { $0.connection == .checking }) {
-            deviceMessage = "部分连接待确认，请检查设备或重新查找。"
+            deviceMessage = "暂未检测到部分设备，正在重新确认连接。"
         } else if connected.isEmpty && detached.values.contains(where: { !$0.isEmpty }) {
             deviceMessage = "已断开连接。点击「查找设备」可重新连接。"
         } else if connected.isEmpty {
@@ -718,7 +771,9 @@ final class DeviceCenter: ObservableObject {
         }
     }
 
-    func enableWireless(from source: TestDevice) async {
+    @discardableResult
+    func enableWireless(from source: TestDevice, allowPortRestart: Bool = false) async -> Bool {
+        var needsConfirmation = false
         await performLink("正在核对手机并连接 Wi-Fi…", target: .phone(source)) {
             guard source.transport == "USB", devices.contains(source) else {
                 throw CommandError.failed("USB 连接已变化，请重新查找设备。")
@@ -727,19 +782,36 @@ final class DeviceCenter: ObservableObject {
             switch source.platform {
             case .harmonyOS:
                 guard let hdc else { throw CommandError.failed(HDC.missingToolMessage) }
-                let key = try await hdc.enableWireless(from: source, existing: existing)
+                let key: String
+                do {
+                    key = try await hdc.enableWireless(from: source, existing: existing, allowPortRestart: allowPortRestart)
+                } catch is WirelessPortClosed {
+                    needsConfirmation = true
+                    throw WirelessPortClosed()
+                }
                 return try await confirmHarmonyWireless(key, hardware: source.hardwareSerial)
             case .android:
                 guard let adb else { throw CommandError.failed("找不到 ADB，请检查安装。") }
-                if let existing {
-                    return try await confirmWireless(existing.id, hardware: source.hardwareSerial)
+                guard let serial = source.hardwareSerial else {
+                    throw CommandError.failed("未能确认 Android 手机身份，请先通过 USB 授权并重新查找。")
                 }
-                let address = try await adb.pinned(to: source).enableWireless(device: source.id)
-                return try await confirmWireless(address, hardware: source.hardwareSerial)
+                if let existing { return try acceptWireless(existing) }
+                do {
+                    let wifi = try await adb.resolveWireless(serial: serial, usb: source, stored: nil)
+                    return try acceptWireless(wifi)
+                } catch is ADB.PortClosed {
+                    guard allowPortRestart else {
+                        needsConfirmation = true
+                        throw ADB.PortClosed()
+                    }
+                    guard !shuttingDown, devices.contains(source) else { throw CancellationError() }
+                    return try acceptWireless(await adb.openConfirmedPort(source, serial: serial))
+                }
             case .iPhone:
                 throw CommandError.failed("请通过 Finder 为 iPhone 启用 Wi-Fi 连接。")
             }
         }
+        return needsConfirmation
     }
 
     func connectHarmonyWireless(address: String) async {

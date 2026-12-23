@@ -1,35 +1,35 @@
+import XPinCore
 import AppKit
 import SwiftUI
 
-struct MonitorButtonStyle: ButtonStyle {
-    var tint: Color?
-    @Environment(\.isEnabled) private var enabled
+typealias MonitorButtonStyle = XPinCore.XPinButton
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13, weight: .medium))
-            .lineLimit(1)
-            .foregroundStyle(tint == nil ? Color.primary : canvas)
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-            .background(tint ?? Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairline))
-            .contentShape(Rectangle())
-            .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.68 : 1)
-    }
+extension MonitorButtonStyle {
+    init(tint: Color?) { self.init(fill: tint) }
 }
 
 struct DeviceSidebar: View {
     @ObservedObject var center: DeviceCenter
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var showHistory = false
     @ViewState private var contentHeights: [DeviceRow.Kind: CGFloat] = [:]
+
+    private var connectionAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.24)
+    }
+
+    private var cardTransition: AnyTransition {
+        .asymmetric(insertion: .opacity.combined(with: .offset(x: -10)),
+                    removal: .opacity.combined(with: .offset(x: 10)))
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let checking = center.monitors.filter { $0.connection == .checking }
             let saved = center.records
             let peers = center.offlinePeers
-            let peerHeight = peers.isEmpty ? CGFloat.zero : min(height(peers.count), max(60, geometry.size.height * 0.19))
+            let connected = center.connected
+            let peerHeight = peers.isEmpty ? CGFloat.zero : min(height(min(5, peers.count)), max(60, geometry.size.height * 0.19))
             // The headings stay visible even with a large lab of phones.
             // Leave at least one full row in each list at the minimum height.
             let hasSaved = !saved.isEmpty
@@ -41,13 +41,13 @@ struct DeviceSidebar: View {
             let rowSpace = max(174, geometry.size.height - inset * 2 - headings - peerHeight)
             let savedHeight = hasSaved ? min(max(height(saved.count), contentHeights[.saved] ?? 0), rowSpace * 0.25) : 0
             let remaining = rowSpace - savedHeight
-            let connectedHeight = height(center.connected.count + checking.count)
+            let connectedHeight = height(connected.count + checking.count)
                 + (checking.isEmpty ? 0 : 26)
                 + (center.deviceMessage.isEmpty || center.selected == nil ? 0 : 38)
             let liveHeight = max(height(center.monitoring.count), contentHeights[.recording] ?? 0)
             let first = min(max(connectedHeight, contentHeights[.connected] ?? 0), remaining - min(liveHeight, remaining * 0.48))
             VStack(alignment: .leading, spacing: spacing) {
-                group("已连接", center.connected, type: .connected, height: first,
+                group("已连接", connected, type: .connected, height: first,
                       empty: "暂无已连接设备", checking: checking)
                 Divider().padding(.horizontal, 8)
                 historySection(peers, height: peerHeight)
@@ -57,10 +57,19 @@ struct DeviceSidebar: View {
                 if hasSaved {
                     Divider().padding(.horizontal, 8)
                     group("测试记录", saved, type: .saved, height: max(savedHeight, rowSpace - first - liveHeight))
+                        .transition(cardTransition)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, inset)
+            // Key transitions to membership, not polling, hover, or live samples.
+            .animation(connectionAnimation, value: connected.map(\.id))
+            .animation(connectionAnimation, value: checking.map(\.id))
+            .animation(connectionAnimation, value: peers.prefix(5).map(\.id))
+            .animation(connectionAnimation, value: center.monitoring.map(\.id))
+            .animation(connectionAnimation, value: saved.map(\.id))
+            .animation(connectionAnimation, value: center.deviceMessage.isEmpty)
+            .animation(connectionAnimation, value: first)
         }
         .alert(center.notice?.title ?? "", isPresented: Binding(
             get: { center.notice != nil }, set: { if !$0 { center.notice = nil } }
@@ -87,13 +96,15 @@ struct DeviceSidebar: View {
             .padding(.horizontal, 9)
             if !peers.isEmpty {
                 ScrollView {
-                    LazyVStack(spacing: 5) {
+                    VStack(spacing: 5) {
                         ForEach(Array(peers.prefix(5))) { peer in
                             WirelessHistoryRow(center: center, peer: peer)
+                                .transition(cardTransition)
                         }
                     }
                 }
                 .frame(height: height)
+                .transition(cardTransition)
             }
         }
     }
@@ -171,11 +182,13 @@ struct DeviceSidebar: View {
             if type == .connected {
                 ConnectedDeviceRow(center: center, monitor: monitor, name: name)
                     .id(monitor.id)
+                    .transition(cardTransition)
             } else {
                 DeviceRow(monitor: monitor, name: name, selected: center.selection == monitor.id) {
                     center.select(monitor)
                 }
                 .id(monitor.id)
+                .transition(cardTransition)
             }
         }
     }
@@ -208,7 +221,7 @@ private struct DeviceRow: View {
                     } else if !monitor.running {
                         Text(monitor.recordedAt, style: .time).font(.caption2).foregroundStyle(muted)
                     }
-                    Text(elapsedTimeText(monitor.recordingDuration))
+                    Text(elapsedTimeText(monitor.recordingDuration)).transaction { $0.animation = nil }
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(monitor.running ? accent : muted)
                         .fixedSize()
@@ -229,6 +242,8 @@ private struct DeviceRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .motion(selected)
+        .motion(hovered, duration: 0.1)
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help("\(monitor.recordedApp) · \(name) · \(monitor.recordedAt.formatted())")
@@ -303,46 +318,14 @@ private struct HistoryBrowser: View {
 private struct WirelessHistoryRow: View {
     @ObservedObject var center: DeviceCenter
     let peer: WirelessPeer
-    @ViewState private var confirming = false
-
     var body: some View {
-        let status = center.availability[peer.id] ?? .unknown
-        VStack(alignment: .leading, spacing: 4) {
-            Text(peer.name)
-                .font(.system(size: 13, weight: .semibold))
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 5) {
-                Text(peer.platform.rawValue).foregroundStyle(muted)
-                if status == .checking || status == .connecting {
-                    ProgressView().controlSize(.mini)
-                }
-                Text(status.rawValue)
-                    .foregroundStyle(status == .reachable ? accent : muted)
-                    .help("仅表示上次检测的调试端口能否访问。暂不可达也可能是换网、休眠或未开启无线调试。")
-                Spacer(minLength: 0)
-                Button("重连") { Task { await center.reconnect(peer) } }
-                    .buttonStyle(.plain).foregroundStyle(accent)
-                    .padding(.horizontal, 7).frame(height: 23)
-                    .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-                    .disabled(center.wirelessBusy || center.refreshing || status == .changed)
-                    .accessibilityLabel("重连\(peer.name)")
-                Button { confirming = true } label: {
-                    Image(systemName: "trash").frame(width: 20, height: 23)
-                }
-                .buttonStyle(.plain).foregroundStyle(muted)
-                .disabled(center.wirelessBusy)
-                .help("忘记设备").accessibilityLabel("忘记\(peer.name)")
-            }
-            .font(.system(size: 10, weight: .medium)).lineLimit(1)
+        let usb = peer.platform != .iPhone && center.devices.contains {
+            $0.platform == peer.platform && !$0.isWireless && $0.hardwareSerial == peer.serial
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
-        .alert("忘记「\(peer.name)」？", isPresented: $confirming) {
-            Button("取消", role: .cancel) {}
-            Button("忘记设备", role: .destructive) { center.forget(peer) }
-        } message: {
-            Text("仅移除本机保存的无线连接信息，保留测试记录和系统配对。")
-        }
+        let last = center.availability[peer.id] ?? .unknown
+        let status: LinkAvailability = usb && last != .connecting && last != .failed ? .usbReady : last
+        HistoryCard(peer, status: status, blocked: center.wirelessBusy || center.refreshing,
+                    reconnect: { Task { await center.reconnect(peer) } }, forget: { center.forget(peer) })
     }
 }
 
