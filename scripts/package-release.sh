@@ -18,6 +18,7 @@ resources="$app/Contents/Resources"
 test -s "$resources/HDC-Licenses/NOTICE.txt"
 cmp LICENSE "$resources/LICENSE.txt"
 env -i PATH=/usr/bin:/bin "$resources/hdc" -v
+./scripts/check-ios.sh "$app"
 base="XPinPerfTest-${version}-${arch}"
 work=$(mktemp -d "$PWD/dist/.xpin-package.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -61,7 +62,7 @@ Android：
 - 手机开启 USB 调试 / 无线调试后即可连接。
 
 iPhone：
-- 采集还需要配套的 Python 采集组件（运行仓库中的 scripts/setup-ios.sh，默认安装到 ~/Library/Application Support/XPinPerfTest/ios-venv），本安装包未包含。
+- 已内置原生采集组件。首次使用请通过 USB 连接并解锁 iPhone，信任 Mac，开启开发者模式。首次采集可能需要联网准备开发者磁盘映像。
 
 Harmony
 - 已内置 HDC 和 USB 运行库，无需安装 DevEco Studio 或 OpenHarmony SDK。可用 XPIN_HDC 指定其他版本的 hdc。
@@ -83,8 +84,8 @@ Harmony
 - 从 DMG 直接运行或位于桌面/文稿/下载目录时，macOS 不允许自动替换，请先拖入「应用程序」。
 TXT
 /usr/bin/hdiutil create -volname "XPinPerfTest" -srcfolder "$work/image" -ov -format UDZO "$dmg" >/dev/null
-checker="$PWD/scripts/publish-gitee.py"
-( cd "$work" && python3 "$checker" "$version" --arch "$arch" --check )
+checker="$PWD/scripts/publish-gitee.sh"
+( cd "$work" && "$checker" "$version" --arch "$arch" --check )
 
 # Do not disturb any existing build until all new artifacts validate.
 for path in "$zip.sha256" "$zip.sig" "$dmg" "$zip"; do

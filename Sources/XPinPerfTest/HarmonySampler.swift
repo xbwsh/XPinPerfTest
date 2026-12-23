@@ -192,7 +192,7 @@ actor HarmonySampler: PollingSampler {
         } else {
             let span = intervals.reduce(0.0) { $0 + Double($1) }
             fps = Reading(value: Double(intervals.count) * 1e9 / span,
-                          detail: "RenderService · 应用画面呈现速率", layer: current.name)
+                          detail: frameWindow.lostOverlap ? "RenderService · 帧窗口不连续，仅统计可用帧" : "RenderService · 应用画面呈现速率", layer: current.name)
         }
         return FrameReadings(fps: fps, intervals: intervals, segment: frameWindow.segment)
     }
@@ -218,14 +218,15 @@ actor HarmonySampler: PollingSampler {
             let value = volts * abs(amperes)
             if (2...10).contains(volts), value <= (external ? 150 : 40) { watts = value }
         }
+        let scale = units.scale(for: .service)
         if external {
             let label = charging ? "充电中" : "外接供电"
-            return Reading(detail: watts == nil ? label : "\(label) · 电池净功率", batteryFlowWatts: watts)
+            return Reading(detail: watts == nil ? label : "\(label) · 电池净功率", batteryFlowWatts: watts, currentScale: scale)
         }
         guard plugged == 0, status == 0 || status == 2 else {
-            return Reading(detail: "无法确认电池放电状态")
+            return Reading(detail: "无法确认电池放电状态", currentScale: scale)
         }
-        guard let watts else { return Reading(detail: "设备未提供有效电池电压或电流") }
-        return Reading(value: watts, detail: "电池放电 · 整机估算")
+        guard let watts else { return Reading(detail: "设备未提供有效电池电压或电流", currentScale: scale) }
+        return Reading(value: watts, detail: "电池放电 · 整机估算", currentScale: scale)
     }
 }

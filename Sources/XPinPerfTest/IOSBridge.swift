@@ -35,8 +35,7 @@ final class IOSSampleControl: @unchecked Sendable {
 }
 
 struct IOSBridge: Sendable {
-    let python: URL
-    let script: URL
+    let executable: URL
 
     struct Event: Decodable, Sendable {
         let elapsed: Double?
@@ -55,20 +54,14 @@ struct IOSBridge: Sendable {
         let sampledAt: Double?
     }
 
-    static func locate() -> IOSBridge? {
-        let settings = AppSettings()
-        guard let script = Bundle.main.url(forResource: "xpin_ios", withExtension: "py") else { return nil }
-        // Keep the iOS environment outside Desktop/Documents/Downloads: probing or
-        // executing a venv inside a workspace on the Desktop triggers macOS's
-        // "XPinPerfTest wants to access files in your Desktop folder" privacy prompt.
-        let custom = settings["IOS_HOME"].flatMap { home in
-            home.isEmpty ? nil : URL(fileURLWithPath: home).appendingPathComponent("ios-venv/bin/python").path
-        }
-        let candidates = [settings["IOS_PYTHON"], custom].compactMap { $0 }
-            + settings.existingFiles("ios-venv/bin/python").map(\.path)
-        return candidates.first(where: FileManager.default.isExecutableFile(atPath:)).map {
-            IOSBridge(python: URL(fileURLWithPath: $0), script: script)
-        }
+    static func locate(bundleURL: URL = Bundle.main.bundleURL) -> IOSBridge? {
+        let helper = bundleURL.appendingPathComponent("Contents/Helpers/XPinPerfTestIOS")
+        let files = FileManager.default
+        guard files.isExecutableFile(atPath: helper.path),
+              (try? helper.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({
+                  $0.isRegularFile == true && $0.isSymbolicLink != true
+              }) == true else { return nil }
+        return IOSBridge(executable: helper)
     }
 
     struct DeviceList: Decodable, Sendable {
@@ -77,9 +70,9 @@ struct IOSBridge: Sendable {
         let wifiComplete: Bool
     }
 
-    func devices(knownUDID: String? = nil, excluding skipped: [String] = []) async throws -> DeviceList {
+    func devices(knownUDIDs: [String] = [], excluding skipped: [String] = []) async throws -> DeviceList {
         var arguments = ["devices"]
-        if let knownUDID, !knownUDID.isEmpty { arguments.append(knownUDID) }
+        for id in Set(knownUDIDs).sorted() where !id.isEmpty { arguments += ["--known", id] }
         for id in skipped { arguments += ["--exclude", id] }
         return try await list(arguments, timeout: 12)
     }
@@ -90,7 +83,7 @@ struct IOSBridge: Sendable {
     }
 
     private func list<T: Decodable>(_ arguments: [String], timeout: Double) async throws -> T {
-        let output = try await Subprocess.run(python, ["-B", script.path] + arguments, timeout: timeout)
+        let output = try await Subprocess.run(executable, arguments, timeout: timeout)
         return try JSONDecoder().decode(T.self, from: Data(output.utf8))
     }
 
@@ -100,8 +93,8 @@ struct IOSBridge: Sendable {
         let process = Process()
         let output = Pipe()
         let input = Pipe()
-        process.executableURL = python
-        process.arguments = ["-B", script.path, "sample", device, bundle, "--frame-batches"]
+        process.executableURL = executable
+        process.arguments = ["sample", device, bundle, "--frame-batches"]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         process.standardInput = input

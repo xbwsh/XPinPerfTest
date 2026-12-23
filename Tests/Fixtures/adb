@@ -9,30 +9,24 @@ if test "$1" = -L; then
     if test "$1" = --one-device; then
         test "$3 $4" = "server nodaemon"
         test "$ADB_USB:$ADB_EMU:$ADB_MDNS:$ADB_MDNS_AUTO_CONNECT" = 0:0:0:0
-        exec python3 -B -c '
-import os, signal, sys, time
-from pathlib import Path
-def log(line):
-    with open("calls", "a") as f:
-        print(line, file=f)
-def stop(*args):
-    log("private-stop")
-    if Path("hold-stop").exists():
-        Path("stopping").touch()
-        for _ in range(35):
-            if not Path("hold-stop").exists():
-                break
-            time.sleep(.02)
-    Path("server-stopped").touch()
-    sys.exit()
-signal.signal(signal.SIGTERM, stop)
-if Path("server-stopped").exists():
-    Path("server-restarted").touch()
-log("private-start")
-Path(sys.argv[1]).touch()
-while os.getppid() != 1:
-    time.sleep(.05)
-' "$socket"
+        stop_fixture() {
+            echo private-stop >> calls
+            if test -f hold-stop; then
+                touch stopping
+                for ((i = 0; i < 35; i++)); do
+                    test -f hold-stop || break
+                    sleep .02
+                done
+            fi
+            touch server-stopped
+            exit 0
+        }
+        trap stop_fixture TERM
+        if test -f server-stopped; then touch server-restarted; fi
+        echo private-start >> calls
+        touch "$socket"
+        while kill -0 "$PPID" 2>/dev/null; do sleep .05; done
+        exit 0
     fi
     test -f "$socket"
 fi

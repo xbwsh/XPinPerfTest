@@ -132,7 +132,9 @@ struct SessionPane: View {
                 }
                 // Reserve the same second row on every platform.
                 VStack(alignment: .leading, spacing: 12) {
-                    if monitor.selectedPlatform == .android {
+                    if monitor.awaitingHarmonyIdentity {
+                        message("正在确认 Harmony 设备身份，请解锁手机并确认调试授权。", color: .orange)
+                    } else if monitor.selectedPlatform == .android {
                         layerControls
                     } else if monitor.selectedPlatform == .harmonyOS && monitor.sessionMessage.isEmpty {
                         Label(monitor.running ? (monitor.currentFPS?.layer ?? "正在查找应用图层") :

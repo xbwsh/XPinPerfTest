@@ -54,6 +54,13 @@ final class Monitor: ObservableObject, Identifiable {
     private var lastExport: RecordingTimeline.ExportState?
     @Published private(set) var editing = false
     var history: [Sample] { timeline.visible }
+
+    func selectionLow(_ samples: ArraySlice<Sample>) async -> Double? {
+        let job = Task.detached(priority: .userInitiated) { [timeline] in
+            timeline.selectionLow(samples)
+        }
+        return await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+    }
     var hasRecording: Bool { timeline.hasRecording }
     var hasUnexportedChanges: Bool { hasRecording && lastExport != timeline.exportState }
     var canUndoDeletion: Bool { timeline.canUndo }
@@ -181,12 +188,16 @@ final class Monitor: ObservableObject, Identifiable {
         return targetPackage.range(of: pattern, options: .regularExpression) != nil
     }
 
+    var awaitingHarmonyIdentity: Bool {
+        selectedPlatform == .harmonyOS && device.hardwareSerial == nil
+    }
+
     var canStart: Bool {
         guard !editing, !exporting, connection == .online, validPackage else { return false }
         switch selectedPlatform {
         case .android: return adb != nil
         case .iPhone: return ios != nil
-        case .harmonyOS: return hdc != nil
+        case .harmonyOS: return hdc != nil && !awaitingHarmonyIdentity
         }
     }
 

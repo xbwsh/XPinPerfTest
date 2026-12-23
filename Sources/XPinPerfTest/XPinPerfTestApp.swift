@@ -153,6 +153,7 @@ struct Dashboard: View {
         }
         .task {
             guard automaticTasks else { return }
+            await Task.detached(priority: .utility) { UpdateInstaller.pruneDownloads() }.value
             let log = UpdateTransaction.failureLog
             if let error = try? String(contentsOf: log, encoding: .utf8) {
                 updateNotice = UpdateNotice(title: "上次更新未完成", message: error)

@@ -81,6 +81,10 @@ final class DeviceCenter: ObservableObject {
 
     func select(_ monitor: Monitor) {
         guard selected !== monitor, monitors.contains(where: { $0 === monitor }) else { return }
+        if monitor.connection == .online && monitor.awaitingHarmonyIdentity {
+            notice = Notice(title: "正在确认 Harmony 设备", message: "身份确认后即可切换或采集，请保持手机解锁并确认调试授权。")
+            return
+        }
         if monitor.connection != .offline, let active = otherRecording(on: monitor) {
             notice = Notice(title: "采集中，无法切换连接", message: lockedMessage(for: active))
             return
@@ -180,7 +184,9 @@ final class DeviceCenter: ObservableObject {
         let skipped = detached
         async let android = Self.androidScan(adb: adb, discover: discoverWireless, excluding: suppressedHosts,
                                             excludingUSB: skipped[.android] ?? [])
-        async let apple = Self.iosScan(ios, excluding: Array(skipped[.iPhone] ?? []))
+        // Keep per-session hints for a paired phone when usbmuxd drops its Wi-Fi row.
+        let known = monitors.filter { $0.device.platform == .iPhone }.map { $0.device.id }
+        async let apple = Self.iosScan(ios, known: known, excluding: Array(skipped[.iPhone] ?? []))
         async let harmony = Self.harmonyScan(hdc, excluding: skipped[.harmonyOS] ?? [])
         let (a, i, h) = await (android, apple, harmony)
         guard !shuttingDown, !Task.isCancelled else { return }
@@ -209,12 +215,12 @@ final class DeviceCenter: ObservableObject {
         }
     }
 
-    nonisolated private static func iosScan(_ ios: IOSBridge?, excluding skipped: [String]) async -> Scan {
+    nonisolated private static func iosScan(_ ios: IOSBridge?, known: [String], excluding skipped: [String]) async -> Scan {
         guard let ios else {
-            return Scan(issues: ["iPhone 需要先运行 scripts/setup-ios.sh"], usbComplete: false, wifiComplete: false)
+            return Scan(issues: ["内置 iPhone 采集组件缺失，请重新安装 XPinPerfTest"], usbComplete: false, wifiComplete: false)
         }
         do {
-            let list = try await ios.devices(excluding: skipped)
+            let list = try await ios.devices(knownUDIDs: known, excluding: skipped)
             return Scan(devices: list.devices, usbComplete: list.usbComplete, wifiComplete: list.wifiComplete)
         } catch {
             return Scan(issues: ["iPhone · \(error.localizedDescription)"], usbComplete: false, wifiComplete: false)
@@ -463,7 +469,7 @@ final class DeviceCenter: ObservableObject {
         detached[.harmonyOS]?.remove(key)
         await scan(discoverWireless: false)
         guard !shuttingDown, harmonyScanSucceeded, let target = connected.first(where: {
-            $0.selectedPlatform == .harmonyOS && $0.device.isWireless && $0.selectedDevice == key &&
+            !$0.awaitingHarmonyIdentity && $0.selectedPlatform == .harmonyOS && $0.device.isWireless && $0.selectedDevice == key &&
                 (hardware == nil || $0.device.hardwareSerial == hardware)
         }) else {
             throw CommandError.failed("尚未确认 Harmony 无线连接，请解锁手机并确认调试授权。")

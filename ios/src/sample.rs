@@ -1,0 +1,471 @@
+use crate::{
+    Provider, archive,
+    dtx::{CONTROL, Dtx, FRAMES, INFO, SYSMON},
+    emit,
+    frames::{self, Frames, Trace},
+    power::{self, Power},
+};
+use anyhow::{Context, Result, ensure};
+use idevice::{IdeviceService, installation_proxy::InstallationProxyClient};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::{sync::watch, time::timeout};
+
+struct App {
+    bundle: String,
+    path: Option<String>,
+    executable: Option<String>,
+}
+
+impl App {
+    async fn lookup(p: &Provider, bundle: &str) -> Result<Self> {
+        let mut service = InstallationProxyClient::connect(&**p).await?;
+        let apps = service
+            .get_apps(None, Some(vec![bundle.to_owned()]))
+            .await?;
+        let app = apps
+            .get(bundle)
+            .and_then(plist::Value::as_dictionary)
+            .context("设备上找不到指定的应用")?;
+        let text = |k: &str| {
+            app.get(k)
+                .and_then(plist::Value::as_string)
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            bundle: bundle.into(),
+            path: text("Path"),
+            executable: text("CFBundleExecutable"),
+        })
+    }
+
+    async fn pid(&self, dt: &mut Dtx) -> Result<Option<u64>> {
+        let result = dt
+            .call(
+                CONTROL,
+                "processIdentifierForBundleIdentifier:",
+                &[json!(self.bundle)],
+            )
+            .await?;
+        if let Some(n) = result.as_u64().filter(|n| *n > 0) {
+            return Ok(Some(n));
+        }
+        let list = dt.call(INFO, "runningProcesses", &[]).await?;
+        for process in list.as_array().into_iter().flatten() {
+            let Some(n) = process["pid"].as_u64().filter(|n| *n > 0) else {
+                continue;
+            };
+            if process["bundleIdentifier"] == self.bundle {
+                return Ok(Some(n));
+            }
+            if let (Some(root), Some(name)) = (&self.path, &self.executable)
+                && process["name"] == *name
+            {
+                let actual = dt.call(INFO, "execnameForPid:", &[n.into()]).await?;
+                let expected = format!(
+                    "{}/{}",
+                    root.trim_start_matches("/private").trim_end_matches('/'),
+                    name
+                );
+                if actual
+                    .as_str()
+                    .is_some_and(|s| s.trim_start_matches("/private") == expected)
+                {
+                    return Ok(Some(n));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn mach_tick(info: &Value) -> Option<f64> {
+    let (n, d) = if info.is_array() {
+        (info.get(1)?, info.get(2)?)
+    } else {
+        (
+            info.get("numer").or_else(|| info.get("numerator"))?,
+            info.get("denom").or_else(|| info.get("denominator"))?,
+        )
+    };
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok());
+    let (n, d) = (number(n)?, number(d)?);
+    let tick = n / d / 1e9;
+    (n > 0.0 && d > 0.0 && tick.is_finite() && tick > 0.0).then_some(tick)
+}
+
+#[derive(Default)]
+struct SamplingClock {
+    tick: Option<f64>,
+    last: Option<(Instant, f64)>,
+    anchor: Option<(u64, f64)>,
+}
+
+impl SamplingClock {
+    // If a row lacks a clock, consume only the expected one-second
+    // window. A single Wi-Fi delivery can contain several future rows.
+    fn frame_boundary(&self, elapsed: f64, end: Option<f64>) -> Option<f64> {
+        end.or_else(|| {
+            let (ticks, offset) = self.anchor?;
+            Some(ticks as f64 * self.tick? + (elapsed - offset))
+        })
+    }
+
+    fn sample(&mut self, received: Instant, end: Option<u64>) -> (f64, Option<f64>) {
+        // Sysmontap requests one row per second. A delayed or batched delivery
+        // must not move a missing row past the next device timestamp.
+        let previous = self.last;
+        let mut elapsed = previous.map_or(0., |(arrival, last)| {
+            let delta = received.saturating_duration_since(arrival).as_secs_f64();
+            last + if self.tick.is_some() || delta == 0. { 1. } else { delta }
+        });
+        let absolute = if let (Some(tick), Some(stop)) = (self.tick, end.filter(|v| *v > 0)) {
+            if let Some((base, offset)) = self.anchor {
+                let device = offset + stop.saturating_sub(base) as f64 * tick;
+                if previous.is_some_and(|(_, last)| device > last) {
+                    elapsed = device;
+                }
+            }
+            self.anchor = Some((stop, elapsed));
+            Some(stop as f64 * tick)
+        } else {
+            None
+        };
+        self.last = Some((received, elapsed));
+        (elapsed, absolute)
+    }
+}
+
+#[derive(Default)]
+struct SystemLoad {
+    warmed_up: bool,
+    cpu: Option<f64>,
+}
+
+impl SystemLoad {
+    fn update(&mut self, row: &Value) {
+        if let (Some(total), Some(count)) = (
+            row["SystemCPUUsage"]["CPU_TotalLoad"].as_f64(),
+            row["CPUCount"].as_f64(),
+        ) && count > 0.0
+        {
+            // EnabledCPUs is incomplete during the first system interval.
+            if self.warmed_up {
+                self.cpu = Some((total / count).clamp(0.0, 100.0));
+            }
+            self.warmed_up = true;
+        }
+    }
+}
+
+struct Stream {
+    app: App,
+    clock: SamplingClock,
+    load: SystemLoad,
+    frames: Frames,
+    trace: Option<Trace>,
+    pid: Option<u64>,
+    pid_at: usize,
+    lookup_at: Instant,
+    origin: Instant,
+    battery_since: Instant,
+}
+
+fn tap_failed(notice: &Value) -> bool {
+    notice.get("notice").is_some_and(|v| !v.is_null())
+        && notice["status"].as_i64().is_some_and(|code| code != 0)
+}
+
+impl Stream {
+    async fn setup(
+        p: &Provider,
+        phone: &mut crate::device::Phone,
+        bundle: &str,
+        batches: bool,
+    ) -> Result<(Self, Dtx)> {
+        let app = App::lookup(p, bundle).await?;
+        let mut dt = crate::developer::instruments(phone).await?;
+        dt.open(CONTROL, "processcontrol").await?;
+        dt.open(INFO, "deviceinfo").await?;
+        // Unsupported device clocks still allow arrival-order sampling.
+        let tick = dt
+            .call(INFO, "machTimeInfo", &[])
+            .await
+            .ok()
+            .as_ref()
+            .and_then(mach_tick);
+        let attrs = dt.call(INFO, "sysmonProcessAttributes", &[]).await?;
+        let sys = dt.call(INFO, "sysmonSystemAttributes", &[]).await?;
+        let attrs = attrs.as_array().context("找不到 iPhone 进程字段")?;
+        // Request a changing field as well as pid. With pid alone the device
+        // sends one initial list followed by empty differential updates.
+        let attrs: Vec<&str> = attrs
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| matches!(*s, "pid" | "cpuUsage" | "machSyscalls" | "unixSyscalls"))
+            .collect();
+        let pid_at = attrs
+            .iter()
+            .position(|s| *s == "pid")
+            .context("找不到 iPhone 进程标识字段")?;
+        let pid = app.pid(&mut dt).await?;
+        dt.open(SYSMON, "sysmontap").await?;
+        dt.start(
+            SYSMON,
+            json!({"ur":1000,"bm":0,"procAttrs":attrs,"sysAttrs":sys,
+            "cpuUsage":true,"physFootprint":true,"sampleInterval":1000000000}),
+        )
+        .await?;
+        let supported = frames::supported(&phone.version);
+        let mut frames = Frames::new(supported, batches);
+        frames.select(pid);
+        let mut trace = None;
+        if supported {
+            if dt.open(FRAMES, "coreprofilesessiontap").await.is_ok()
+                && dt.start(FRAMES, frames::config()).await.is_ok()
+            {
+                trace = Some(Trace::default());
+            } else {
+                frames.fail();
+            }
+        }
+        let origin = Instant::now();
+        Ok((
+            Self {
+                app,
+                frames,
+                trace,
+                pid,
+                pid_at,
+                origin,
+                battery_since: origin,
+                lookup_at: origin + Duration::from_secs(2),
+                load: SystemLoad::default(),
+                clock: SamplingClock { tick, ..Default::default() },
+            },
+            dt,
+        ))
+    }
+
+    async fn next_sample(
+        &mut self,
+        dt: &mut Dtx,
+        power: &watch::Receiver<Power>,
+        resets: &mut watch::Receiver<u64>,
+    ) -> Result<()> {
+        loop {
+            let msg = dt.next().await?;
+            let received = msg.received;
+            if msg.channel == FRAMES {
+                if let Some(trace) = self.trace.as_mut() {
+                    let failed = if msg.kind == 4 {
+                        true
+                    } else if msg.data.starts_with(b"bplist") {
+                        archive::decode(&msg.data).is_ok_and(|v| tap_failed(&v))
+                    } else {
+                        trace
+                            .feed(
+                                &mut self.frames,
+                                &msg.data,
+                                received.duration_since(self.origin).as_secs_f64(),
+                            )
+                            .is_err()
+                    };
+                    if failed {
+                        self.frames.fail();
+                        self.trace = None;
+                        dt.stop(FRAMES).await;
+                    }
+                }
+                continue;
+            }
+            if msg.channel != SYSMON {
+                continue;
+            }
+            let rows = archive::decode(&msg.data)?;
+            ensure!(
+                msg.kind != 4 && !tap_failed(&rows),
+                "iPhone 系统性能追踪不可用"
+            );
+            let Some(rows) = rows.as_array() else {
+                continue;
+            };
+            let mut sampled = false;
+            for row in rows {
+                let Some(processes) = row.get("Processes").and_then(Value::as_object) else {
+                    self.load.update(row);
+                    continue;
+                };
+                sampled = true;
+                let cpu = self.load.cpu.take();
+                let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
+                if resets.has_changed().unwrap_or(false) {
+                    let id = *resets.borrow_and_update();
+                    let (_, end) = self.clock.sample(received, row["EndMachAbsTime"].as_u64());
+                    self.frames.reset_at(end);
+                    self.battery_since = received;
+                    self.clock = SamplingClock { tick: self.clock.tick, ..Default::default() };
+                    // Discard the interval straddling the reset before acknowledging.
+                    emit(&json!({"resetID":id}))?;
+                    continue;
+                }
+                if received >= self.lookup_at {
+                    self.pid = timeout(Duration::from_secs(5), self.app.pid(dt)).await??;
+                    self.frames.select(self.pid);
+                    self.lookup_at = Instant::now() + Duration::from_secs(2);
+                }
+                let (elapsed, end) = self.clock.sample(received, row["EndMachAbsTime"].as_u64());
+                let end = self.clock.frame_boundary(elapsed, end);
+                let now = Instant::now();
+                let mut event = self
+                    .frames
+                    .sample(now.duration_since(self.origin).as_secs_f64(), end);
+                if let Value::Object(battery) = power.borrow().sample(now, self.battery_since) {
+                    event.as_object_mut().unwrap().extend(battery);
+                }
+                event["cpu"] = cpu.into();
+                event["elapsed"] = elapsed.into();
+                event["sampledAt"] = wall.into();
+                event["gameSegment"] = self.frames.segment.into();
+                if let Some(pid) = self.pid
+                    && processes
+                        .values()
+                        .any(|entry| entry[self.pid_at].as_u64() == Some(pid))
+                {
+                    event["pid"] = pid.into();
+                } else {
+                    event["status"] = "请在 iPhone 上打开所选应用".into();
+                }
+                emit(&event)?;
+            }
+            if sampled {
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub async fn run(target: &str, bundle: &str, batches: bool) -> Result<()> {
+    let mut phone = crate::device::open(target).await?;
+    let provider = phone.provider.clone();
+    let (mut stream, mut dt) = timeout(
+        Duration::from_secs(120),
+        Stream::setup(&provider, &mut phone, bundle, batches),
+    )
+    .await
+    .context("iPhone 准备超时，请检查开发者模式及网络连接")??;
+    let (tx, rx) = watch::channel(Power::default());
+    let (reset_tx, mut resets) = watch::channel(0);
+    let (stop, mut closed) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo()) {
+            for line in std::io::stdin().lines().map_while(Result::ok) {
+                if let Some(n) = line
+                    .trim()
+                    .strip_prefix("reset ")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let _ = reset_tx.send(n);
+                }
+            }
+            let _ = stop.send(());
+        }
+    });
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let result = tokio::select! {
+        _=term.recv()=>Ok(()),
+        Ok(())=&mut closed=>Ok(()),
+        _=power::track(provider,tx)=>Ok(()),
+        result=async{
+            loop {
+                timeout(Duration::from_secs(12),stream.next_sample(&mut dt,&rx,&mut resets)).await
+                    .context("iPhone 响应超时，请检查 USB 或 Wi-Fi 连接与开发者模式")??;
+            }
+        }=>result
+    };
+    let _ = timeout(Duration::from_secs(1), async {
+        if stream.trace.is_some() {
+            dt.stop(FRAMES).await;
+        }
+        dt.stop(SYSMON).await;
+    })
+    .await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delayed_and_missing_timestamps_keep_each_row() {
+        let t = Instant::now();
+        let mut clock = SamplingClock { tick: Some(0.001), ..Default::default() };
+        for (index, (arrival, end)) in [(0, Some(100000)), (2500, None), (2510, Some(102000)), (3000, Some(103000)), (3000, None)].into_iter().enumerate() {
+            assert_eq!(clock.sample(t + Duration::from_millis(arrival), end).0, index as f64);
+        }
+        let mut clock = SamplingClock { tick: Some(0.001), ..Default::default() };
+        assert_eq!(clock.sample(t, Some(0)), (0., None));
+        assert_eq!(clock.sample(t + Duration::from_secs(1), Some(100000)).0, 1.);
+    }
+
+    #[test]
+    fn cpu_needs_a_complete_interval_and_is_per_device() {
+        let mut load = SystemLoad::default();
+        let row = |n: f64, c: u64| json!({"CPUCount":c,"SystemCPUUsage":{"CPU_TotalLoad":n}});
+        load.update(&row(11.0, 0));
+        assert!(!load.warmed_up);
+        load.update(&row(409., 6));
+        assert!(load.cpu.is_none());
+        load.update(&row(210., 6));
+        assert_eq!(load.cpu.take(), Some(35.0));
+        load.update(&json!({"SystemCPUUsage":{}}));
+        assert!(load.cpu.is_none());
+        load.update(&row(-1., 6));
+        assert_eq!(load.cpu.take(), Some(0.0));
+        load.update(&row(700., 6));
+        assert_eq!(load.cpu.take(), Some(100.0));
+    }
+
+    #[test]
+    fn device_time_and_elapsed_are_separate_across_reset() {
+        for info in [
+            json!([0, 1_000_000, 1]),
+            json!({"numer":1_000_000,"denom":1}),
+            json!({"numerator":"1000000","denominator":"1"}),
+        ] {
+            let t = Instant::now();
+            let mut clock = SamplingClock {
+                tick: mach_tick(&info),
+                ..Default::default()
+            };
+            assert_eq!(clock.sample(t, Some(100_000)), (0., Some(100.)));
+            assert_eq!(
+                clock.sample(t + Duration::from_millis(18), Some(101_000)),
+                (1., Some(101.))
+            );
+            assert_eq!(clock.sample(t + Duration::from_secs(2), None), (2., None));
+            assert_eq!(clock.frame_boundary(2., None), Some(102.));
+            clock = SamplingClock { tick: clock.tick, ..Default::default() };
+            assert_eq!(
+                clock.sample(t + Duration::from_secs(5), Some(105_000)),
+                (0., Some(105.))
+            );
+        }
+        for invalid in [
+            json!([5, 1, 0]),
+            json!({"numer":0}),
+            json!(null),
+            json!([1, -1, 1]),
+        ] {
+            assert!(mach_tick(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn tap_rejection_is_not_a_zero_value() {
+        assert!(!tap_failed(&json!({"notice":"ready","status":0})));
+        assert!(tap_failed(&json!({"notice":"busy","status":1})));
+        assert!(!tap_failed(&json!([])));
+    }
+}

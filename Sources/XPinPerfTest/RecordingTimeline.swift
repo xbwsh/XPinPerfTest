@@ -9,6 +9,7 @@ struct RecordingTimeline: Sendable {
     }
 
     private var originals: [Sample] = []
+    private var tentativeSources: Set<BatteryUnits.Source> = []
     private var excluded = IndexSet()
     private var edits: [IndexSet] = []
     private var slowFrames = SlowFrames()
@@ -43,10 +44,14 @@ struct RecordingTimeline: Sendable {
     mutating func setDualCell(_ enabled: Bool) {
         guard enabled != dualCell else { return }
         dualCell = enabled
+        refreshPower()
+    }
+
+    private mutating func refreshPower() {
         metrics = MetricIndex()
         for index in visible.indices {
             let raw = originals[visible[index].id].power
-            visible[index].power = raw.scaledPower(dualCell: enabled)
+            visible[index].power = raw.scaledPower(dualCell: dualCell)
             metrics.append(visible[index])
         }
     }
@@ -54,6 +59,23 @@ struct RecordingTimeline: Sendable {
     mutating func append(_ sample: Sample) {
         guard sample.seconds.isFinite, sample.seconds >= 0,
               originals.last.map({ sample.seconds > $0.seconds }) ?? true else { return }
+        // The only revision is mA -> µA. Correct the originals as well as
+        // visible rows so undo cannot bring back the previous scale.
+        if let scale = sample.power.currentScale {
+            if !scale.microamps {
+                tentativeSources.insert(scale.source)
+            } else if tentativeSources.remove(scale.source) != nil {
+                for i in originals.indices where originals[i].power.currentScale?.source == scale.source &&
+                    originals[i].power.currentScale?.microamps == false {
+                    var power = originals[i].power
+                    power.value = power.value.map { $0 / 1000 }
+                    power.batteryFlowWatts = power.batteryFlowWatts.map { $0 / 1000 }
+                    power.currentScale = scale
+                    originals[i].power = power
+                }
+                refreshPower()
+            }
+        }
         var raw = sample
         raw.id = originals.count
         originals.append(raw)
@@ -91,6 +113,18 @@ struct RecordingTimeline: Sendable {
         }
         visible.append(sample)
         metrics.append(sample)
+    }
+
+    func selectionLow(_ samples: ArraySlice<Sample>) -> Double? {
+        var slow = SlowFrames()
+        for sample in samples {
+            guard !Task.isCancelled, originals.indices.contains(sample.id) else { return nil }
+            guard let batch = originals[sample.id].frameIntervalsNS else { continue }
+            for interval in batch where interval > 0 && interval <= 3_000_000_000 {
+                slow.add(interval)
+            }
+        }
+        return slow.lowFPS
     }
 
     @discardableResult

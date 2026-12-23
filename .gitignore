@@ -1,6 +1,5 @@
 .build/
 dist/
 .DS_Store
-__pycache__/
-*.pyc
+ios/target/
 .workbuddy/

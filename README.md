@@ -49,9 +49,11 @@ XPinPerfTest 是一款原生 macOS 性能监测工具，可同时采集 Android�
 
 ## 运行
 
-需要 macOS 13 或更高版本。安装包已内置 Android 的 ADB、Harmony 的 HDC 和 USB 运行库，无需在使用端安装 Android Platform Tools、DevEco Studio 或 OpenHarmony SDK。iPhone 采集组件仍需单独安装。
+需要 macOS 13 或更高版本。安装包已内置 Android 的 ADB、Harmony 的 HDC 和 USB 运行库，以及 iPhone 原生采集组件。安装后即可查找设备，无需在 Mac 上安装开发工具或配置运行环境。
 
-从源码构建需要含 Swift 5.9 或更高版本的 Xcode 或 Command Line Tools、JDK 17、Android SDK Platform 35 和 Build Tools 35.0.0。构建脚本默认使用本机 Android Platform Tools 的 `adb`，可用 `XPIN_ADB_SRC` 指定路径。可通过 `XPIN_ANDROID_PLATFORM`、`XPIN_ANDROID_BUILD_TOOLS` 和 `JAVA_HOME` 指定本机已安装的版本。
+从源码构建需要稳定版 Rust 和 Cargo（本次构建使用 Rust 1.100.1）、含 Swift 5.9 或更高版本的 Xcode 或 Command Line Tools、JDK 17、Android SDK Platform 35 和 Build Tools 35.0.0。构建脚本默认使用本机 Android Platform Tools 的 `adb`，可用 `XPIN_ADB_SRC` 指定路径。可通过 `XPIN_ANDROID_PLATFORM`、`XPIN_ANDROID_BUILD_TOOLS` 和 `JAVA_HOME` 指定本机已安装的版本。
+
+[build-ios.sh](scripts/build-ios.sh) 按 [Cargo.lock](ios/Cargo.lock) 编译 [iPhone 采集器](ios/src/main.rs)，将可执行文件放进 `Contents/Helpers/XPinPerfTestIOS`。Swift 主程序为每台 iPhone 单独启动一个采集进程，接收逐帧间隔、CPU 和电池读数。构建时会检查组件架构、签名、动态库依赖和独立启动。
 
 首次构建时，[build-hdc.sh](scripts/build-hdc.sh) 会下载 [OpenHarmony HDC](https://github.com/openharmony/developtools_hdc/tree/8ae22770c5d7758808ef7499b6957fcdb92d7fb4) 和依赖的固定版本源码，核对 SHA-256 后编译 macOS 主机端。源码归档和编译结果缓存在 `.build/hdc`。应用内的 `Contents/Resources/HDC-Licenses` 包含来源、许可、libusb 对应源码和构建命令。
 
@@ -80,7 +82,7 @@ open dist/XPinPerfTest.app
 
 发布时只上传 `dist/XPinPerfTest-*` 中对应版本和架构的四个文件。Gitee 发布令牌保存在 `~/.config/xpinperftest/gitee-token`。
 
-`python3 scripts/publish-gitee.py <版本> --check` 仅离线检查发布文件。实际发布用 `python3 scripts/publish-gitee.py <版本> "<更新说明>" --attach`，令牌可放在 `~/.config/xpinperftest/gitee-token`。脚本先核验本地文件，再读取线上状态。只补齐缺失附件，遇到同名内容不同或无法核对时停止，不会先删除远端附件。
+`./scripts/publish-gitee.sh <版本> --check` 仅离线检查发布文件。实际发布用 `./scripts/publish-gitee.sh <版本> "<更新说明>" --attach`，令牌可放在 `~/.config/xpinperftest/gitee-token`。脚本先核验本地文件，再读取线上状态。只补齐缺失附件，遇到同名内容不同或无法核对时停止，不会先删除远端附件。
 
 ## 设备连接
 
@@ -148,7 +150,7 @@ Android 设备会显示 FPS 图层选项；iPhone 不需要选择图层。默认
 
 帧率与 1% Low 共用纵轴，按保留数据中的最高有效读数匹配 30、45、60、90、120、144、165、185、240 fps 参考档。各档允许 2% 或 1 fps 中较大的波动，超出最高档容差后以 30 fps 为步长向上扩展。功耗按有效峰值自动选用 1、2、2.5、5 及其十倍或十分之一等间距刻度，双电芯、删除与撤销会同步更新量程。两种纵轴在最高刻度上方保留 6% 绘图空间。CPU 纵轴固定为 0–100%。
 
-框选后，每张图表会显示选区均值和范围。若某项指标缺测，图表标题旁会显示该指标的有效读数和选区采样总数，例如「有效 14/15」。各项指标独立统计，缺测不按零计算。选区信息还会显示帧率最低值、最高值、平均功耗和平均 CPU。「1% Low 均值」是统计范围内各采样点累计读数的平均值，Excel 的 `J9` 使用当前统计段逐帧间隔的累计结果。
+框选后，帧率、功耗和 CPU 图表会显示选区均值和范围。若某项指标缺测，图表标题旁会显示该指标的有效读数和选区采样总数，例如「有效 14/15」。各项指标独立统计，缺测不按零计算。选区信息还会显示帧率最低值、最高值、平均功耗和平均 CPU。「区间 1% Low」独立使用选中采样对应的逐帧间隔计算，至少需要 100 个有效间隔。曲线仍表示累计读数。未框选时的 1% Low 和 Excel 的 `J9` 使用最后一个统计段的累计结果。
 
 ## 导出 Excel
 
@@ -168,13 +170,13 @@ Android 设备会显示 FPS 图层选项；iPhone 不需要选择图层。默认
 
 ## iPhone
 
-需要 Python 3.11 及以上，建议 3.12。在工作区运行一次 `./scripts/setup-ios.sh` 安装固定版本的 pymobiledevice3。环境默认安装在 `~/Library/Application Support/XPinPerfTest/ios-venv`（可用 `XPIN_IOS_HOME` 改位置；不放在工作区 `.build` 里，避免工作区位于桌面/文稿时触发 macOS 文件夹授权弹窗）。应用会依次查找 `XPIN_IOS_PYTHON`、`XPIN_IOS_HOME/ios-venv/bin/python` 和默认环境。自定义环境变量需要同时传给应用进程。Android 采集无需安装这个组件。
+用 USB 连接并解锁 iPhone，按系统提示信任 Mac。采集需要打开手机的「设置 → 隐私与安全性 → 开发者模式」。点击「查找设备」，选中识别出的 iPhone，选一个已安装的应用，在手机上打开它，然后点「开始采集」。首次使用时，诊断会话可能需要联网准备与 iOS 版本匹配的 Apple 开发者磁盘映像。
 
-用 USB 连接并解锁 iPhone，按系统提示信任 Mac。采集需要打开手机的「设置 → 隐私与安全性 → 开发者模式」。在设备列表中选中自动识别出的 iPhone，选一个已安装的应用，在手机上打开它，然后点「开始采集」。首次使用时，诊断会话可能需要准备与 iOS 版本匹配的 Apple 开发者磁盘映像。
+采集器优先复用手机上已经可用的开发者服务。需要准备映像时，iOS 17 及以上的下载文件由 [校验清单](ios/ddi-27C47.sha256) 锁定，缓存在 `~/Library/Caches/local.xpinperftest.monitor/DDI/`。个性化签发时需连接 Apple 的签名服务。应用不会卸载已有映像，也不会删除系统配对记录。
 
 可以关闭 iPhone「设置 → 开发者 → 性能跟踪」，保留「开发者模式」。XPinPerfTest 在 Mac 上发起采集。如果已从控制中心启动了单独的性能录制，请先停止，避免占用追踪服务。
 
-当前支持 iOS 27.3.x 的帧追踪格式，已在 iOS 27.3 上实测《王者荣耀》和《崩坏：星穹铁道》。所有已安装的应用都可以尝试采集。应用标识用于查找进程，FPS 和 1% Low 只统计该进程的实际呈现帧。保持所选应用在前台，未收到有效帧、追踪服务被占用或系统版本未适配时，帧率留空。
+当前支持 iOS 27.3.x 的帧追踪格式。原生采集器已在 iOS 27.3.1 上通过《王者荣耀》的 USB 和拔线 Wi-Fi 测试。所有已安装的应用都可以尝试采集。应用标识用于查找进程，FPS 和 1% Low 只统计该进程的实际呈现帧。保持所选应用在前台，未收到有效帧、追踪服务被占用或系统版本未适配时，帧率留空。
 
 有可用的设备时间戳时，XPinPerfTest 按手机的采样结束时间划分集中到达的帧，留给下一次采样的帧不会提前参与本次计算。CPU 独立显示整机所有核心的平均占用率，范围为 0–100%。现有诊断接口不提供 iPhone 的实时 CPU 频率，因此不显示。
 
@@ -184,7 +186,7 @@ Android 设备会显示 FPS 图层选项；iPhone 不需要选择图层。默认
 2. 在访达选中 iPhone，进入「通用」，勾选「通过 Wi-Fi 连接时显示此 iPhone」，点击「应用」。保持 Mac 和 iPhone 在同一局域网。
 3. 拔掉数据线和充电器，在设备列表选标有「Wi-Fi」的 iPhone。打开游戏并开始采集。
 
-XPinPerfTest 会优先通过同一局域网中的 Wi-Fi 地址连接 iPhone，不依赖 usbmuxd 的无线设备列表。如果拔线后设备仍然消失，请确认 Mac 和 iPhone 连接的是同一个 Wi-Fi，重新插线确认信任状态，再点击「查找设备」。
+XPinPerfTest 优先使用 macOS 的 usbmuxd 无线连接。已识别的手机在无线列表中暂时消失或连接无响应时，会通过 Bonjour 查找设备，并用系统已有的配对记录核对设备身份。如果拔线后设备仍然消失，请确认 Mac 和 iPhone 连接的是同一个 Wi-Fi，重新插线确认信任状态，再点击「查找设备」。
 
 1% Low 取从本次采集开始（或上次重置）累计的全部有效帧间隔中耗时最长的 1%，求其平均耗时再换算成 FPS。至少积累 100 个有效间隔才显示。切换进程、图层或轨迹丢失时会重新累计；超过 3 秒没有帧的空白不会当成一个帧间隔，但之前的帧间隔仍保留。
 
@@ -192,9 +194,9 @@ XPinPerfTest 会优先通过同一局域网中的 Wi-Fi 地址连接 iPhone，�
 
 ## 回归测试
 
-安装 iPhone 组件后执行 `./scripts/test.sh`。测试使用模拟 ADB、HDC、iPhone 采样流、临时应用目录和本地 Excel 文件，无需连接真机或上传附件。覆盖三平台同时采集、无线连接归属、断线重连、未导出状态、逐帧统计、重复剪辑、双电芯开关、数据导出和更新回滚。
+执行 `./scripts/test.sh` 可运行原生组件、主程序和发布脚本的回归测试。测试使用模拟 ADB、HDC、iPhone 采样流、临时应用目录和本地 Excel 文件，无需连接真机或上传附件。覆盖三平台同时采集、无线连接归属、断线重连、未导出状态、逐帧统计、重复剪辑、双电芯开关、数据导出和更新回滚。
 
-在有桌面会话的 Mac 上还可执行 `python3 -B Tests/smoke_update.py`，它在临时目录中使用独立应用标识，实际启动测试应用并检查正常升级及启动失败后的回滚。
+在有桌面会话的 Mac 上还可执行 `xcrun swift Tests/SmokeUpdate.swift`，它在临时目录中使用独立应用标识，实际启动测试应用并检查正常升级及启动失败后的回滚。
 
 ## 开源协议
 
@@ -202,4 +204,4 @@ Copyright © 2026 xbwsh
 
 XPinPerfTest 使用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识为 `GPL-3.0-only`）。应用内可从「帮助 → 开源协议」查看完整文本。
 
-随应用分发的 ADB、HDC 及其依赖保留各自的许可和版权声明。相关文件位于应用包的 `Contents/Resources/adb-NOTICE.txt` 和 `Contents/Resources/HDC-Licenses/`。
+随应用分发的第三方组件保留各自的许可和版权声明。详见应用包 `Contents/Resources/` 下的 `adb-NOTICE.txt`、`HDC-Licenses/` 和 `iOS-NOTICE.txt`。

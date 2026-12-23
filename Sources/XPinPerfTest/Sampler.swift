@@ -5,6 +5,7 @@ struct Reading: Sendable {
     var detail: String
     var layer: String? = nil
     var batteryFlowWatts: Double? = nil
+    var currentScale: BatteryUnits.Scale? = nil
 
     func scaledPower(dualCell: Bool) -> Reading {
         var result = self
@@ -216,7 +217,7 @@ actor Sampler: PollingSampler {
         let span = Double(latest - baseline) / 1_000_000_000
         guard span > 0 else { return reading(Reading(detail: "正在建立采样间隔", layer: layer)) }
         let count = times.count - times.prefix(while: { $0 <= baseline }).count
-        return reading(Reading(value: Double(count) / span, detail: "SurfaceFlinger · 画面呈现速率", layer: layer))
+        return reading(Reading(value: Double(count) / span, detail: frameWindow.lostOverlap ? "SurfaceFlinger · 帧窗口不连续，仅统计可用帧" : "SurfaceFlinger · 画面呈现速率", layer: layer))
     }
 
     func cpu() async -> Reading {
@@ -294,10 +295,11 @@ actor Sampler: PollingSampler {
             (.dump, number("current now") ?? number("current_now")),
         ]
         var amperes: Double?
+        var scale: BatteryUnits.Scale?
         for (source, value) in sources {
             guard let raw = value, raw.isFinite, raw != 0 else { continue }
             amperes = units.convert(raw, from: source)
-            if amperes != nil { break }
+            if amperes != nil { scale = units.scale(for: source); break }
         }
 
         let flow = volts.flatMap { voltage in amperes.map { voltage * $0 } }
@@ -305,25 +307,31 @@ actor Sampler: PollingSampler {
         let charging = status == 2 || (undeterminedStatus && (flow ?? 0) > 0)
         let watts = flow.map { abs($0) }.flatMap { $0.isFinite && $0 <= (external || charging ? 150 : 40) ? $0 : nil }
 
+        return powerReading(charging: charging, external: external, watts: watts,
+                            missing: volts == nil && amperes == nil, scale: scale)
+    }
+
+    private static func powerReading(charging: Bool, external: Bool, watts: Double?,
+                                     missing: Bool, scale: BatteryUnits.Scale?) -> Reading {
         if charging {
             if let watts {
-                return Reading(detail: "充电中 · 电池净功率", batteryFlowWatts: watts)
+                return Reading(detail: "充电中 · 电池净功率", batteryFlowWatts: watts, currentScale: scale)
             }
-            return Reading(detail: "充电中")
+            return Reading(detail: "充电中", currentScale: scale)
         }
         if external {
             if let watts {
-                return Reading(detail: "外接供电 · 电池净功率", batteryFlowWatts: watts)
+                return Reading(detail: "外接供电 · 电池净功率", batteryFlowWatts: watts, currentScale: scale)
             }
-            return Reading(detail: "外接供电")
+            return Reading(detail: "外接供电", currentScale: scale)
         }
         if let watts {
-            return Reading(value: watts, detail: "电池放电 · 整机估算")
+            return Reading(value: watts, detail: "电池放电 · 整机估算", currentScale: scale)
         }
-        if volts == nil && amperes == nil {
+        if missing {
             return Reading(detail: "设备未返回电池数据")
         }
-        return Reading(detail: "无法确定有效电池电流或单位")
+        return Reading(detail: "无法确定有效电池电流或单位", currentScale: scale)
     }
 
 }
@@ -349,7 +357,16 @@ struct FrameReadings: Sendable {
 /// Keep a separate scale per source for the lifetime of one sampler.
 /// Linux power_supply exports µA. Some vendor BatteryService fields use mA.
 struct BatteryUnits {
-    enum Source { case sysfs, vendor, service, average, dump }
+    enum Source: Sendable { case sysfs, vendor, service, average, dump }
+    struct Scale: Sendable {
+        let source: Source
+        let microamps: Bool
+    }
+
+    func scale(for source: Source) -> Scale? {
+        guard source != .sysfs, let divisor = divisors[source] else { return nil }
+        return Scale(source: source, microamps: divisor == 1_000_000)
+    }
     private var divisors: [Source: Double] = [:]
 
     mutating func convert(_ raw: Double, from source: Source) -> Double? {
@@ -441,14 +458,17 @@ struct FrameWindow {
     private var lastTime: Int64?
     private var layer: String?
     private(set) var segment = 0
+    private(set) var lostOverlap = false
 
     mutating func reset() {
+        lostOverlap = false
         lastTime = nil
         layer = nil
         segment += 1
     }
 
     mutating func add(_ times: [Int64], layer newLayer: String) -> [Int64] {
+        lostOverlap = false
         guard let latest = times.last, let earliest = times.first else { return [] }
         defer { lastTime = latest }
         guard layer == newLayer, let previous = lastTime, latest >= previous else {
@@ -458,7 +478,8 @@ struct FrameWindow {
             return []
         }
         // Never invent an interval across a rolled-over buffer.
-        var prior: Int64? = previous >= earliest ? previous : nil
+        lostOverlap = previous < earliest
+        var prior: Int64? = lostOverlap ? nil : previous
         var durations: [Int64] = []
         durations.reserveCapacity(times.count)
         for time in times where time > previous {

@@ -1,0 +1,214 @@
+use super::*;
+
+#[test]
+fn reset_excludes_late_frames() {
+    let mut f = Frames::new(true, true);
+    f.select(Some(7));
+    for boundary in [Some(100.), None] {
+        f.reset_at(boundary);
+        series(&mut f, 7, 99., 120, 2.);
+        let sample = f.sample(2., Some(101.));
+        assert!(sample["gameFPS"].is_null());
+        assert_eq!(sample["gameIntervalsNS"], json!([]));
+        series(&mut f, 7, 102., 120, 3.);
+        assert_eq!(f.sample(3., Some(103.))["gameIntervalsNS"].as_array().unwrap().len(),120);
+    }
+}
+
+fn header() -> Vec<u8> {
+    let mut h = vec![0; 4096];
+    h[..4].copy_from_slice(&V2);
+    h[4..8].copy_from_slice(&2u32.to_le_bytes());
+    h[20] = 1;
+    for (idx, tid, pid) in [(288, 17u64, 7u32), (320, 28, 8)] {
+        h[idx..idx + 8].copy_from_slice(&tid.to_le_bytes());
+        h[idx + 8..idx + 12].copy_from_slice(&pid.to_le_bytes());
+    }
+    h
+}
+fn event(tid: u64, seconds: f64) -> [u8; 64] {
+    let mut e = [0; 64];
+    e[24..32].copy_from_slice(&seconds.to_le_bytes());
+    e[40..48].copy_from_slice(&tid.to_le_bytes());
+    e[48..52].copy_from_slice(&PRESENTED_FRAME.to_le_bytes());
+    e
+}
+fn series(frames: &mut Frames, pid: u64, start: f64, hz: u32, arrival: f64) {
+    for i in 0..=hz {
+        frames.push(pid, start + f64::from(i) / f64::from(hz), arrival);
+    }
+}
+
+#[test]
+fn v2_only_selected_game_counts_even_when_events_are_fragmented() {
+    let mut frames = Frames::new(true, true);
+    let mut trace = Trace::default();
+    trace.feed(&mut frames, &header(), 10.).unwrap();
+    assert!(
+        frames.sample(10., None)["gameFPSStatus"]
+            .as_str()
+            .unwrap()
+            .contains("打开所选应用")
+    );
+    frames.select(Some(7));
+    for tid in [28, 999] {
+        trace.feed(&mut frames, &event(tid, 99.0), 10.).unwrap();
+    }
+    assert_eq!(frames.sample(10., None)["gameIntervalsNS"], json!([]));
+    let events: Vec<u8> = (0..=240)
+        .flat_map(|i| event(if i % 2 == 0 { 17 } else { 28 }, 100. + f64::from(i) / 120.))
+        .collect();
+    for part in [&events[..101], &events[101..117], &events[117..]] {
+        trace.feed(&mut frames, part, 12.).unwrap();
+    }
+    let sample = frames.sample(12., None);
+    assert_eq!(sample["gameFPS"], 60.0);
+    assert_eq!(sample["gameIntervalsNS"], json!(vec![16_666_667; 120]));
+    frames.select(Some(8));
+    trace.feed(&mut frames, &event(17, 103.), 13.).unwrap();
+    assert!(frames.pending.is_empty());
+}
+
+#[test]
+fn new_threads_stackshot_and_lost_events_change_segments() {
+    let mut f = Frames::new(true, true);
+    f.select(Some(7));
+    let mut t = Trace::default();
+    t.feed(&mut f, &header(), 0.).unwrap();
+    let mut record = [0u8; 64];
+    record[8..16].copy_from_slice(&42u64.to_le_bytes());
+    record[16..24].copy_from_slice(&7u64.to_le_bytes());
+    record[48..52].copy_from_slice(&0x07000004u32.to_le_bytes());
+    t.feed(&mut f, &record, 1.).unwrap();
+    t.feed(&mut f, &event(42, 1.), 1.).unwrap();
+    let mut stack = Vec::new();
+    let mut task = vec![0; 88];
+    task[84..].copy_from_slice(&7u32.to_le_bytes());
+    for (kind, id, body) in [
+        (u32::from_le_bytes(STACKSHOT), 0u64, vec![]),
+        (0x13, 1, 0x903u32.to_le_bytes().to_vec()),
+        (0x905, 0, task),
+        (0x13, 43, 0x904u32.to_le_bytes().to_vec()),
+        (0x14, 43, vec![]),
+        (0x14, 1, vec![]),
+    ] {
+        stack.extend(kind.to_le_bytes());
+        stack.extend((body.len() as u32).to_le_bytes());
+        stack.extend(id.to_le_bytes());
+        stack.extend(body);
+    }
+    t.feed(&mut f, &stack, 1.).unwrap();
+    t.feed(&mut f, &event(43, 1.01), 1.).unwrap();
+    assert_eq!(f.sample(1., None)["gameIntervalsNS"], json!([10_000_000]));
+    let start = f.segment;
+    record[48..52].copy_from_slice(&0x07020008u32.to_le_bytes());
+    t.feed(&mut f, &record, 2.).unwrap();
+    assert_eq!(f.segment, start + 1);
+    t.feed(&mut f, &event(42, 1.02), 2.).unwrap();
+    assert_eq!(f.sample(2., None)["gameIntervalsNS"], json!([]));
+    t.feed(&mut f, &header(), 3.).unwrap();
+    assert_eq!(f.segment, start + 2);
+    assert!(!t.threads.contains_key(&42));
+}
+
+#[test]
+fn reject_unknown_layouts_and_truncated_headers() {
+    let mut f = Frames::new(true, true);
+    let mut t = Trace::default();
+    assert!(t.feed(&mut f, &event(17, 0.), 0.).is_err());
+    assert!(t.feed(&mut f, &header()[..292], 0.).is_err());
+    let mut h = header();
+    h[20] = 0;
+    assert!(t.feed(&mut f, &h, 0.).is_err());
+    assert!(supported("27.3.1") && supported("27.3"));
+    assert!(!supported("27.30") && !supported("27.2"));
+    let mut unsupported = Frames::new(false, true);
+    unsupported.select(Some(72));
+    assert!(unsupported.sample(0., None).get("gameFPS").is_none());
+    f.fail();
+    assert_eq!(f.sample(0., None)["gameFPSStatus"], "游戏帧追踪不可用");
+}
+
+#[test]
+fn wifi_burst_split_by_device_clock_once() {
+    let mut f = Frames::new(true, true);
+    f.select(Some(7));
+    series(&mut f, 7, 100., 120, 200.);
+    series(&mut f, 7, 101., 60, 200.);
+    for invalid in [0., f64::NAN, f64::INFINITY, 101.5, 102.] {
+        f.push(7, invalid, 200.);
+    }
+    let a = f.sample(200., Some(101.));
+    let b = f.sample(200.036, Some(102.));
+    assert_eq!(a["gameFPS"], 120.0);
+    assert_eq!(a["gameIntervalsNS"], json!(vec![8_333_333; 120]));
+    assert_eq!(b["gameFPS"], 60.0);
+    assert_eq!(b["gameIntervalsNS"], json!(vec![16_666_667; 60]));
+    let empty = f.sample(201., Some(103.));
+    assert!(empty.get("gameFPS").is_none());
+    assert_eq!(empty["gameIntervalsNS"], json!([]));
+}
+
+#[test]
+fn reset_or_pid_change_drops_future_frames_and_incompatible_clock_falls_back() {
+    let mut f = Frames::new(true, true);
+    f.select(Some(7));
+    series(&mut f, 7, 101., 120, 50.);
+    assert!(f.sample(50., Some(100.)).get("gameFPS").is_none());
+    f.select(Some(8));
+    assert_eq!(f.sample(51., Some(102.))["gameIntervalsNS"], json!([]));
+    series(&mut f, 8, 102., 120, 52.);
+    f.clear();
+    assert_eq!(f.sample(52., None)["gameIntervalsNS"], json!([]));
+    for end in [None, Some(1.), Some(f64::NAN)] {
+        f.clear();
+        series(&mut f, 8, 30000., 60, 53.);
+        let v = f.sample(53., end);
+        assert_eq!(v["gameFPS"], 60.0);
+        assert_eq!(v["gameIntervalsNS"].as_array().unwrap().len(), 60);
+        assert!(f.sample(54., end).get("gameFPS").is_none());
+    }
+}
+
+#[test]
+fn stale_fps_is_not_replayed_and_idle_time_does_not_reduce_low() {
+    let mut f = Frames::new(true, false);
+    f.select(Some(23));
+    series(&mut f, 23, 1., 60, 2.);
+    assert!(f.sample(2., None).get("gameLowFPS").is_none());
+    series(&mut f, 23, 2., 60, 3.);
+    assert_eq!(f.sample(3., None)["gameFPS"], 60.0);
+    for now in [4., 5., 6., 6.1] {
+        let value = f.sample(now, None);
+        assert!(value.get("gameFPS").is_none());
+        assert!((value["gameLowFPS"].as_f64().unwrap() - 60.).abs() < 1e-9);
+    }
+    series(&mut f, 23, 12., 60, 13.);
+    let value = f.sample(13., None);
+    assert!((value["gameLowFPS"].as_f64().unwrap() - 60.).abs() < 1e-9);
+    f.select(Some(42));
+    assert!(f.sample(14., None).get("gameLowFPS").is_none());
+}
+
+#[test]
+fn incremental_low_matches_sorted_slowest_percent_across_thresholds() {
+    let mut low = Low::default();
+    let mut all = Vec::new();
+    for i in 1..=5001 {
+        let seconds = if i % 173 == 0 {
+            0.098
+        } else {
+            0.008 + f64::from((i * 893) % 2300) / 1e6
+        };
+        low.add(seconds);
+        all.push(seconds);
+        if i < 100 {
+            assert!(low.fps().is_none());
+        } else if i % 100 <= 1 || i % 100 == 99 {
+            all.sort_by(|a, b| b.total_cmp(a));
+            let k = all.len().div_ceil(100);
+            let expected = k as f64 / all[..k].iter().sum::<f64>();
+            assert!((low.fps().unwrap() - expected).abs() < 1e-9);
+        }
+    }
+}

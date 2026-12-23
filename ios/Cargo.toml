@@ -1,0 +1,29 @@
+[package]
+name = "xpin-ios"
+version = "0.0.2"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+idevice = { version = "=0.1.68", default-features = false, features = [
+    "ring", "usbmuxd", "tcp", "heartbeat", "installation_proxy", "diagnostics_relay",
+    "core_device_proxy", "tunnel_tcp_stack", "rsd", "mobile_image_mounter", "tss", "cryptexd",
+] }
+plist = "1.8"
+sha2 = "0.10"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "time", "io-util", "process", "fs", "sync", "signal"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

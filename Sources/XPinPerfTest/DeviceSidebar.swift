@@ -232,7 +232,7 @@ struct ConnectionGuide: View {
             VStack(spacing: 15) {
                 guideRow("smartphone", "Android", "授权 USB 调试后可一键转无线，也可手动配对。")
                 Divider()
-                guideRow("iphone", "iPhone", "信任此电脑，打开开发者模式并安装采集组件。")
+                guideRow("iphone", "iPhone", "通过 USB 信任此电脑，在 iPhone 上打开开发者模式。")
                 Divider()
                 guideRow("smartphone", DevicePlatform.harmonyOS.rawValue, center.hasHDC ?
                     "授权 USB 调试后可一键转无线，也可手动输入地址。" : HDC.missingToolMessage)

@@ -14,6 +14,7 @@ struct MetricChart: View {
     let stats: MetricSummary?
     @Binding var selection: ClosedRange<Double>?
     @Binding var viewport: ChartViewport
+    var selectedLow: Double? = nil
 
     var body: some View {
         let duration = samples.recordingDuration
@@ -21,8 +22,12 @@ struct MetricChart: View {
         let ticks = ChartViewport.ticks(in: visible)
         let plot = MetricPlot(title: title, unit: unit, color: color, samples: samples,
                               metric: metric, revision: revision, axis: axis, visible: visible, ticks: ticks)
-        let displayValue: Double? = selection != nil ? stats?.average : reading?.value
+        let intervalLow = selection != nil && metric == \.lowFPS
+        let displayValue: Double? = intervalLow ? selectedLow : (selection != nil ? stats?.average : reading?.value)
         let detailText: String = {
+            if intervalLow {
+                return selectedLow == nil ? "区间需至少 100 个有效帧间隔" : "区间最慢 1% · 曲线为累计读数"
+            }
             if let stats {
                 guard stats.total > 0 else { return "选区内无采样" }
                 guard let low = stats.minimum, let high = stats.maximum else { return "选区内无有效读数" }
@@ -37,7 +42,9 @@ struct MetricChart: View {
                     HStack(spacing: 6) {
                         Image(systemName: symbol).foregroundStyle(color)
                         Text(title).font(.system(size: 14, weight: .semibold))
-                        if let stats {
+                        if intervalLow {
+                            Text("选区").font(.caption).foregroundStyle(color)
+                        } else if let stats {
                             let coverage = stats.count < stats.total ? " · 有效 \(stats.count)/\(stats.total)" : ""
                             Text("选区\(coverage)")
                                 .font(.caption).foregroundStyle(color)

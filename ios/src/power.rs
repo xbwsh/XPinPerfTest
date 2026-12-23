@@ -1,0 +1,132 @@
+//! Battery-side measurements. Never label charger input as device consumption.
+use idevice::{IdeviceService, diagnostics_relay::DiagnosticsRelayClient};
+use plist::{Dictionary, Value as P};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
+
+fn number(v: &P) -> Option<f64> {
+    match v {
+        P::Integer(n) => n
+            .as_signed()
+            .or_else(|| n.as_unsigned().map(|i| i as i64))
+            .map(|i| i as f64),
+        P::Real(x) if x.is_finite() => Some(*x),
+        _ => None,
+    }
+}
+pub fn flag(v: &P) -> Option<bool> {
+    v.as_boolean().or_else(|| number(v).map(|n| n != 0.0))
+}
+
+fn reading(info: Option<&Dictionary>) -> Value {
+    let Some(info) = info else {
+        return json!({"powerStatus":"设备未返回电池数据"});
+    };
+    let current = info.get("InstantAmperage").and_then(number);
+    let voltage = info.get("Voltage").and_then(number).filter(|v| *v > 0.0);
+    let flow = current
+        .zip(voltage)
+        .map(|(i, v)| v * i / 1_000_000.0)
+        .filter(|v| v.is_finite());
+    if info.get("IsCharging").and_then(flag) == Some(true) || flow.is_some_and(|v| v > 0.0) {
+        let detail = if flow.is_some_and(|v| v < 0.0) {
+            "充电中 · 电池净放电"
+        } else {
+            "充电中 · 电池净输入"
+        };
+        return json!({"powerStatus":detail,"batteryFlowWatts":flow});
+    }
+    match info.get("ExternalConnected").and_then(flag) {
+        Some(true) => json!({"powerStatus":"外接供电 · 电池净功率","batteryFlowWatts":flow}),
+        None => json!({"powerStatus":"外接供电状态未知"}),
+        Some(false) => match flow {
+            Some(w) => json!({"powerStatus":"电池放电 · 整机估算","deviceWatts":w.abs()}),
+            None => json!({"powerStatus":"设备未返回有效电池电流"}),
+        },
+    }
+}
+
+#[derive(Default)]
+pub struct Power(Option<(Instant, Value)>);
+impl Power {
+    pub fn sample(&self, now: Instant, since: Instant) -> Value {
+        match &self.0 {
+            Some((start, value))
+                if *start >= since && now.duration_since(*start) <= Duration::from_secs(6) =>
+            {
+                value.clone()
+            }
+            _ => json!({}),
+        }
+    }
+}
+
+pub async fn track(provider: crate::Provider, output: watch::Sender<Power>) {
+    let mut client = None;
+    loop {
+        let started = Instant::now();
+        let result = timeout(Duration::from_secs(5), async {
+            if client.is_none() {
+                client = Some(DiagnosticsRelayClient::connect(&*provider).await?);
+            }
+            client
+                .as_mut()
+                .unwrap()
+                .ioregistry(None, None, Some("IOPMPowerSource"))
+                .await
+        })
+        .await;
+        let (data, delay) = if let Ok(Ok(info)) = result {
+            (reading(info.as_ref()), 2)
+        } else {
+            client = None;
+            (json!({"powerStatus":"电池诊断暂不可用"}), 4)
+        };
+        if output.send(Power(Some((started, data)))).is_err() {
+            break;
+        }
+        sleep(Duration::from_secs(delay)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signed_current_external_power_and_stale_reset() {
+        let mut info = Dictionary::new();
+        info.insert("InstantAmperage".into(), ((-1500i64) as u64).into());
+        info.insert("Voltage".into(), 4100i64.into());
+        assert!(reading(Some(&info))["deviceWatts"].is_null());
+        info.insert("ExternalConnected".into(), false.into());
+        let v = reading(Some(&info));
+        assert_eq!(v["deviceWatts"], 6.15);
+        info.insert("ExternalConnected".into(), true.into());
+        assert_eq!(reading(Some(&info))["batteryFlowWatts"], -6.15);
+        assert!(reading(Some(&info))["deviceWatts"].is_null());
+        info.insert("IsCharging".into(), true.into());
+        assert_eq!(reading(Some(&info))["powerStatus"], "充电中 · 电池净放电");
+        info.insert("InstantAmperage".into(), 1000i64.into());
+        assert_eq!(reading(Some(&info))["batteryFlowWatts"], 4.1);
+        info.insert("IsCharging".into(), false.into());
+        info.insert("ExternalConnected".into(), false.into());
+        assert!(reading(Some(&info))["deviceWatts"].is_null());
+        info.insert("InstantAmperage".into(), true.into());
+        assert!(reading(Some(&info))["deviceWatts"].is_null());
+        let t = Instant::now();
+        let power = Power(Some((t, v)));
+        assert_eq!(
+            power.sample(t + Duration::from_secs(6), t)["deviceWatts"],
+            6.15
+        );
+        assert_eq!(power.sample(t + Duration::from_secs(7), t), json!({}));
+        assert_eq!(
+            power.sample(t + Duration::from_secs(2), t + Duration::from_secs(1)),
+            json!({})
+        );
+    }
+}

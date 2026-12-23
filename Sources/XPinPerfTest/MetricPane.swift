@@ -6,6 +6,25 @@ struct MetricPane: View {
     let panelInset: CGFloat
     @AppStorage("metricColumns") private var metricColumns = 2
 
+    private struct LowKey: Equatable {
+        let first: Int?
+        let last: Int?
+        let start: Date
+        let removed: Int
+    }
+    @ViewState private var lowResult: (key: LowKey, value: Double?)?
+
+    private var lowKey: LowKey? {
+        guard let range = interaction.selection else { return nil }
+        let samples = monitor.history.samples(in: range)
+        return LowKey(first: samples.first?.id, last: samples.last?.id,
+                      start: monitor.recordedAt, removed: monitor.removedCount)
+    }
+
+    private var selectedLow: Double? {
+        lowResult?.key == lowKey ? lowResult?.value : nil
+    }
+
     var body: some View {
         let window = interaction.selection.map { monitor.history.samples(in: $0) }
         let stats = window.map { monitor.metricIndex.summary($0) }
@@ -17,6 +36,13 @@ struct MetricPane: View {
                 .padding(.horizontal, panelInset)
                 .padding(.top, 8)
             metricGrid(stats)
+        }
+        .task(id: lowKey) {
+            guard let window, let key = lowKey else { lowResult = nil; return }
+            // Keep dragging responsive. No new device queries are needed.
+            do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+            let value = await monitor.selectionLow(window)
+            if !Task.isCancelled { lowResult = (key, value) }
         }
     }
 
@@ -146,7 +172,7 @@ struct MetricPane: View {
         MetricChart(height: height, title: "1% Low", symbol: "arrow.down.to.line", unit: "fps", color: Color(red: 0.75, green: 0.64, blue: 1),
                     samples: monitor.history, metric: \.lowFPS, reading: monitor.history.last?.lowFPS,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.frameAxis, stats: stats,
-                    selection: $interaction.selection, viewport: $interaction.viewport)
+                    selection: $interaction.selection, viewport: $interaction.viewport, selectedLow: selectedLow)
     }
 
     private func powerChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
@@ -209,8 +235,8 @@ struct MetricPane: View {
                     selectionStat("平均帧率", text(stats.fps.average), "fps", accent)
                     selectionStat("最低帧率", text(stats.fps.minimum), "fps", accent)
                     selectionStat("最高帧率", text(stats.fps.maximum), "fps", accent)
-                    selectionStat("1% Low 均值", text(stats.lowFPS.average), "fps", Color(red: 0.75, green: 0.64, blue: 1))
-                        .help("统计范围内各采样点的累计 1% Low 读数均值。Excel 汇总使用最后一个统计段的逐帧结果。")
+                    selectionStat(window == nil ? "1% Low" : "区间 1% Low", text(window == nil ? monitor.history.cumulativeLow?.value : selectedLow), "fps", Color(red: 0.75, green: 0.64, blue: 1))
+                        .help("框选后仅计算区间内的逐帧间隔，至少需要 100 个。未框选和 Excel 汇总使用最后统计段的累计结果。")
                     selectionStat("平均功耗", text(stats.power.average, format: "%.2f"), "W", powerColor)
                     selectionStat("平均 CPU", text(stats.cpu.average), "%", cpuColor)
                 }

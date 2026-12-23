@@ -126,7 +126,29 @@ mv "$work/libusb/libusb-1.0.0.dylib" "$out/"
 (cd "$work/lz4/lib" && clang -O2 -c lz4.c lz4hc.c lz4frame.c xxhash.c && ar rcs liblz4.a ./*.o)
 (
     cd "$work/hdc"
-    python3 -B scripts/hdc_hash_gen.py -f hdc_hash_gen.h -i . -o ./ >/dev/null
+    # Generate the wire-structure digest from the exact pinned header order.
+    # The upstream input list need not end with a newline.
+    digest=$(
+        while IFS= read -r file || [[ -n "$file" ]]; do
+            LC_ALL=C awk '
+                { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+                active {
+                    print
+                    if (index($0, "{")) opens++
+                    if (index($0, "}")) closes++
+                    if (opens && opens == closes) active = opens = closes = 0
+                }
+                /struct/ {
+                    active = 1
+                    print
+                    if (index($0, "{")) opens++
+                }
+            ' ".$file"
+        done < scripts/file_path.cfg | shasum -a 256 | cut -c1-16
+    )
+    [[ "$digest" == 73c487f8b34a2ba5 ]] || { echo "HDC 协议摘要不匹配" >&2; exit 1; }
+    printf '#ifndef HDC_HASH_GEN_H\n#define HDC_HASH_GEN_H\n\n#include <stdio.h>\n#define HDC_MSG_HASH "%s"\n\n#endif\n' \
+        "$digest" > hdc_hash_gen.h
     # Match the host and common source lists in this pinned release's BUILD.gn.
     sed -n '/^hdc_common_sources = \[/,/^\]/p; /"src\/host\/client.cpp"/,/"src\/host\/translate.cpp"/p' BUILD.gn \
         | cut -d'"' -f2 | grep '^src/' > sources

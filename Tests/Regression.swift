@@ -15,9 +15,12 @@ struct Regression {
         do {
             let work = URL(fileURLWithPath: CommandLine.arguments[1])
             let mock = ADB(executable: work.appendingPathComponent("adb"))
-            let ios = IOSBridge(python: URL(fileURLWithPath: CommandLine.arguments[2]),
-                                script: work.appendingPathComponent("bridge.py"))
+            let ios = IOSBridge(executable: work.appendingPathComponent("bridge"))
             try readings()
+            try correctedPower()
+            try intervalStatistics()
+            try updateCleanup(work)
+            print("PASS: historical power correction, frame coverage, independent selection Low and update cleanup")
             try edits(work)
             try selectionLabels()
             try chartGaps()
@@ -39,11 +42,32 @@ struct Regression {
             try configurationLookup(work)
             try releases()
             try await rollback(work)
+            try await workbooks(work)
             print("Swift regression checks passed.")
         } catch {
             print("FAILED: \(error)")
             exit(1)
         }
+    }
+
+    static func intervalStatistics() throws {
+        var frames = FrameWindow()
+        _ = frames.add([0], layer: "game")
+        let times = (1...240).map { Int64($0) * 4_166_667 }
+        try require(frames.add(Array(times.suffix(128)), layer: "game").count == 127 && frames.lostOverlap,
+                    "rolled window must not create a synthetic interval")
+        try require(frames.add(times, layer: "game").isEmpty && !frames.lostOverlap, "overlap recovered")
+        var timeline = RecordingTimeline()
+        for i in 0..<12 {
+            let none = Reading(detail: "")
+            let batch = [Int64](repeating: i < 10 ? 100_000_000 : 8_333_333, count: i < 10 ? 10 : 120)
+            timeline.append(Sample(id: i, seconds: Double(i), fps: none, fpsRevision: 0, cpu: none, frameIntervalsNS: batch))
+        }
+        let isolated = timeline.selectionLow(timeline.visible.suffix(2))
+        try require(abs((isolated ?? 0) - 120) < 0.01 && timeline.visible.last?.lowFPS.value == 10 &&
+                    timeline.selectionLow(timeline.visible.prefix(9)) == nil, "independent selection Low")
+        timeline.apply(.delete(0...9))
+        try require(timeline.visible.last?.lowFPS.value == isolated, "same Low after cutting slow prefix")
     }
 
     static func readings() throws {
@@ -95,6 +119,44 @@ struct Regression {
         let newSegment = Sample(id: 1, seconds: 1, fps: missing, fpsRevision: 1, cpu: missing)
         try require(RecordingSummary(samples: [firstSample, newSegment]).lowFPS == nil, "no cross-segment carry")
         print("PASS: baselines, incremental statistics, power units, segment boundaries")
+    }
+
+    static func updateCleanup(_ work: URL) throws {
+        let fm = FileManager.default
+        let root = work.appendingPathComponent("cleanup")
+        func cache(_ pid: Int32) throws -> URL {
+            let dir = root.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: dir.appendingPathComponent("staging"), withIntermediateDirectories: true)
+            try Data().write(to: dir.appendingPathComponent("update.zip"))
+            try String(pid).write(to: dir.appendingPathComponent("owner.pid"), atomically: true, encoding: .utf8)
+            return dir
+        }
+        let active = try cache(getpid()), expired = try cache(Int32.max), backup = try cache(Int32.max)
+        try Data().write(to: backup.appendingPathComponent("backup"))
+        UpdateInstaller.pruneDownloads(in: root)
+        try require(fm.fileExists(atPath: active.path) && fm.fileExists(atPath: backup.path) &&
+                    !fm.fileExists(atPath: expired.path), "cleanup ownership")
+    }
+
+    static func correctedPower() throws {
+        for harmony in [true, false] {
+            var units = BatteryUnits()
+            var data = RecordingTimeline()
+            let none = Reading(detail: "")
+            for (id, raw) in [-1000, -1000000, -1000].enumerated() {
+                let watts = harmony
+                    ? HarmonySampler.power("chargingStatus: 0\npluggedType: 0\nvoltage: 4000\nnowCurrent: \(raw)", units: &units)
+                    : Sampler.batteryReading("status: 3\nvoltage: 4000\nXPIN_CURRENT_NOW=\(raw)", units: &units)
+                data.append(Sample(id: id, seconds: Double(id), fps: none, fpsRevision: 0, cpu: none, power: watts))
+                if id == 0 { data.apply(.delete(0...0)) }
+            }
+            data.apply(.undo)
+            try require(data.visible.compactMap { $0.power.value } == [0.004, 4, 0.004], "revised units in undo")
+            data.setDualCell(true)
+            try require(abs((data.metrics.all.power.average ?? 0) - 2.672) < 1e-9, "corrected dual cell")
+            data.setDualCell(false)
+            try require(data.visible.first?.power.value == 0.004, "unit correction lost after toggle")
+        }
     }
 
     static func selectionLabels() throws {
@@ -593,10 +655,10 @@ struct Regression {
         let fm = FileManager.default
         let dir = work.appendingPathComponent("ios-disconnect")
         try fm.createDirectory(at: dir, withIntermediateDirectories: false)
-        let script = dir.appendingPathComponent("bridge.py")
-        try fm.copyItem(at: ios.script, to: script)
+        let script = dir.appendingPathComponent("bridge")
+        try fm.copyItem(at: ios.executable, to: script)
         try Data().write(to: dir.appendingPathComponent("apple-wifi"))
-        let center = DeviceCenter(adb: nil, ios: IOSBridge(python: ios.python, script: script), catalog: nil)
+        let center = DeviceCenter(adb: nil, ios: IOSBridge(executable: script), catalog: nil)
         await center.refreshDevices()
         guard center.connected.count == 3 else { throw Failed("missing iPhone fixtures") }
         let usb = center.connected[0], wifi = center.connected[1], other = center.connected[2]
@@ -625,7 +687,7 @@ struct Regression {
         try require(other.running, "iPhone detach stopped another sampler \(other.sessionMessage)")
         await center.refreshDevices(discoverWireless: false, userInitiated: false)
         let args = try String(contentsOf: dir.appendingPathComponent("apple-args"), encoding: .utf8)
-        try require(args == "--exclude wifi:phone" && center.connected.count == 2 &&
+        try require(args.hasSuffix("--exclude wifi:phone") && args.contains("--known wifi:other") && center.connected.count == 2 &&
                     center.connected.contains(where: { $0 === usb }), "iPhone reappeared on background scan")
         center.reconcile(.init(devices: [usb.device, wifi.device, other.device]), background: true)
         try require(center.connected.count == 2 && other.running, "late iPhone scan undid explicit disconnect")
@@ -856,9 +918,17 @@ struct Regression {
 
     static func configurationLookup(_ work: URL) throws {
         let fm = FileManager.default
-        let settings = AppSettings(environment: ["XPIN_IOS_HOME": "current"], home: work)
-        try require(settings["IOS_HOME"] == "current" && settings["IOS_PYTHON"] == nil, "environment lookup")
-        for file in ["ios-venv/bin/python", "update-mirrors.txt"] {
+        let settings = AppSettings(environment: ["XPIN_HDC": "current"], home: work)
+        let helper = work.appendingPathComponent("Contents/Helpers/XPinPerfTestIOS")
+        try fm.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try require(IOSBridge.locate(bundleURL: work) == nil, "missing native helper accepted")
+        try fm.createSymbolicLink(atPath: helper.path, withDestinationPath: "/usr/bin/true")
+        try require(IOSBridge.locate(bundleURL: work) == nil, "external helper symlink accepted")
+        try fm.removeItem(at: helper)
+        try fm.copyItem(at: work.appendingPathComponent("bridge"), to: helper)
+        try require(IOSBridge.locate(bundleURL: work)?.executable == helper, "bundled iPhone helper missing")
+        try require(settings["HDC"] == "current" && settings["ADB"] == nil, "environment lookup")
+        for file in ["update-mirrors.txt"] {
             let path = work.appendingPathComponent("Library/Application Support/XPinPerfTest/" + file)
             try require(settings.existingFiles(file).isEmpty, "missing file returned")
             try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)

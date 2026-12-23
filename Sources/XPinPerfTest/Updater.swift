@@ -30,15 +30,24 @@ struct UpdateCheckResult: Sendable {
     let currentVersion: String
     let gitee: UpdateChannelResult
     let github: UpdateChannelResult
-    let latest: UpdateRelease?
     let release: UpdateRelease?
-    var hasUpdate: Bool { release != nil }
 }
 
 struct PreparedUpdate: Sendable {
     let release: UpdateRelease
     let appURL: URL
     let workDirectory: URL
+
+    func markOwner(_ pid: Int32) {
+        try? String(pid).write(to: workDirectory.appendingPathComponent("owner.pid"), atomically: true, encoding: .utf8)
+    }
+
+    init(release: UpdateRelease, appURL: URL, workDirectory: URL) {
+        self.release = release
+        self.appURL = appURL
+        self.workDirectory = workDirectory
+        markOwner(getpid())
+    }
 }
 
 enum UpdateError: LocalizedError {
@@ -46,7 +55,6 @@ enum UpdateError: LocalizedError {
     case rateLimited
     case http(Int)
     case invalidResponse
-    case allSourcesFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -54,7 +62,6 @@ enum UpdateError: LocalizedError {
         case .rateLimited: "GitHub API 请求过于频繁，请稍后再试"
         case .http(let code): "服务器返回错误（HTTP \(code)）"
         case .invalidResponse: "版本信息格式无法解析"
-        case .allSourcesFailed(let detail): detail
         }
     }
 }
@@ -273,17 +280,7 @@ enum UpdateService {
             currentVersion: current,
             gitee: gitee.result,
             github: github.result,
-            latest: latest,
             release: available
-        )
-    }
-
-    static func latestRelease() async throws -> UpdateRelease {
-        let result = await checkForUpdates()
-        if let release = result.release { return release }
-        if let latest = result.latest { return latest }
-        throw UpdateError.allSourcesFailed(
-            "检查更新失败：Gitee 与 GitHub 均无法访问（Gitee：\(result.gitee.error ?? "未知错误")；GitHub：\(result.github.error ?? "未知错误")）"
         )
     }
 
@@ -451,6 +448,31 @@ enum UpdateService {
 
 @MainActor
 enum UpdateInstaller {
+    // Only prune our own completed downloads, never a live app's staging area
+    // or the installer's separate replacement/rollback directory.
+    nonisolated static func pruneDownloads(in root: URL = UpdateTransaction.root) {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let folders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys)) else { return }
+        for folder in folders {
+            let name = folder.lastPathComponent
+            guard UUID(uuidString: name) != nil || (name.hasPrefix("local-") && name.count == 12 &&
+                  name.suffix(6).allSatisfy({ $0.isHexDigit })),
+                  let attrs = try? folder.resourceValues(forKeys: keys),
+                  attrs.isDirectory == true, attrs.isSymbolicLink != true,
+                  let entries = try? fm.contentsOfDirectory(atPath: folder.path),
+                  Set(entries).isSubset(of: ["update.zip", "staging", "owner.pid"]),
+                  entries.contains("update.zip"), entries.contains("staging") else { continue }
+            if let owner = try? String(contentsOf: folder.appendingPathComponent("owner.pid"), encoding: .utf8),
+               let pid = Int32(owner), pid > 0 {
+                guard kill(pid, 0) != 0 && errno == ESRCH else { continue }
+            } else {
+                guard let date = attrs.contentModificationDate, date.timeIntervalSinceNow < -86400 else { continue }
+            }
+            try? fm.removeItem(at: folder)
+        }
+    }
+
     /// Explains why in-place replacement isn't possible from the current location.
     static func installBlockReason() -> String? {
         let bundleURL = Bundle.main.bundleURL
@@ -641,7 +663,10 @@ enum UpdateInstaller {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        do { try process.run() }
+        do {
+            try process.run()
+            prepared.markOwner(process.processIdentifier)
+        }
         catch { throw UpdateInstallError.launchFailed(error.localizedDescription) }
     }
 

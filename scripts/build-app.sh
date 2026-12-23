@@ -20,7 +20,7 @@ app="$work/XPinPerfTest.app"
 mkdir -p "$app/Contents/Helpers"
 mkdir -p .build/module-cache "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 644 .build/catalog.zip "$app/Contents/Resources/catalog.zip"
-install -m 644 ios/xpin_ios.py ios/game_fps.py ios/power.py "$app/Contents/Resources/"
+./scripts/build-ios.sh "$app"
 install -m 644 Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 install -m 644 Resources/SidebarIcon.png "$app/Contents/Resources/SidebarIcon.png"
 install -m 644 LICENSE "$app/Contents/Resources/LICENSE.txt"
@@ -66,8 +66,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>XPinPerfTest</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.1</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.0.2</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>

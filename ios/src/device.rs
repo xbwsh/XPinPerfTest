@@ -1,0 +1,451 @@
+use crate::{Provider, bonjour};
+use anyhow::{Context, Result, bail, ensure};
+use idevice::{
+    IdeviceService,
+    heartbeat::HeartbeatClient,
+    installation_proxy::InstallationProxyClient,
+    lockdown::LockdownClient,
+    provider::TcpProvider,
+    usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+
+const LABEL: &str = "XPinPerfTest";
+const TRUST: &str = "请解锁 iPhone 并选择「信任此电脑」";
+
+pub struct Phone {
+    pub provider: Provider,
+    pub version: String,
+    pub lockdown: LockdownClient,
+    heartbeat: Option<JoinHandle<()>>,
+}
+
+impl Drop for Phone {
+    fn drop(&mut self) {
+        if let Some(task) = self.heartbeat.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Phone {
+    async fn trust(provider: Provider, serial: &str) -> Result<Self> {
+        let mut lockdown = LockdownClient::connect(&*provider).await?;
+        let pair = provider.get_pairing_file().await.context(TRUST)?;
+        lockdown.start_session(&pair).await.context(TRUST)?;
+        let id = lockdown.get_value(Some("UniqueDeviceID"), None).await?;
+        ensure!(
+            id.as_string() == Some(serial),
+            "iPhone 设备标识不符，请重新查找"
+        );
+        let version = lockdown
+            .get_value(Some("ProductVersion"), None)
+            .await?
+            .into_string()
+            .context("无法读取 iOS 系统版本")?;
+        Ok(Self {
+            provider,
+            version,
+            lockdown,
+            heartbeat: None,
+        })
+    }
+
+    async fn describe(&mut self, id: &str) -> Result<Option<Value>> {
+        let model = self.lockdown.get_value(Some("ProductType"), None).await?;
+        let model = model.as_string().unwrap_or("iPhone");
+        if !model.starts_with("iPhone") && !model.starts_with("iPad") {
+            return Ok(None);
+        }
+        Ok(Some(
+            json!({"id":id,"state":"device","model":format!("{model} · iOS {}",self.version),
+            "transport":if id.starts_with("wifi:"){"Wi-Fi"}else{"USB"},"platform":"iPhone"}),
+        ))
+    }
+
+    // usbmuxd handles its own heartbeats. Start just one for a direct LAN
+    // session, never for background discovery or for each auxiliary service.
+    async fn keep_alive(&mut self) -> Result<()> {
+        let mut client = HeartbeatClient::connect(&*self.provider).await?;
+        self.heartbeat = Some(tokio::spawn(async move {
+            let mut interval = 15;
+            while let Ok(next) = client.get_marco(interval).await {
+                if client.send_polo().await.is_err() {
+                    break;
+                }
+                interval = next.saturating_add(5).max(15);
+            }
+        }));
+        Ok(())
+    }
+}
+
+fn key(d: &UsbmuxdDevice) -> Option<String> {
+    match d.connection_type {
+        Connection::Usb => Some(d.udid.clone()),
+        Connection::Network(_) => Some(format!("wifi:{}", d.udid)),
+        _ => None,
+    }
+}
+
+async fn mux() -> Result<Vec<UsbmuxdDevice>> {
+    Ok(UsbmuxdAddr::default()
+        .connect(1)
+        .await?
+        .get_devices()
+        .await?)
+}
+
+async fn by_mux(d: &UsbmuxdDevice) -> Result<Phone> {
+    Phone::trust(
+        Arc::new(d.to_provider(UsbmuxdAddr::default(), LABEL)),
+        &d.udid,
+    )
+    .await
+}
+
+async fn direct(ip: Ipv4Addr, allowed: &BTreeSet<String>) -> Result<Option<(String, Phone)>> {
+    // iOS can hide the serial and use a private Wi-Fi MAC until StartSession.
+    // Offer only existing system records for the requested phones. Never pair,
+    // prompt, or accept a different device returned by a stale advertisement.
+    for id in allowed {
+        let Ok(pairing_file) = UsbmuxdAddr::default()
+            .connect(1)
+            .await?
+            .get_pair_record(id)
+            .await
+        else {
+            continue;
+        };
+        let provider = Arc::new(TcpProvider {
+            addr: ip.into(),
+            scope_id: None,
+            pairing_file,
+            label: LABEL.into(),
+        });
+        if let Ok(phone) = Phone::trust(provider, id).await {
+            return Ok(Some((id.clone(), phone)));
+        }
+    }
+    Ok(None)
+}
+
+type LanJobs = JoinSet<Result<Option<(String, Phone)>>>;
+
+async fn lan_jobs(allowed: BTreeSet<String>) -> Result<LanJobs> {
+    let mut jobs = JoinSet::new();
+    if allowed.is_empty() {
+        return Ok(jobs);
+    }
+    for ips in bonjour::targets().await? {
+        let ids = allowed.clone();
+        jobs.spawn(async move {
+            let mut timed_out = false;
+            for ip in ips {
+                match timeout(Duration::from_secs(2), direct(ip, &ids)).await {
+                    Ok(Ok(Some(found))) => return Ok(Some(found)),
+                    Ok(Ok(None)) => (),
+                    _ => timed_out = true,
+                }
+            }
+            ensure!(!timed_out, "iPhone 无线连接超时");
+            Ok(None)
+        });
+    }
+    Ok(jobs)
+}
+
+async fn on_lan(serial: &str) -> Result<Phone> {
+    let mut jobs = lan_jobs(BTreeSet::from([serial.to_owned()])).await?;
+    while let Some(job) = jobs.join_next().await {
+        if let Ok(Ok(Some((_, phone)))) = job {
+            return Ok(phone);
+        }
+    }
+    bail!("未找到 iPhone，请检查无线连接和信任状态")
+}
+
+pub async fn open(target: &str) -> Result<Phone> {
+    let wifi = target.strip_prefix("wifi:");
+    let found = timeout(Duration::from_secs(4), async {
+        let d = mux()
+            .await?
+            .into_iter()
+            .find(|d| key(d).as_deref() == Some(target))
+            .context("未找到 iPhone，请检查 USB 或 Wi-Fi 连接")?;
+        by_mux(&d).await
+    })
+    .await;
+    match found {
+        Ok(Ok(phone)) => Ok(phone),
+        _ if wifi.is_some() => {
+            let mut phone = timeout(Duration::from_secs(7), on_lan(wifi.unwrap()))
+                .await
+                .context("iPhone 无线连接超时")??;
+            phone.keep_alive().await?;
+            Ok(phone)
+        }
+        Ok(Err(e)) => Err(e),
+        _ => bail!("iPhone 响应超时，请检查 USB 连接"),
+    }
+}
+
+#[derive(Default)]
+struct Options {
+    known: BTreeSet<String>,
+    excluded: BTreeSet<String>,
+}
+impl Options {
+    fn parse(args: &[&str]) -> Result<Self> {
+        let mut opts = Self::default();
+        let mut it = args.iter().copied();
+        while let Some(arg) = it.next() {
+            if arg == "--exclude" {
+                opts.excluded
+                    .insert(it.next().context("缺少排除的设备标识")?.to_string());
+            } else {
+                let id = if arg == "--known" {
+                    it.next().context("缺少设备标识")?
+                } else {
+                    arg
+                };
+                opts.known
+                    .insert(id.strip_prefix("wifi:").unwrap_or(id).to_string());
+            }
+        }
+        Ok(opts)
+    }
+
+    fn fallback(&self, found: &BTreeMap<String, Value>) -> BTreeSet<String> {
+        self.known
+            .iter()
+            .filter(|id| {
+                let key = format!("wifi:{id}");
+                !self.excluded.contains(&key) && !found.contains_key(&key)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+async fn inspect(d: UsbmuxdDevice, id: &str) -> Result<Option<Value>> {
+    match by_mux(&d).await {
+        Ok(mut phone) => phone.describe(id).await,
+        Err(error) if error.to_string() == TRUST && d.connection_type == Connection::Usb => {
+            Ok(Some(
+                json!({"id":id,"state":"unauthorized","model":"iPhone","transport":"USB","platform":"iPhone"}),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// Keep independent transport results as soon as they arrive. Dropping a slow
+// LAN query must not discard a phone another query has already described.
+#[derive(Default)]
+struct Scan {
+    found: BTreeMap<String, Value>,
+    failed: BTreeSet<String>,
+    usb_incomplete: bool,
+    wifi_incomplete: bool,
+}
+
+impl Scan {
+    fn record(&mut self, id: String, device: Result<Option<Value>>) {
+        match device {
+            Ok(Some(value)) => {
+                self.failed.remove(&id);
+                self.found.insert(id, value);
+            }
+            Ok(None) => (),
+            Err(_) if id.starts_with("wifi:") => {
+                if !self.found.contains_key(&id) {
+                    self.failed.insert(id);
+                }
+            }
+            Err(_) => self.usb_incomplete = true,
+        }
+    }
+
+    async fn discover_wifi(&mut self, mut pending: BTreeSet<String>) -> Result<()> {
+        let mut jobs = lan_jobs(pending.clone()).await?;
+        let mut incomplete = false;
+        while let Some(result) = jobs.join_next().await {
+            match result {
+                Ok(Ok(Some((serial, mut phone)))) if pending.contains(&serial) => {
+                    let id = format!("wifi:{serial}");
+                    let result = timeout(Duration::from_millis(650), phone.describe(&id))
+                        .await
+                        .context("无法读取 iPhone 设备信息")
+                        .and_then(|r| r);
+                    if result.is_ok() {
+                        pending.remove(&serial);
+                    }
+                    self.record(id, result);
+                    if pending.is_empty() {
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => (),
+                _ => incomplete = true,
+            }
+        }
+        self.wifi_incomplete |= incomplete && !pending.is_empty();
+        Ok(())
+    }
+
+    fn finish(self) -> Value {
+        json!({"devices":self.found.into_values().collect::<Vec<_>>(),
+            "usbComplete":!self.usb_incomplete,
+            "wifiComplete":!self.wifi_incomplete && self.failed.is_empty()})
+    }
+}
+
+pub async fn devices(args: &[&str]) -> Result<Value> {
+    let mut opts = Options::parse(args)?;
+    let mut scan = Scan::default();
+    let mut jobs = JoinSet::new();
+    if let Ok(Ok(list)) = timeout(Duration::from_millis(1100), mux()).await {
+        for d in list {
+            let Some(id) = key(&d) else {
+                continue;
+            };
+            opts.known.insert(d.udid.clone());
+            if opts.excluded.contains(&id) {
+                continue;
+            }
+            jobs.spawn(async move {
+                let result = timeout(Duration::from_millis(2300), inspect(d, &id))
+                    .await
+                    .context("iPhone 设备信息超时")
+                    .and_then(|r| r);
+                (id, result)
+            });
+        }
+    } else {
+        scan.usb_incomplete = true;
+        scan.wifi_incomplete = opts.known.is_empty();
+    }
+    while let Some(job) = jobs.join_next().await {
+        match job {
+            Ok((id, result)) => scan.record(id, result),
+            Err(_) => {
+                scan.usb_incomplete = true;
+                scan.wifi_incomplete = true;
+            }
+        }
+    }
+    let ids = opts.fallback(&scan.found);
+    if !matches!(
+        timeout(Duration::from_millis(4100), scan.discover_wifi(ids)).await,
+        Ok(Ok(()))
+    ) {
+        scan.wifi_incomplete = true;
+    }
+    Ok(scan.finish())
+}
+
+pub async fn apps(target: &str) -> Result<Value> {
+    let phone = open(target).await?;
+    let mut service = InstallationProxyClient::connect(&*phone.provider).await?;
+    let mut list = vec![];
+    for (id, app) in service.get_apps(Some("User"), None).await? {
+        let Some(info) = app.as_dictionary() else {
+            continue;
+        };
+        let text = |k: &str| {
+            info.get(k)
+                .and_then(plist::Value::as_string)
+                .filter(|s| !s.is_empty())
+        };
+        let name = text("CFBundleDisplayName")
+            .or_else(|| text("CFBundleName"))
+            .unwrap_or(&id);
+        let version = match (text("CFBundleShortVersionString"), text("CFBundleVersion")) {
+            (Some(s), Some(b)) if s != b => Some(format!("{s}({b})")),
+            (a, b) => a.or(b).map(str::to_owned),
+        };
+        list.push(json!({"id":id,"name":name,"version":version}));
+    }
+    Ok(Value::Array(list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exclusions_are_transport_specific() {
+        let opt = Options::parse(&[
+            "wifi:A",
+            "--known",
+            "B",
+            "--known",
+            "C",
+            "--exclude",
+            "wifi:A",
+            "--exclude",
+            "B",
+        ])
+        .unwrap();
+        let found = BTreeMap::from([("wifi:C".to_string(), json!({}))]);
+        assert_eq!(opt.fallback(&found), BTreeSet::from(["B".to_string()]));
+        assert!(Options::parse(&["--exclude"]).is_err());
+    }
+    #[test]
+    fn failures_preserve_other_phones_and_transports() {
+        let mut scan = Scan::default();
+        scan.record("one".into(), Ok(Some(json!({"id":"one"}))));
+        for id in ["wifi:one", "wifi:two"] {
+            scan.record(id.into(), Ok(Some(json!({"id":id}))));
+        }
+        scan.record("wifi:slow".into(), Err(anyhow::anyhow!("timeout")));
+        let result = scan.finish();
+        assert_eq!(result["devices"].as_array().unwrap().len(), 3);
+        assert_eq!(result["usbComplete"], true);
+        assert_eq!(result["wifiComplete"], false);
+        let mut scan = Scan::default();
+        scan.record("slow".into(), Err(anyhow::anyhow!("timeout")));
+        scan.record("two".into(), Ok(Some(json!({"id":"two"}))));
+        scan.record("wifi:one".into(), Err(anyhow::anyhow!("stale mux")));
+        scan.record("wifi:one".into(), Ok(Some(json!({"id":"wifi:one"}))));
+        let result = scan.finish();
+        assert_eq!(result["usbComplete"], false);
+        assert_eq!(result["wifiComplete"], true);
+        assert_eq!(result["devices"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a trusted iPhone advertised on Wi-Fi"]
+    async fn paired_bonjour() {
+        let known = mux()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.udid)
+            .collect::<BTreeSet<_>>();
+        assert!(!known.is_empty());
+        let mut jobs = lan_jobs(known).await.unwrap();
+        while let Some(result) = jobs.join_next().await {
+            if let Ok(Ok(Some((id, mut phone)))) = result {
+                let device = phone
+                    .describe(&format!("wifi:{id}"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(device["transport"], "Wi-Fi");
+                return;
+            }
+        }
+        panic!("No trusted iPhone found through Bonjour");
+    }
+}

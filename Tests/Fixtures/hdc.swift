@@ -1,0 +1,159 @@
+import Darwin
+// Local HDC transcript. Never send these commands to a device.
+import Foundation
+
+let fm = FileManager.default
+let args = Array(CommandLine.arguments.dropFirst())
+let root = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+precondition(fm.changeCurrentDirectoryPath(root.path))
+let wifi = "192.0.2.4:5555"
+let game = "com.example.game.hw"
+let node = (337 << 32) + 11
+let period = 8_333_333
+let log = open("hdc-calls", O_CREAT | O_APPEND | O_WRONLY, 0o600)
+precondition(log >= 0)
+let record = "[" + args.map { String(reflecting: $0) }.joined(separator: ", ") + "]\n"
+try FileHandle(fileDescriptor: log, closeOnDealloc: true).write(contentsOf: Data(record.utf8))
+
+func flag(_ key: String) -> Bool { fm.fileExists(atPath: key) }
+func touch(_ key: String) { _ = fm.createFile(atPath: key, contents: nil) }
+// Real HDC can report errors on stdout and still return zero.
+func fail(_ message: String = "[Fail] target unavailable") -> Never {
+    print(message)
+    exit(0)
+}
+
+if args == ["list", "targets", "-v"] {
+    if flag("failure") { fail() }
+    if !flag("no-usb") {
+        print("serial2\t\tUSB\t\(flag("unauthorized") ? "Unauthorized" : "Connected")\tlocalhost\thdc")
+    }
+    if flag("wifi") {
+        print("\(wifi)\t\tTCP\tConnected\tlocalhost\thdc")
+    } else if flag("wifi-unauthorized") {
+        print("\(wifi)\t\tTCP\tUnauthorized\tlocalhost\thdc")
+    } else if flag("was-connected") && !flag("drop-offline") {
+        print("\(wifi)\t\tTCP\tOffline\tlocalhost\thdc")
+    } else if flag("no-usb") {
+        print("[Empty]\n\thdc")
+    }
+} else if args == ["tconn", wifi] {
+    if flag("auth-failed") { fail("[Fail]Connect failed: Auth failed") }
+    if flag("needs-port") && !flag("listening") { fail("[Fail]Connect failed") }
+    if flag("retry-once") && !flag("retried") {
+        touch("retried")
+        fail("Connect failed")
+    }
+    if flag("delayed") {
+        touch("opening")
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+    touch("wifi")
+    print("Connect OK")
+} else if args == ["-t", "serial2", "tmode", "port", "5555"] {
+    if flag("port-denied") || flag("no-usb") || flag("unauthorized") { fail() }
+    touch("listening")
+    print("Set device run mode successful.")
+} else if args == ["tconn", wifi, "-remove"] {
+    if flag("hold-remove") {
+        touch("removing")
+        for _ in 0..<100 {
+            if !flag("hold-remove") { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+    if flag("refuse-remove") { fail("Remove failed") }
+    try fm.removeItem(atPath: "wifi")
+    touch("was-connected")
+    print("Remove OK")
+} else if args.count == 4 && args[0] == "-t" && args[2] == "shell" {
+    let key = args[1]
+    let command = args[3]
+    if key == wifi {
+        if !flag("wifi") { fail() }
+    } else if key != "serial2" || flag("no-usb") || flag("unauthorized") {
+        fail()
+    }
+    var id = String(repeating: key == wifi && flag("replacement") ? "d" : "a", count: 64)
+    if flag("unidentified") || (flag("unidentified-wifi") && key == wifi) { id = "" }
+    if command.contains("param get") {
+        print("const.product.name=华为 测试机 ")
+        print("const.product.model=DEV-01")
+        print("const.product.os.dist.name=HarmonyOS")
+        print("const.product.os.dist.version=7.0.0")
+        print("const.product.software.version=DEV-01 7.0.0.100")
+        print("const.ohos.fullname=OpenHarmony-7.0.0.100")
+        print("udid of current device is :\n" + id)
+    } else if command.contains("ifconfig wlan0") && command.contains("bm get -u") {
+        if flag("usb-changed") { id = String(repeating: "b", count: 64) }
+        print("udid of current device is :\n" + id)
+        print("wlan0     Link encap:Ethernet")
+        if !flag("no-ip") { print("          inet addr:192.0.2.4  Bcast:192.0.2.255  Mask:255.255.255.0") }
+    } else if command == "bm get -u" {
+        print("udid of current device is :\n" + id)
+    } else if command == "bm dump -a -l" && !flag("legacy") {
+        print(#"[{"bundleName":"com.example.game.hw","label":"示例游戏"},{"bundleName":"com.example.empty","label":""}]"#)
+    } else if command == "bm dump -a" {
+        print("ID: 100:\n\t\(game)")
+    } else if command == "bm dump -n \(game)" {
+        print(game + ":")
+        print(#"{"applicationInfo":{"bundleName":"com.example.game.hw","versionName":"1.2.3"}}"#)
+    } else if command == "aa dump -a" {
+        print(
+            "  AbilityRecord ID #1\n    bundle name [com.example.other]\n    ability type [PAGE]\n    state #BACKGROUND"
+        )
+        print(
+            "  AbilityRecord ID #2\n    bundle name [com.example.helper]\n    ability type [SERVICE]\n    app state #FOREGROUND"
+        )
+        print(
+            "  AbilityRecord ID #3\n    bundle name [\(game)]\n    ability type [PAGE]\n    state #FOREGROUND  start time [123]"
+        )
+    } else if command.contains("/proc/stat") || command.contains("fps UnityPlayerSurface")
+        || command.contains("fps -id ")
+    {
+        var tick = Int((try? String(contentsOfFile: "tick", encoding: .utf8)) ?? "") ?? 0
+        if command.contains("/proc/stat") {
+            if !command.contains("pidof \(game)") { fail() }
+            tick += 1
+            try String(tick).write(toFile: "tick", atomically: true, encoding: .utf8)
+            print("cpu  \(30*tick) 0 \(10*tick) \(60*tick) 0 0 0 0 0 0")
+            print("chargingStatus: 0\npluggedType: 0\nvoltage: 4000000\npresent: 1\nnowCurrent: -1100")
+            print("XPIN_PID\n337")
+            print(" surface [OtherWindow] NodeId[4294967297] LayerId[4294967297]:")
+            if !flag("background") {
+                print(" surface [UnityPlayerSurface] NodeId[\(node)] LayerId[\(node)]:")
+                if flag("other-unity") {
+                    print(" surface [UnityPlayerSurface] NodeId[8589934593] LayerId[8589934593]:")
+                }
+                if flag("new-unity") {
+                    print(" surface [UnityPlayerSurface] NodeId[\(node + 1)] LayerId[\(node + 1)]:")
+                }
+            }
+            if command.contains("bm get -u") { print("udid of current device is :\n" + id) }
+            if command.contains("XPIN_FRAMES") { print("XPIN_FRAMES") }
+        }
+        let byName = command.contains("fps UnityPlayerSurface")
+        if command.contains("fps -id ") || byName {
+            if byName && flag("hidden-unity") {
+                fail(#"There are multiple surfaces with the same name, please use "fps -id NodeId" to query."#)
+            }
+            if !byName {
+                if flag("legacy-fps") { fail("-- The recently fps records info of screens:") }
+                if command.contains("fps -id \(node)'") {
+                    if flag("new-unity") { tick -= 1 }
+                } else if !flag("new-unity") || !command.contains("fps -id \(node + 1)'") {
+                    fail()
+                }
+            }
+            print(" surface [UnityPlayerSurface]:")
+            for i in 0..<384 {
+                let stamp = (1000 + tick * 120 - i) * period
+                print("\(stamp - 12_000_000):\(stamp)")
+            }
+        }
+    } else {
+        fail()
+    }
+} else {
+    fail()
+}

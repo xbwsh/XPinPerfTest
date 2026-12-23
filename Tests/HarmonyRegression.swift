@@ -169,6 +169,26 @@ extension Regression {
         defer { center.stopAll() }
         func mark(_ name: String) throws { try Data().write(to: work.appendingPathComponent(name)) }
         func clear(_ name: String) throws { try fm.removeItem(at: work.appendingPathComponent(name)) }
+        do {
+            let check = DeviceCenter(adb: nil, ios: nil, hdc: hdc, catalog: nil)
+            defer { check.stopAll() }
+            try mark("wifi")
+            try mark("unidentified-wifi")
+            await check.refreshDevices(discoverWireless: false)
+            guard let usb = check.connected.first(where: { !$0.device.isWireless }),
+                  let wifi = check.connected.first(where: { $0.device.isWireless }) else { throw Failed("identity fixtures") }
+            usb.package = game
+            wifi.package = game
+            check.select(usb)
+            check.start(usb)
+            check.select(wifi)
+            check.start(wifi)
+            try require(check.selected === usb && usb.running && !wifi.canStart && !wifi.running, "unverified transport")
+            try clear("unidentified-wifi")
+            await check.refreshDevices(discoverWireless: false)
+            try require(check.otherRecording(on: wifi) === usb && !wifi.running, "verified transport lock")
+            try clear("wifi")
+        }
         try mark("unauthorized")
         await center.refreshDevices(discoverWireless: false)
         try require(center.connected.count == 2 && center.deviceMessage.contains("HDC"), "HDC authorization warning")
