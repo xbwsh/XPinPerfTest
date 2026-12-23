@@ -237,6 +237,6 @@ XPinPerfTest 使用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识�
 
 ## 构建时依赖 XPinCore
 
-本版使用 XPinCore v0.0.1，可从 [GitHub](https://github.com/xbwsh/XPinCore/tree/v0.0.1) 或 [Gitee](https://gitee.com/xbwsh/XPinCore/tree/v0.0.1) 获取源码。
+本版使用 XPinCore v0.0.2，可从 [GitHub](https://github.com/xbwsh/XPinCore/tree/v0.0.2) 或 [Gitee](https://gitee.com/xbwsh/XPinCore/tree/v0.0.2) 获取源码。
 
 在同一父目录下放置本仓库和 `XPinCore/`，目录名保留不变。运行 `./scripts/test.sh` 和 `./scripts/build-app.sh --dev`。构建脚本通过 SwiftPM 静态链接公共库，Rust 助手直接引用公共 Bonjour 模块。运行应用无需安装公共库。每个应用单独管理更新签名、设备会话和记录。两个新版同时运行时，同一台设备允许并行读取，采集中会阻止另一端重启调试服务或移除正在使用的 HDC 连接。

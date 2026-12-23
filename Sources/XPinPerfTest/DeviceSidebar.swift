@@ -10,66 +10,38 @@ extension MonitorButtonStyle {
 
 struct DeviceSidebar: View {
     @ObservedObject var center: DeviceCenter
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var showHistory = false
-    @ViewState private var contentHeights: [DeviceRow.Kind: CGFloat] = [:]
-
-    private var connectionAnimation: Animation? {
-        reduceMotion ? nil : .easeInOut(duration: 0.24)
-    }
-
-    private var cardTransition: AnyTransition {
-        .asymmetric(insertion: .opacity.combined(with: .offset(x: -10)),
-                    removal: .opacity.combined(with: .offset(x: 10)))
-    }
 
     var body: some View {
-        GeometryReader { geometry in
-            let checking = center.monitors.filter { $0.connection == .checking }
-            let saved = center.records
-            let peers = center.offlinePeers
-            let connected = center.connected
-            let peerHeight = peers.isEmpty ? CGFloat.zero : min(height(min(5, peers.count)), max(60, geometry.size.height * 0.19))
-            // The headings stay visible even with a large lab of phones.
-            // Leave at least one full row in each list at the minimum height.
-            let hasSaved = !saved.isEmpty
-            let compact = !peers.isEmpty && geometry.size.height < 600
-            let spacing: CGFloat = compact ? 10 : 16
-            let inset: CGFloat = compact ? 14 : 24
-            let sections: CGFloat = hasSaved ? 4 : 3
-            let headings = sections * 26 + (sections - 1) * (2 * spacing + 1)
-            let rowSpace = max(174, geometry.size.height - inset * 2 - headings - peerHeight)
-            let savedHeight = hasSaved ? min(max(height(saved.count), contentHeights[.saved] ?? 0), rowSpace * 0.25) : 0
-            let remaining = rowSpace - savedHeight
-            let connectedHeight = height(connected.count + checking.count)
-                + (checking.isEmpty ? 0 : 26)
-                + (center.deviceMessage.isEmpty || center.selected == nil ? 0 : 38)
-            let liveHeight = max(height(center.monitoring.count), contentHeights[.recording] ?? 0)
-            let first = min(max(connectedHeight, contentHeights[.connected] ?? 0), remaining - min(liveHeight, remaining * 0.48))
-            VStack(alignment: .leading, spacing: spacing) {
-                group("已连接", connected, type: .connected, height: first,
-                      empty: "暂无已连接设备", checking: checking)
-                Divider().padding(.horizontal, 8)
-                historySection(peers, height: peerHeight)
-                Divider().padding(.horizontal, 8)
-                group("监控中", center.monitoring, type: .recording,
-                      height: min(liveHeight, remaining - first), empty: "暂无监控任务")
-                if hasSaved {
-                    Divider().padding(.horizontal, 8)
-                    group("测试记录", saved, type: .saved, height: max(savedHeight, rowSpace - first - liveHeight))
-                        .transition(cardTransition)
-                }
+        let checking = center.monitors.filter { $0.connection == .checking }
+        let connected = center.connected
+        let live = center.monitoring
+        let saved = center.records
+        DeviceSections(connected: connected.map(\.id.uuidString), checking: checking.map(\.id.uuidString),
+                       peers: center.offlinePeers, live: live.map(\.id.uuidString), saved: saved.map(\.id.uuidString),
+                       selection: center.selection?.uuidString, message: center.selected == nil ? "" : center.deviceMessage,
+                       showHistory: $showHistory) {
+            rows(connected, connected: true)
+            if !checking.isEmpty {
+                Text("确认连接中 · \(checking.count)").font(.caption)
+                    .foregroundStyle(warningColor).padding(.horizontal, 9).frame(height: 21)
+                rows(checking, connected: true)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, inset)
-            // Key transitions to membership, not polling, hover, or live samples.
-            .animation(connectionAnimation, value: connected.map(\.id))
-            .animation(connectionAnimation, value: checking.map(\.id))
-            .animation(connectionAnimation, value: peers.prefix(5).map(\.id))
-            .animation(connectionAnimation, value: center.monitoring.map(\.id))
-            .animation(connectionAnimation, value: saved.map(\.id))
-            .animation(connectionAnimation, value: center.deviceMessage.isEmpty)
-            .animation(connectionAnimation, value: first)
+        } peer: { peer in
+            WirelessHistoryRow(center: center, peer: peer)
+        } browser: {
+            HistoryBrowser(center: center)
+        } monitoring: {
+            rows(live)
+        } records: {
+            rows(saved)
+        } tools: {
+            let owned = center.devices.filter { $0.platform == .android && $0.adbSessionID != nil }
+            if center.disconnectingAllAndroid {
+                DisconnectProgress()
+            } else if owned.count > 1 {
+                DisconnectButton(center: center, target: .androidGroup(owned))
+            }
         }
         .alert(center.notice?.title ?? "", isPresented: Binding(
             get: { center.notice != nil }, set: { if !$0 { center.notice = nil } }
@@ -80,122 +52,25 @@ struct DeviceSidebar: View {
         }
     }
 
-    private func historySection(_ peers: [WirelessPeer], height: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Text("历史设备").font(.system(size: 13, weight: .semibold))
-                Text("\(peers.count)").font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .padding(.horizontal, 6).frame(height: 17)
-                    .background(Color.primary.opacity(0.065), in: Capsule())
-                Spacer(minLength: 2)
-                Button("查看全部") { showHistory = true }
-                    .buttonStyle(.plain).font(.caption).foregroundStyle(accent)
-                    .popover(isPresented: $showHistory) { HistoryBrowser(center: center) }
-            }
-            .foregroundStyle(muted)
-            .padding(.horizontal, 9)
-            if !peers.isEmpty {
-                ScrollView {
-                    VStack(spacing: 5) {
-                        ForEach(Array(peers.prefix(5))) { peer in
-                            WirelessHistoryRow(center: center, peer: peer)
-                                .transition(cardTransition)
-                        }
-                    }
-                }
-                .frame(height: height)
-                .transition(cardTransition)
-            }
-        }
-    }
-
-    private func height(_ count: Int) -> CGFloat {
-        count == 0 ? 32 : CGFloat(count) * 63 - 5
-    }
-
-    private func group(_ title: String, _ monitors: [Monitor], type: DeviceRow.Kind,
-                       height: CGFloat, empty: String = "", checking: [Monitor] = []) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 7) {
-                Text(title).font(.system(size: 13, weight: .semibold))
-                Text("\(monitors.count)").font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .padding(.horizontal, 6).frame(height: 17)
-                    .background(Color.primary.opacity(0.065), in: Capsule())
-                Spacer()
-                if type == .connected {
-                    let owned = center.devices.filter { $0.platform == .android && $0.adbSessionID != nil }
-                    if center.disconnectingAllAndroid {
-                        DisconnectProgress()
-                    } else if owned.count > 1 {
-                        DisconnectButton(center: center, target: .androidGroup(owned))
-                    }
-                }
-            }
-            .foregroundStyle(type == .recording && !monitors.isEmpty ? accent : muted)
-            .padding(.horizontal, 9)
-
-            ScrollViewReader { reader in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 5) {
-                        if monitors.isEmpty && checking.isEmpty {
-                            Text(empty)
-                                .font(.system(size: 12)).foregroundStyle(muted.opacity(0.78))
-                                .padding(.horizontal, 9).frame(height: 32)
-                        }
-                        rows(monitors, type: type)
-                        if !checking.isEmpty {
-                            Text("确认连接中 · \(checking.count)").font(.caption)
-                                .foregroundStyle(warningColor).padding(.horizontal, 9).frame(height: 21)
-                            rows(checking, type: type)
-                        }
-                        if type == .connected, !center.deviceMessage.isEmpty, center.selected != nil {
-                            Text(center.deviceMessage).font(.caption).foregroundStyle(muted)
-                                .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 9)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background {
-                        GeometryReader { content in
-                            Color.clear
-                                .onAppear { contentHeights[type] = content.size.height }
-                                .onChange(of: content.size.height) { contentHeights[type] = $0 }
-                        }
-                    }
-                }
-                .frame(height: height)
-                .onAppear {
-                    if let id = center.selection { reader.scrollTo(id) }
-                }
-                .onChange(of: center.selection) { id in
-                    if let id { reader.scrollTo(id) }
-                }
-                .onChange(of: monitors.map(\.id)) { _ in
-                    if let id = center.selection { reader.scrollTo(id) }
-                }
-            }
-        }
-    }
-
-    private func rows(_ monitors: [Monitor], type: DeviceRow.Kind) -> some View {
+    private func rows(_ monitors: [Monitor], connected: Bool = false) -> some View {
         ForEach(monitors) { monitor in
             let name = center.displayName(for: monitor.device)
-            if type == .connected {
+            if connected {
                 ConnectedDeviceRow(center: center, monitor: monitor, name: name)
-                    .id(monitor.id)
-                    .transition(cardTransition)
+                    .id(monitor.id.uuidString)
+                    .sidebarTransition()
             } else {
                 DeviceRow(monitor: monitor, name: name, selected: center.selection == monitor.id) {
                     center.select(monitor)
                 }
-                .id(monitor.id)
-                .transition(cardTransition)
+                .id(monitor.id.uuidString)
+                .sidebarTransition()
             }
         }
     }
 }
 
 private struct DeviceRow: View {
-    enum Kind { case connected, recording, saved }
 
     @ObservedObject var monitor: Monitor
     let name: String
@@ -277,24 +152,14 @@ private struct DeviceRow: View {
 
 private struct HistoryBrowser: View {
     @ObservedObject var center: DeviceCenter
-    @ViewState private var query = ""
     @ViewState private var visible = Set<String>()
 
     var body: some View {
-        let peers = center.offlinePeers.filter { $0.matches(query.trimmingCharacters(in: .whitespaces)) }
         VStack(alignment: .leading, spacing: 12) {
-            Text("历史设备 · \(peers.count)").font(.headline)
-            TextField("搜索设备名称、平台或地址", text: $query)
-            ScrollView {
-                LazyVStack(spacing: 5) {
-                    if peers.isEmpty { Text("暂无匹配的离线设备").foregroundStyle(muted) }
-                    ForEach(peers) { peer in
-                        WirelessHistoryRow(center: center, peer: peer)
-                            .help(peer.platform == .iPhone ? peer.name : peer.address)
-                            .onAppear { visible.insert(peer.id) }
-                            .onDisappear { visible.remove(peer.id) }
-                    }
-                }
+            DeviceHistorySearch(peers: center.offlinePeers) { peer in
+                WirelessHistoryRow(center: center, peer: peer)
+                    .onAppear { visible.insert(peer.id) }
+                    .onDisappear { visible.remove(peer.id) }
             }
             Divider()
             Picker("空闲释放", selection: $center.idleMinutes) {

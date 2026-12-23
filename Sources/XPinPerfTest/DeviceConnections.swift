@@ -13,7 +13,6 @@ struct ConnectedDeviceRow: View {
     @ObservedObject var center: DeviceCenter
     @ObservedObject var monitor: Monitor
     let name: String
-    @ViewState private var hovered = false
     @ViewState private var connecting = false
     @ViewState private var restartTarget: TestDevice?
 
@@ -78,12 +77,7 @@ struct ConnectedDeviceRow: View {
             }
         }
         .padding(.horizontal, 11).padding(.vertical, 7).frame(minHeight: 58)
-        .background(selected ? accent.opacity(0.11) : Color.primary.opacity(hovered ? 0.05 : 0),
-                    in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? accent.opacity(0.29) : .clear))
-        .motion(selected)
-        .motion(hovered, duration: 0.1)
-        .onHover { hovered = $0 }
+        .sidebarHighlight(selected: selected)
     }
 
     private func wifiButton(_ device: TestDevice) -> some View {
