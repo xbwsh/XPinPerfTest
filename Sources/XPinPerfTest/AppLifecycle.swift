@@ -14,6 +14,12 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         requestedUpdate = nil
     }
 
+    // SwiftUI may close the last window without routing through performClose.
+    // Ask AppKit to use the same termination checks and cleanup as Command-Q.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !deciding else { return .terminateCancel }
         deciding = true
@@ -59,33 +65,26 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
             return false
         }
         if updating && center.running {
-            showMessage("请先停止采集", "停止采集并导出需要保留的记录后，再重启安装。")
+            showMessage("请先停止采集", "停止采集后再重启安装，未导出的记录会保存到本机。")
             return false
         }
-        let records = center.unexported
-        guard !records.isEmpty || center.running else { return true }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        let action = updating ? "重启安装" : "退出"
-        alert.messageText = records.isEmpty ? "采集仍在进行，要退出吗？" : "有 \(records.count) 份记录尚未导出"
-        var lines = records.prefix(5).map { monitor in
-            let count = monitor.history.isEmpty ? "已全部删除，可撤销" : "\(monitor.history.count) 条采样"
-            return "\(center.displayLabel(for: monitor.device)) · \(monitor.recordedApp) · \(count)"
+        if center.running {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "停止采集并退出？"
+            alert.informativeText = "将停止当前 \(center.monitoring.count) 个采集任务。采样和剪辑历史会保存在本机，下次可在「测试记录」中查看。"
+            alert.addButton(withTitle: "停止采集并退出").keyEquivalent = "\r"
+            alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
-        if records.count > 5 { lines.append("另有 \(records.count - 5) 份记录") }
-        if center.running { lines.append("退出会停止 \(center.monitoring.count) 个采集任务。") }
-        lines.append("\(action)后，未导出的数据和剪辑历史将丢失。已导出的文件会保留。")
-        alert.informativeText = lines.joined(separator: "\n")
-        let cancel = alert.addButton(withTitle: "取消")
-        cancel.keyEquivalent = "\u{1b}"
-        if !records.isEmpty { alert.addButton(withTitle: "返回查看记录") }
-        let discard = alert.addButton(withTitle: records.isEmpty ? "停止采集并退出" : "不导出并\(action)")
-        discard.hasDestructiveAction = true
-        let response = alert.runModal()
-        if !records.isEmpty, response == .alertSecondButtonReturn, let first = records.first {
-            center.select(first)
+
+        // Check the final committed state, including any samples received during confirmation.
+        guard center.canKeepRecords() else {
+            showMessage(updating ? "无法保存，已取消更新" : "无法保存，已取消退出",
+                        "部分测试记录尚未完整写入本机。请检查磁盘空间和目录权限，并先导出重要数据。")
+            return false
         }
-        return response == (records.isEmpty ? .alertSecondButtonReturn : .alertThirdButtonReturn)
+        return true
     }
 }
 

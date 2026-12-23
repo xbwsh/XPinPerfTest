@@ -8,10 +8,11 @@ struct RecordingTimeline: Sendable {
         case undo
     }
 
-    private var originals: [Sample] = []
+    private(set) var originals: [Sample] = []
+    private var unresolvedSources: Set<BatteryUnits.Source> = []
     private var tentativeSources: Set<BatteryUnits.Source> = []
     private var excluded = IndexSet()
-    private var edits: [IndexSet] = []
+    private(set) var edits: [IndexSet] = []
     private var slowFrames = SlowFrames()
     private(set) var visible: [Sample] = []
     private(set) var metrics = MetricIndex()
@@ -23,7 +24,7 @@ struct RecordingTimeline: Sendable {
 
     // Originals only grow until the next recording/reset. Saving the actual
     // set of cuts also recognizes an undo back to the exported data.
-    struct ExportState: Equatable {
+    struct ExportState: Equatable, Codable, Sendable {
         let count: Int
         let excluded: IndexSet
         let dualCell: Bool
@@ -59,19 +60,18 @@ struct RecordingTimeline: Sendable {
     mutating func append(_ sample: Sample) {
         guard sample.seconds.isFinite, sample.seconds >= 0,
               originals.last.map({ sample.seconds > $0.seconds }) ?? true else { return }
-        // The only revision is mA -> µA. Correct the originals as well as
-        // visible rows so undo cannot bring back the previous scale.
+        // Keep ambiguous readings so later unit evidence can recover even a clipped point.
+        if let raw = sample.power.rawPower, sample.power.currentScale == nil {
+            unresolvedSources.insert(raw.source)
+        }
         if let scale = sample.power.currentScale {
-            if !scale.microamps {
-                tentativeSources.insert(scale.source)
-            } else if tentativeSources.remove(scale.source) != nil {
-                for i in originals.indices where originals[i].power.currentScale?.source == scale.source &&
-                    originals[i].power.currentScale?.microamps == false {
-                    var power = originals[i].power
-                    power.value = power.value.map { $0 / 1000 }
-                    power.batteryFlowWatts = power.batteryFlowWatts.map { $0 / 1000 }
-                    power.currentScale = scale
-                    originals[i].power = power
+            let resolve = unresolvedSources.remove(scale.source) != nil
+            let revise = scale.microamps && tentativeSources.remove(scale.source) != nil
+            if !scale.microamps { tentativeSources.insert(scale.source) }
+            if resolve || revise {
+                for i in originals.indices {
+                    guard let raw = originals[i].power.rawPower, raw.source == scale.source else { continue }
+                    originals[i].power = raw.resolved(microamps: scale.microamps)
                 }
                 refreshPower()
             }
@@ -91,13 +91,14 @@ struct RecordingTimeline: Sendable {
             // sides of a cut with a fabricated long or zero-length frame.
             let delta = raw.seconds - originals[raw.id - 1].seconds
             sample.seconds = previous.seconds + delta
-            if !raw.sameFrameSegment(as: previous) { slowFrames = SlowFrames() }
+            // Samplers already split batches at source changes. Never create a cross-source interval.
         } else {
             sample.seconds = 0
             slowFrames = SlowFrames()
         }
 
-        if let intervals = raw.frameIntervalsNS {
+        if raw.frameIntervalsNS != nil || slowFrames.lowFPS != nil {
+            let intervals = raw.frameIntervalsNS ?? []
             for interval in intervals where interval > 0 && interval <= 3_000_000_000 {
                 slowFrames.add(interval)
             }
@@ -127,6 +128,18 @@ struct RecordingTimeline: Sendable {
         return slow.lowFPS
     }
 
+    mutating func restoreEdits(_ saved: [IndexSet]) throws {
+        var combined = IndexSet()
+        for cut in saved {
+            guard !cut.isEmpty, let end = cut.last, end < originals.count,
+                  combined.intersection(cut).isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            combined.formUnion(cut)
+        }
+        edits = saved
+        excluded = combined
+        rebuild()
+    }
+
     @discardableResult
     mutating func apply(_ edit: Edit) -> Int {
         let ids: IndexSet
@@ -141,12 +154,16 @@ struct RecordingTimeline: Sendable {
             ids = last
             excluded.subtract(ids)
         }
+        rebuild()
+        return ids.count
+    }
+
+    private mutating func rebuild() {
         visible = []
         metrics = MetricIndex()
         visible.reserveCapacity(originals.count - excluded.count)
         slowFrames = SlowFrames()
         for raw in originals where !excluded.contains(raw.id) { present(raw) }
-        return ids.count
     }
 
     /// A background rebuild can race with a live sampler. Only append the new

@@ -43,13 +43,13 @@ struct MetricPlot: View, Equatable {
                     .font(.system(size: 11)).monospacedDigit().foregroundColor(muted)
                 context.draw(label, at: CGPoint(x: gutter - 5, y: row), anchor: .trailing)
             }
-            context.stroke(grid, with: .color(.white.opacity(0.09)), lineWidth: 0.7)
+            context.stroke(grid, with: .color(.primary.opacity(0.115)), lineWidth: 0.7)
             var vertical = Path()
             for tick in ticks {
                 vertical.move(to: CGPoint(x: x(tick), y: 6))
                 vertical.addLine(to: CGPoint(x: x(tick), y: baseline))
             }
-            context.stroke(vertical, with: .color(.white.opacity(0.07)), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+            context.stroke(vertical, with: .color(.primary.opacity(0.085)), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
 
             var line = Path()
             var area = Path()

@@ -46,7 +46,7 @@ struct ConnectedDeviceRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: compact ? 3 : 5) {
                         if !online {
-                            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                            Image(systemName: "exclamationmark.triangle").foregroundStyle(warningColor)
                         } else if monitor.running {
                             Image(systemName: "waveform").foregroundStyle(accent).help("采集中")
                         } else if monitor.hasRecording {
@@ -86,7 +86,7 @@ struct ConnectedDeviceRow: View {
             }
         }
         .padding(.horizontal, 11).padding(.vertical, 7).frame(minHeight: 58)
-        .background(selected ? accent.opacity(0.11) : Color.white.opacity(hovered ? 0.05 : 0),
+        .background(selected ? accent.opacity(0.11) : Color.primary.opacity(hovered ? 0.05 : 0),
                     in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? accent.opacity(0.29) : .clear))
         .onHover { hovered = $0 }
@@ -155,7 +155,7 @@ struct DisconnectButton: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(presented ? accent : muted)
                     .frame(width: RowActions.menu, height: 24)
-                    .background(Color.white.opacity(presented ? 0.11 : 0.05), in: RoundedRectangle(cornerRadius: 7))
+                    .background(Color.primary.opacity(presented ? 0.11 : 0.05), in: RoundedRectangle(cornerRadius: 7))
                     .contentShape(Rectangle())
                     .accessibilityLabel("断开 \(center.displayLabel(for: device)) 的连接")
                     .help("断开 \(center.displayLabel(for: device)) 的连接")
@@ -203,7 +203,7 @@ struct DisconnectPanel: View {
                 return "只在 XPinPerfTest 中断开，保留共享 HDC 连接和采集记录。点击「查找设备」可重新连接。"
             }
             if device.platform == .android && device.adbSessionID == nil {
-                return "其他工具也可能在使用这条共享 ADB 连接。断开后它们需要重新连接，采集记录会保留。"
+                return "只在 XPinPerfTest 中移除，其他工具的共享 ADB 连接和采集记录会保留。"
             }
             return "将断开这台手机的 Wi-Fi 调试连接，保留 USB 连接和采集记录。"
         }
@@ -221,7 +221,7 @@ struct DisconnectPanel: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
             Text(lock ?? detail)
-                .font(.system(size: 12)).foregroundStyle(lock == nil ? muted : Color.orange)
+                .font(.system(size: 12)).foregroundStyle(lock == nil ? muted : warningColor)
                 .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
             HStack(spacing: 8) {
                 Spacer()
@@ -241,7 +241,7 @@ struct DisconnectPanel: View {
                             }
                         }
                     }
-                    .buttonStyle(MonitorButtonStyle(tint: Color(red: 1, green: 0.53, blue: 0.51)))
+                    .buttonStyle(MonitorButtonStyle(tint: destructiveFill))
                     .disabled(center.wirelessBusy || center.refreshing)
                 }
             }
@@ -249,6 +249,5 @@ struct DisconnectPanel: View {
         .padding(18).frame(width: 318, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .background(panel.ignoresSafeArea())
-        .preferredColorScheme(.dark)
     }
 }

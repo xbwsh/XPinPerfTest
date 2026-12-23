@@ -17,6 +17,6 @@ for fixture in bridge hdc; do
 done
 xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
   -module-cache-path "$PWD/.build/module-cache" -strict-concurrency=complete \
-  Sources/XPinPerfTest/{ADB,AppSettings,ChartScale,ChartTimeLabel,DeviceCenter,RecordingTimeline,Export,FPSLayer,HDC,HarmonySampler,IOSBridge,MetricSeries,Monitor,Sampler,Subprocess,Updater,UpdateTransaction,WirelessADBServer}.swift \
+  Sources/XPinPerfTest/{ADB,AppSettings,ChartScale,ChartTimeLabel,DeviceCenter,RecordingStore,RecordingTimeline,Export,FPSLayer,HDC,HarmonySampler,IOSBridge,MetricSeries,Monitor,Sampler,Subprocess,Updater,UpdateTransaction,WirelessHistory,WirelessADBServer}.swift \
   Tests/{Regression,HarmonyRegression,ExportRegression}.swift -o "$work/check"
 "$work/check" "$work"

@@ -7,7 +7,6 @@ struct SessionPane: View {
     @ObservedObject var monitor: Monitor
     private let panelInset: CGFloat = 24
     @ViewState private var showResetConfirm = false
-    @ViewState private var showStartConfirm = false
     @ViewState private var showApplications = false
     @ViewState private var applicationSearch = ""
     @ViewState private var showFPSLayers = false
@@ -26,21 +25,15 @@ struct SessionPane: View {
         .padding(.top, 24)
         .padding(.bottom, 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: monitor.connection) {
-            if monitor.connection == .online, monitor.packages.isEmpty {
-                await monitor.loadPackages(for: monitor.selectedDevice)
-            }
-        }
+        .onChange(of: monitor.targetPackage) { _ in center.touch(monitor) }
+        .onChange(of: showApplications) { _ in center.touch(monitor) }
         .task(id: monitor.layerTarget) { await monitor.watchLayers(for: monitor.layerTarget) }
         .alert(monitor.isArchived ? "移除这份测试记录？" : "重置这台设备的记录？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
             Button(monitor.isArchived ? "移除" : "重置", role: .destructive) { center.reset(monitor) }
-        } message: { Text(resetConfirmationText) }
-        .alert("开始新的采集？", isPresented: $showStartConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("开始采集", role: .destructive) { center.start(monitor) }
         } message: {
-            Text("将清空这台设备上「\(monitor.recordedApp)」的记录和删除历史。需要保留时请先导出 Excel。")
+            let warning = monitor.hasUnexportedChanges ? "这份记录有尚未导出的数据，移除后无法恢复。\n" : ""
+            Text(warning + resetConfirmationText)
         }
     }
 
@@ -49,7 +42,7 @@ struct SessionPane: View {
         let status = monitor.isArchived ? "历史记录" : monitor.connection == .offline ? "已断开" :
             monitor.connection == .checking ? "确认连接中" :
             monitor.running ? "监控中" : monitor.history.isEmpty ? "待采集" : "已停止"
-        let color = monitor.isArchived ? muted : monitor.connection != .online ? Color.orange : monitor.running ? accent : muted
+        let color = monitor.isArchived ? muted : monitor.connection != .online ? warningColor : monitor.running ? accent : muted
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 10) {
@@ -138,7 +131,7 @@ struct SessionPane: View {
                 // Reserve the same second row on every platform.
                 VStack(alignment: .leading, spacing: 12) {
                     if monitor.awaitingHarmonyIdentity {
-                        message("正在确认 Harmony 设备身份，请解锁手机并确认调试授权。", color: .orange)
+                        message("正在确认 Harmony 设备身份，请解锁手机并确认调试授权。", color: warningColor)
                     } else if monitor.selectedPlatform == .android {
                         layerControls
                     } else if monitor.selectedPlatform == .harmonyOS && monitor.sessionMessage.isEmpty {
@@ -147,7 +140,7 @@ struct SessionPane: View {
                             .font(.caption).foregroundStyle(muted).lineLimit(1)
                     }
                     if !monitor.sessionMessage.isEmpty {
-                        message(monitor.sessionMessage, color: monitor.running ? muted : .orange)
+                        message(monitor.sessionMessage, color: monitor.running ? muted : warningColor)
                     }
                 }
                 .frame(minHeight: 24)
@@ -157,7 +150,7 @@ struct SessionPane: View {
                     }.buttonStyle(.link)
                 }
                 if !monitor.running, !monitor.targetPackage.isEmpty, !monitor.validPackage {
-                    message("应用标识格式有误，请检查后再试。", color: .orange)
+                    message("应用标识格式有误，请检查后再试。", color: warningColor)
                 }
                 if !monitor.running, !monitor.packageMessage.isEmpty {
                     message(monitor.packageMessage, color: muted)
@@ -176,14 +169,13 @@ struct SessionPane: View {
     private var recordButton: some View {
         Button {
             if monitor.running { monitor.stop() }
-            else if monitor.hasRecording { showStartConfirm = true }
             else { center.start(monitor) }
         } label: {
             Label(monitor.running ? "停止采集" : "开始采集",
                   systemImage: monitor.running ? "stop.fill" : "play.fill")
                 .fontWeight(.semibold).frame(minWidth: 84)
         }
-        .buttonStyle(MonitorButtonStyle(tint: monitor.running ? Color(red: 1, green: 0.52, blue: 0.50) : accent))
+        .buttonStyle(MonitorButtonStyle(tint: monitor.running ? destructiveFill : accent))
         .disabled(!monitor.running && (!monitor.canStart || center.wirelessBusy ||
                                       center.otherRecording(on: monitor) != nil || monitor.exporting))
     }
@@ -195,7 +187,7 @@ struct SessionPane: View {
             else {
                 Image(systemName: "square.grid.2x2").font(.system(size: 17)).foregroundStyle(muted)
                     .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(app?.name ?? (monitor.selectedPlatform == .iPhone ? "Bundle ID" : "应用包名"))
@@ -343,6 +335,11 @@ struct SessionPane: View {
         .padding(.top, 12)
         .frame(width: 380, height: 360)
         .task { await monitor.refreshForegroundApp() }
+        .task {
+            if monitor.packages.isEmpty && !monitor.loadingPackages {
+                await monitor.loadPackages(for: monitor.selectedDevice)
+            }
+        }
     }
 
     private func foregroundAppRow(_ app: InstalledApp) -> some View {

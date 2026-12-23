@@ -1,11 +1,13 @@
 import Foundation
 
-struct Reading: Sendable {
+struct Reading: Codable, Sendable {
     var value: Double?
     var detail: String
     var layer: String? = nil
     var batteryFlowWatts: Double? = nil
     var currentScale: BatteryUnits.Scale? = nil
+
+    var rawPower: BatteryUnits.Raw?
 
     func scaledPower(dualCell: Bool) -> Reading {
         var result = self
@@ -20,7 +22,7 @@ struct Reading: Sendable {
     }
 }
 
-struct Sample: Identifiable, Sendable {
+struct Sample: Identifiable, Codable, Sendable {
     var id: Int
     var seconds: Double
     let fps: Reading
@@ -294,10 +296,20 @@ actor Sampler: PollingSampler {
             (.service, batteryCurrent), (.average, batteryAverage),
             (.dump, number("current now") ?? number("current_now")),
         ]
+        var pending: BatteryUnits.Raw?
         var amperes: Double?
         var scale: BatteryUnits.Scale?
         for (source, value) in sources {
             guard let raw = value, raw.isFinite, raw != 0 else { continue }
+            if let volts, source != .sysfs, abs(raw) <= 50_000_000 {
+                let reading = BatteryUnits.Raw(source: source, current: raw, volts: volts, external: external,
+                                               charging: status == 2, inferredStatus: status == nil || status == 1)
+                if units.convert(raw, from: source) != nil, let scale = units.scale(for: source) {
+                    return reading.resolved(microamps: scale.microamps)
+                }
+                if pending == nil { pending = reading }
+                continue
+            }
             amperes = units.convert(raw, from: source)
             if amperes != nil { scale = units.scale(for: source); break }
         }
@@ -307,6 +319,9 @@ actor Sampler: PollingSampler {
         let charging = status == 2 || (undeterminedStatus && (flow ?? 0) > 0)
         let watts = flow.map { abs($0) }.flatMap { $0.isFinite && $0 <= (external || charging ? 150 : 40) ? $0 : nil }
 
+        if let pending, amperes == nil {
+            return Reading(detail: "等待确认电流单位", rawPower: pending)
+        }
         return powerReading(charging: charging, external: external, watts: watts,
                             missing: volts == nil && amperes == nil, scale: scale)
     }
@@ -357,10 +372,34 @@ struct FrameReadings: Sendable {
 /// Keep a separate scale per source for the lifetime of one sampler.
 /// Linux power_supply exports µA. Some vendor BatteryService fields use mA.
 struct BatteryUnits {
-    enum Source: Sendable { case sysfs, vendor, service, average, dump }
-    struct Scale: Sendable {
+    enum Source: String, Codable, Sendable { case sysfs, vendor, service, average, dump }
+    struct Scale: Codable, Sendable {
         let source: Source
         let microamps: Bool
+    }
+
+    struct Raw: Codable, Sendable {
+        let source: Source
+        let current: Double
+        let volts: Double
+        let external: Bool
+        let charging: Bool
+        let inferredStatus: Bool
+
+        func resolved(microamps: Bool) -> Reading {
+            let flow = current * volts / (microamps ? 1_000_000 : 1_000)
+            let charge = charging || (inferredStatus && flow > 0)
+            let value = abs(flow)
+            let watts = value.isFinite && value <= (external || charge ? 150 : 40) ? value : nil
+            let scale = Scale(source: source, microamps: microamps)
+            if external || charge {
+                let label = charge ? "充电中" : "外接供电"
+                return Reading(detail: watts == nil ? label : label + " · 电池净功率",
+                               batteryFlowWatts: watts, currentScale: scale, rawPower: self)
+            }
+            return Reading(value: watts, detail: watts == nil ? "无法确定有效电池电流或单位" : "电池放电 · 整机估算",
+                           currentScale: scale, rawPower: self)
+        }
     }
 
     func scale(for source: Source) -> Scale? {

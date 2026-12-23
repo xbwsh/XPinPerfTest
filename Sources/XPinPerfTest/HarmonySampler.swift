@@ -211,22 +211,19 @@ actor HarmonySampler: PollingSampler {
         let plugged = fields["pluggedType"]
         let charging = status == 1
         let external = charging || status == 3 || (plugged ?? 0) > 0
-        var watts: Double?
+        let discharging = plugged == 0 && (status == 0 || status == 2)
         if let voltage = fields["voltage"], let current = fields["nowCurrent"], current != 0,
-           let amperes = units.convert(current, from: .service) {
+           abs(current) <= 50_000_000, external || discharging {
             let volts = voltage >= 1_000_000 ? voltage / 1_000_000 : voltage / 1_000
-            let value = volts * abs(amperes)
-            if (2...10).contains(volts), value <= (external ? 150 : 40) { watts = value }
+            if (2...10).contains(volts) {
+                let raw = BatteryUnits.Raw(source: .service, current: current, volts: volts,
+                                           external: external, charging: charging, inferredStatus: false)
+                guard units.convert(current, from: .service) != nil, let scale = units.scale(for: .service)
+                else { return Reading(detail: "等待确认电流单位", rawPower: raw) }
+                return raw.resolved(microamps: scale.microamps)
+            }
         }
-        let scale = units.scale(for: .service)
-        if external {
-            let label = charging ? "充电中" : "外接供电"
-            return Reading(detail: watts == nil ? label : "\(label) · 电池净功率", batteryFlowWatts: watts, currentScale: scale)
-        }
-        guard plugged == 0, status == 0 || status == 2 else {
-            return Reading(detail: "无法确认电池放电状态", currentScale: scale)
-        }
-        guard let watts else { return Reading(detail: "设备未提供有效电池电压或电流", currentScale: scale) }
-        return Reading(value: watts, detail: "电池放电 · 整机估算", currentScale: scale)
+        if external { return Reading(detail: charging ? "充电中" : "外接供电") }
+        return Reading(detail: discharging ? "设备未提供有效电池电压或电流" : "无法确认电池放电状态")
     }
 }

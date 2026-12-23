@@ -9,6 +9,10 @@ if [ ! -d "$app" ]; then
 fi
 
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")
+if [[ "$(plutil -extract XPinBuildChannel raw "$app/Contents/Info.plist")" != release ]]; then
+    echo "开发版不能发布，请先用 ./scripts/build-app.sh 构建正式版" >&2
+    exit 1
+fi
 arch=$(uname -m)
 codesign --verify --strict "$app"
 /usr/bin/lipo "$app/Contents/MacOS/XPinPerfTest" -verify_arch "$arch"

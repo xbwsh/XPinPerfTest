@@ -146,11 +146,16 @@ actor HDC {
     func devices(excluding skipped: Set<String> = []) async throws -> [TestDevice] {
         let list = try await targets().filter { !skipped.contains($0.id) }
         var result = list
-        await withTaskGroup(of: (Int, TestDevice).self) { group in
-            for (index, device) in list.enumerated() where device.state == "device" {
-                group.addTask { (index, (try? await self.describe(device)) ?? device) }
+        let indices = list.indices.filter { list[$0].state == "device" }
+        for start in stride(from: 0, to: indices.count, by: 4) {
+            try Task.checkCancellation()
+            await withTaskGroup(of: (Int, TestDevice).self) { group in
+                for index in indices[start...].prefix(4) {
+                    let device = list[index]
+                    group.addTask { (index, (try? await self.describe(device)) ?? device) }
+                }
+                for await (index, device) in group { result[index] = device }
             }
-            for await (index, device) in group { result[index] = device }
         }
         try Task.checkCancellation()
         owned = owned.filter { key, identity in
@@ -332,9 +337,9 @@ actor HDC {
         throw Unreachable()
     }
 
-    func connect(_ input: String) async throws {
+    func connect(_ input: String, expected: String? = nil) async throws {
         let key = try Self.address(input)
-        _ = try await perform { try await self.open(key) }
+        _ = try await perform { try await self.open(key, expected: expected) }
     }
 
     private func perform(_ operation: @escaping @Sendable () async throws -> String) async throws -> String {

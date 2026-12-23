@@ -12,7 +12,7 @@ struct MonitorButtonStyle: ButtonStyle {
             .foregroundStyle(tint == nil ? Color.primary : canvas)
             .padding(.horizontal, 12)
             .frame(height: 34)
-            .background(tint ?? Color.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
+            .background(tint ?? Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairline))
             .contentShape(Rectangle())
             .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.68 : 1)
@@ -21,17 +21,24 @@ struct MonitorButtonStyle: ButtonStyle {
 
 struct DeviceSidebar: View {
     @ObservedObject var center: DeviceCenter
+    @ViewState private var showHistory = false
     @ViewState private var contentHeights: [DeviceRow.Kind: CGFloat] = [:]
 
     var body: some View {
         GeometryReader { geometry in
             let checking = center.monitors.filter { $0.connection == .checking }
             let saved = center.records
+            let peers = center.offlinePeers
+            let peerHeight = peers.isEmpty ? CGFloat.zero : min(height(peers.count), max(60, geometry.size.height * 0.19))
             // The headings stay visible even with a large lab of phones.
             // Leave at least one full row in each list at the minimum height.
             let hasSaved = !saved.isEmpty
-            let rowSpace = max(195, geometry.size.height - 48 - (hasSaved ? 3 : 2) * 26
-                               - (hasSaved ? 2 : 1) * 33)
+            let compact = !peers.isEmpty && geometry.size.height < 600
+            let spacing: CGFloat = compact ? 10 : 16
+            let inset: CGFloat = compact ? 14 : 24
+            let sections: CGFloat = hasSaved ? 4 : 3
+            let headings = sections * 26 + (sections - 1) * (2 * spacing + 1)
+            let rowSpace = max(174, geometry.size.height - inset * 2 - headings - peerHeight)
             let savedHeight = hasSaved ? min(max(height(saved.count), contentHeights[.saved] ?? 0), rowSpace * 0.25) : 0
             let remaining = rowSpace - savedHeight
             let connectedHeight = height(center.connected.count + checking.count)
@@ -39,9 +46,11 @@ struct DeviceSidebar: View {
                 + (center.deviceMessage.isEmpty || center.selected == nil ? 0 : 38)
             let liveHeight = max(height(center.monitoring.count), contentHeights[.recording] ?? 0)
             let first = min(max(connectedHeight, contentHeights[.connected] ?? 0), remaining - min(liveHeight, remaining * 0.48))
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: spacing) {
                 group("已连接", center.connected, type: .connected, height: first,
                       empty: "暂无已连接设备", checking: checking)
+                Divider().padding(.horizontal, 8)
+                historySection(peers, height: peerHeight)
                 Divider().padding(.horizontal, 8)
                 group("监控中", center.monitoring, type: .recording,
                       height: min(liveHeight, remaining - first), empty: "暂无监控任务")
@@ -51,7 +60,7 @@ struct DeviceSidebar: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 24)
+            .padding(.vertical, inset)
         }
         .alert(center.notice?.title ?? "", isPresented: Binding(
             get: { center.notice != nil }, set: { if !$0 { center.notice = nil } }
@@ -59,6 +68,33 @@ struct DeviceSidebar: View {
             Button("知道了", role: .cancel) {}
         } message: { notice in
             Text(notice.message)
+        }
+    }
+
+    private func historySection(_ peers: [WirelessPeer], height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Text("历史设备").font(.system(size: 13, weight: .semibold))
+                Text("\(peers.count)").font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .padding(.horizontal, 6).frame(height: 17)
+                    .background(Color.primary.opacity(0.065), in: Capsule())
+                Spacer(minLength: 2)
+                Button("查看全部") { showHistory = true }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(accent)
+                    .popover(isPresented: $showHistory) { HistoryBrowser(center: center) }
+            }
+            .foregroundStyle(muted)
+            .padding(.horizontal, 9)
+            if !peers.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 5) {
+                        ForEach(Array(peers.prefix(5))) { peer in
+                            WirelessHistoryRow(center: center, peer: peer)
+                        }
+                    }
+                }
+                .frame(height: height)
+            }
         }
     }
 
@@ -73,7 +109,7 @@ struct DeviceSidebar: View {
                 Text(title).font(.system(size: 13, weight: .semibold))
                 Text("\(monitors.count)").font(.system(size: 11, weight: .semibold, design: .rounded))
                     .padding(.horizontal, 6).frame(height: 17)
-                    .background(Color.white.opacity(0.065), in: Capsule())
+                    .background(Color.primary.opacity(0.065), in: Capsule())
                 Spacer()
                 if type == .connected {
                     let owned = center.devices.filter { $0.platform == .android && $0.adbSessionID != nil }
@@ -98,7 +134,7 @@ struct DeviceSidebar: View {
                         rows(monitors, type: type)
                         if !checking.isEmpty {
                             Text("确认连接中 · \(checking.count)").font(.caption)
-                                .foregroundStyle(.orange).padding(.horizontal, 9).frame(height: 21)
+                                .foregroundStyle(warningColor).padding(.horizontal, 9).frame(height: 21)
                             rows(checking, type: type)
                         }
                         if type == .connected, !center.deviceMessage.isEmpty, center.selected != nil {
@@ -167,11 +203,9 @@ private struct DeviceRow: View {
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                     if monitor.connection == .checking {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(warningColor)
                             .help("正在确认设备连接，采集尚未停止")
-                    } else if monitor.running {
-                        Circle().fill(accent).frame(width: 6, height: 6)
-                    } else {
+                    } else if !monitor.running {
                         Text(monitor.recordedAt, style: .time).font(.caption2).foregroundStyle(muted)
                     }
                     Text(elapsedTimeText(monitor.recordingDuration))
@@ -179,13 +213,17 @@ private struct DeviceRow: View {
                         .foregroundStyle(monitor.running ? accent : muted)
                         .fixedSize()
                 }
-                Text(name)
-                    .font(.system(size: 11)).foregroundStyle(muted)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .bottom, spacing: 6) {
+                    Text(name)
+                        .font(.system(size: 11)).foregroundStyle(muted)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    statusLabel.fixedSize()
+                }
             }
             .padding(.horizontal, 11).padding(.vertical, 7).frame(minHeight: 58)
-            .background(selected ? accent.opacity(0.11) : Color.white.opacity(hovered ? 0.05 : 0),
+            .background(selected ? accent.opacity(0.11) : Color.primary.opacity(hovered ? 0.05 : 0),
                         in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? accent.opacity(0.29) : .clear))
             .contentShape(Rectangle())
@@ -194,6 +232,117 @@ private struct DeviceRow: View {
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help("\(monitor.recordedApp) · \(name) · \(monitor.recordedAt.formatted())")
+    }
+
+    private var statusLabel: some View {
+        let status = monitor.recordStatus
+        return HStack(spacing: 4) {
+            switch status {
+            case .exporting:
+                ProgressView().controlSize(.mini).tint(cpuColor)
+            case .exported:
+                Image(systemName: "checkmark")
+            case .pending, .modified, .capturing:
+                Circle().frame(width: 5, height: 5)
+            }
+            Text(status.rawValue)
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(statusColor(status))
+    }
+
+    private func statusColor(_ status: Monitor.RecordStatus) -> Color {
+        switch status {
+        case .capturing, .exported: return accent
+        case .exporting: return cpuColor
+        case .pending, .modified: return warningColor
+        }
+    }
+}
+
+private struct HistoryBrowser: View {
+    @ObservedObject var center: DeviceCenter
+    @ViewState private var query = ""
+    @ViewState private var visible = Set<String>()
+
+    var body: some View {
+        let peers = center.offlinePeers.filter { $0.matches(query.trimmingCharacters(in: .whitespaces)) }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("历史设备 · \(peers.count)").font(.headline)
+            TextField("搜索设备名称、平台或地址", text: $query)
+            ScrollView {
+                LazyVStack(spacing: 5) {
+                    if peers.isEmpty { Text("暂无匹配的离线设备").foregroundStyle(muted) }
+                    ForEach(peers) { peer in
+                        WirelessHistoryRow(center: center, peer: peer)
+                            .help(peer.platform == .iPhone ? peer.name : peer.address)
+                            .onAppear { visible.insert(peer.id) }
+                            .onDisappear { visible.remove(peer.id) }
+                    }
+                }
+            }
+            Divider()
+            Picker("空闲释放", selection: $center.idleMinutes) {
+                Text("不自动释放").tag(0)
+                ForEach([5, 10, 15, 30, 60], id: \.self) { Text("\($0) 分钟").tag($0) }
+            }
+            Text("仅释放本软件建立且已核实的无线连接。采集期间暂停释放和历史端口检测。")
+                .font(.caption).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16).frame(width: 360, height: 460)
+        .task(id: visible) {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            center.visibleHistory = visible
+            await center.checkHistory()
+        }
+        .onDisappear { center.visibleHistory.removeAll() }
+    }
+}
+
+private struct WirelessHistoryRow: View {
+    @ObservedObject var center: DeviceCenter
+    let peer: WirelessPeer
+    @ViewState private var confirming = false
+
+    var body: some View {
+        let status = center.availability[peer.id] ?? .unknown
+        VStack(alignment: .leading, spacing: 4) {
+            Text(peer.name)
+                .font(.system(size: 13, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 5) {
+                Text(peer.platform.rawValue).foregroundStyle(muted)
+                if status == .checking || status == .connecting {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(status.rawValue)
+                    .foregroundStyle(status == .reachable ? accent : muted)
+                    .help("仅表示上次检测的调试端口能否访问。暂不可达也可能是换网、休眠或未开启无线调试。")
+                Spacer(minLength: 0)
+                Button("重连") { Task { await center.reconnect(peer) } }
+                    .buttonStyle(.plain).foregroundStyle(accent)
+                    .padding(.horizontal, 7).frame(height: 23)
+                    .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                    .disabled(center.wirelessBusy || center.refreshing || status == .changed)
+                    .accessibilityLabel("重连\(peer.name)")
+                Button { confirming = true } label: {
+                    Image(systemName: "trash").frame(width: 20, height: 23)
+                }
+                .buttonStyle(.plain).foregroundStyle(muted)
+                .disabled(center.wirelessBusy)
+                .help("忘记设备").accessibilityLabel("忘记\(peer.name)")
+            }
+            .font(.system(size: 10, weight: .medium)).lineLimit(1)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+        .alert("忘记「\(peer.name)」？", isPresented: $confirming) {
+            Button("取消", role: .cancel) {}
+            Button("忘记设备", role: .destructive) { center.forget(peer) }
+        } message: {
+            Text("仅移除本机保存的无线连接信息，保留测试记录和系统配对。")
+        }
     }
 }
 
@@ -243,7 +392,7 @@ struct ConnectionGuide: View {
             .padding(.top, 44)
             if !center.deviceMessage.isEmpty {
                 Text(center.deviceMessage)
-                    .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                    .font(.callout).foregroundStyle(warningColor).textSelection(.enabled)
                     .multilineTextAlignment(.center).frame(maxWidth: 500)
                     .padding(.top, 18)
             }

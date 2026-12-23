@@ -13,4 +13,3 @@ install -m 755 "$CARGO_TARGET_DIR/release/xpin-ios" "$helper"
 cargo metadata --manifest-path ios/Cargo.toml --format-version 1 --filter-platform "$target" --offline --locked |
     xcrun swift -module-cache-path "$PWD/.build/module-cache" scripts/ios-notices.swift > "$app/Contents/Resources/iOS-NOTICE.txt"
 codesign --force --sign - "$helper"
-./scripts/check-ios.sh "$app"

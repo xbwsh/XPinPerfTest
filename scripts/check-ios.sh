@@ -17,5 +17,9 @@ home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 result=$(env -i HOME="$home" PATH=/usr/bin:/bin "$helper" check)
 version=$(printf '%s\n' "$result" | plutil -extract version raw -o - -)
-test -n "$version"
+expected=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+if [[ -z "$version" || "$version" != "$expected" ]]; then
+    echo "iPhone 组件版本 $version 与主程序 $expected 不一致，已停止构建" >&2
+    exit 1
+fi
 echo "iPhone native • $version"

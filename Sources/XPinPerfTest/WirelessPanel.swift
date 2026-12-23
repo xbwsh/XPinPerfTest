@@ -68,7 +68,7 @@ struct WirelessPanel: View {
                 Group {
                     if platform == .harmonyOS && !center.hasHDC {
                         Button(center.refreshing ? "正在检测…" : "重新检测 HDC") {
-                            Task { await center.refreshDevices(discoverWireless: false) }
+                            Task { await center.refreshDevices(includeDetached: false) }
                         }
                         .buttonStyle(MonitorButtonStyle())
                         .frame(maxWidth: .infinity, minHeight: 78)
@@ -84,7 +84,6 @@ struct WirelessPanel: View {
         // Match the Android pairing page, including while waiting or retrying.
         .frame(width: 412, height: 296, alignment: .topLeading)
         .background(panel.ignoresSafeArea())
-        .preferredColorScheme(.dark)
         .alert("重启 XPinPerfTest 的无线 ADB 服务？", isPresented: Binding(
             get: { restartConfirmation != nil }, set: { if !$0 { restartConfirmation = nil } }
         ), presenting: restartConfirmation) { retry in
@@ -167,7 +166,7 @@ struct WirelessPanel: View {
         HStack(spacing: 6) {
             Label("无线调试", systemImage: "wifi").font(.system(size: 13, weight: .semibold))
             Spacer()
-            Circle().fill(center.hasHDC ? accent : Color.orange).frame(width: 6, height: 6)
+            Circle().fill(center.hasHDC ? accent : warningColor).frame(width: 6, height: 6)
             Text(center.hasHDC ? "HDC 可用" : "HDC 不可用").font(.caption).foregroundStyle(muted)
         }
         .padding(.bottom, 10)
@@ -226,14 +225,14 @@ struct WirelessPanel: View {
     @ViewBuilder private var feedback: some View {
         let retry = platform == .android ? center.wirelessRetry : nil
         if platform == .harmonyOS && !center.hasHDC {
-            hint(HDC.missingToolMessage, color: .orange)
+            hint(HDC.missingToolMessage, color: warningColor)
         } else if (showStatus || retry != nil), center.wirelessPlatform == platform,
                   !center.wirelessMessage.isEmpty {
             HStack(spacing: 8) {
                 if center.wirelessBusy { ProgressView().controlSize(.small) }
                 let locked = retry != nil && center.monitoring.contains { $0.selectedPlatform == .android }
                 let message = center.wirelessMessage + (locked ? "\n请先停止 Android 采集，再重启无线 ADB 服务。" : "")
-                let color = center.wirelessBusy ? muted : center.wirelessSuccess ? accent : Color.orange
+                let color = center.wirelessBusy ? muted : center.wirelessSuccess ? accent : warningColor
                 ViewThatFits(in: .vertical) {
                     hint(message, color: color)
                     ScrollView { hint(message, color: color).padding(.trailing, 10) }

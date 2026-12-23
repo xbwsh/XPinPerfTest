@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+case "${1:-}" in
+    --dev) channel=development ;;
+    "") channel=release ;;
+    *) echo "用法：$0 [--dev]" >&2; exit 1 ;;
+esac
 ./scripts/build-app-catalog.sh
 mkdir -p dist
 work=$(mktemp -d "$PWD/dist/.xpin-build.XXXXXXXX")
@@ -23,6 +28,7 @@ install -m 644 .build/catalog.zip "$app/Contents/Resources/catalog.zip"
 ./scripts/build-ios.sh "$app"
 install -m 644 Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 install -m 644 Resources/SidebarIcon.png "$app/Contents/Resources/SidebarIcon.png"
+install -m 644 Resources/AppIcon-Dark.png "$app/Contents/Resources/AppIcon-Dark.png"
 install -m 644 LICENSE "$app/Contents/Resources/LICENSE.txt"
 
 # Bundle adb so the app works on Macs without Android Platform Tools installed.
@@ -66,8 +72,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>XPinPerfTest</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.4</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>0.0.5</string>
+    <key>CFBundleVersion</key><string>5</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
@@ -82,6 +88,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+/usr/bin/plutil -insert XPinBuildChannel -string "$channel" "$app/Contents/Info.plist"
+./scripts/check-ios.sh "$app"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 if [ -d "$dest" ]; then mv "$dest" "$work/previous.app"; fi

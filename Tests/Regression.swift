@@ -17,8 +17,23 @@ struct Regression {
             let work = URL(fileURLWithPath: CommandLine.arguments[1])
             let mock = ADB(executable: work.appendingPathComponent("adb"))
             let ios = IOSBridge(executable: work.appendingPathComponent("bridge"))
+            if CommandLine.arguments.contains("--interrupt-store") {
+                let center = DeviceCenter(adb: nil, ios: ios, catalog: nil)
+                center.enableRecovery(at: work.appendingPathComponent("interrupted"))
+                center.reconcile(.init(devices: [TestDevice(id:"phone", state:"device", model:"Phone", transport:"USB", platform:.iPhone)]))
+                let live = center.connected[0]
+                live.package = "com.example.my-game"
+                center.start(live)
+                for _ in 0..<80 where live.history.count < 2 { try await Task.sleep(for: .milliseconds(50)) }
+                try require(live.history.count == 2 && center.canKeepRecords(), "checkpoint missing")
+                _exit(73) // Skip all normal app cleanup.
+            }
             try readings()
             try correctedPower()
+            try reviewRegressions(mock)
+            try await poolChecks()
+            try await historyLinks(work)
+            try await recovery(ios, work)
             try intervalStatistics()
             try updateCleanup(work)
             print("PASS: historical power correction, frame coverage, independent selection Low and update cleanup")
@@ -158,6 +173,315 @@ struct Regression {
             data.setDualCell(false)
             try require(data.visible.first?.power.value == 0.004, "unit correction lost after toggle")
         }
+    }
+
+    static func reviewRegressions(_ adb: ADB) throws {
+        try require(UpdateService.isNewer("0.0.5", than: "0.0.5-dev") &&
+                    !UpdateService.isNewer("0.0.5-dev", than: "0.0.5") &&
+                    !UpdateService.isNewer("0.0.4", than: "0.0.5-dev"), "dev channel ordering")
+        let usb = TestDevice(id: "A", state: "device", transport: "USB", hardwareSerial: "A", transportID: 1)
+        var wifi = TestDevice(id: "192.0.2.4:5555", state: "device", transport: "Wi-Fi",
+                              hardwareSerial: "A", transportID: 2)
+        let other = TestDevice(id: "B", state: "device", transport: "USB", hardwareSerial: "B", transportID: 3)
+        let center = DeviceCenter(adb: adb, ios: nil, catalog: nil)
+        center.reconcile(.init(devices: [usb,wifi,other]))
+        let m = center.connected[0]
+        m.package = "org.example.app"
+        center.start(m)
+        defer { center.stopAll() }
+        wifi.hardwareSerial = nil
+        center.reconcile(.init(devices: [usb,wifi,other]))
+        let same = center.connected[1]
+        try require(same.device.hardwareSerial == "A" && center.otherRecording(on: same) === m,
+                    "transient Android identity lost")
+        wifi.transportID = 4
+        center.reconcile(.init(devices: [usb,wifi,other]))
+        let unknown = center.connected.first { $0.device.isWireless }!
+        unknown.package = "org.example.app"
+        center.select(unknown)
+        center.start(unknown)
+        try require(unknown.device.hardwareSerial == nil && center.selected !== unknown &&
+                    center.monitoring.count == 1 && center.connectionLock(for: other) == nil,
+                    "unknown transport bypassed capture lock or blocked verified phone")
+        wifi.hardwareSerial = "B"
+        center.reconcile(.init(devices: [usb,wifi,other]))
+        try require(center.otherRecording(on: unknown) == nil, "verified different phone still locked")
+
+        let empty = Reading(detail: "")
+        for harmony in [false,true] {
+            var units = BatteryUnits()
+            var timeline = RecordingTimeline()
+            for (i,raw) in [-1000,-80000,-150000].enumerated() {
+                let power = harmony
+                    ? HarmonySampler.power("chargingStatus: 0\npluggedType: 0\nvoltage: 4000\nnowCurrent: \(raw)", units: &units)
+                    : Sampler.batteryReading("status: 3\nvoltage: 4000\nXPIN_CURRENT_NOW=\(raw)", units: &units)
+                timeline.append(Sample(id:i, seconds:Double(i), fps:empty, fpsRevision:i, cpu:empty, power:power,
+                                       frameIntervalsNS: i == 2 ? [] : Array(repeating:i == 0 ? 50_000_000 : 10_000_000,count:100)))
+                if i == 1 { timeline.apply(.delete(1...1)) }
+            }
+            timeline.apply(.undo)
+            let summary = RecordingSummary(samples: timeline.visible)
+            try require(timeline.visible.compactMap { $0.power.value } == [0.004,0.32,0.6] &&
+                        abs((summary.averagePower ?? 0) - 0.308) < 0.00001, "clipped current not restored")
+            try require(summary.lowFPS == 20 && timeline.selectionLow(timeline.visible[...]) == 20 &&
+                        timeline.selectionLow(timeline.visible.suffix(2)) == 100, "mixed segment low")
+        }
+        print("PASS: Android capture locks, raw power recovery, cross-segment Low, development channel")
+    }
+
+    actor ProbeMeter {
+        var count = 0, live = 0, peak = 0
+        func probe() async -> Bool {
+            count += 1
+            live += 1
+            peak = max(peak, live)
+            try? await Task.sleep(for: .milliseconds(2))
+            live -= 1
+            return false
+        }
+    }
+
+    static func poolChecks() async throws {
+        try require(try SharedADBCheck.version(Array("OKAY00040029".utf8)) == 41, "server protocol")
+        try require((try? SharedADBCheck.version(Array("FAIL00040029".utf8))) == nil, "invalid ADB response")
+        try SharedADBCheck.check(server: 41, client: 41)
+        do {
+            try SharedADBCheck.check(server: 40, client: 41)
+            throw Failed("incompatible shared server accepted")
+        } catch is CommandError {}
+        var retry = RetrySchedule()
+        for delay in [30.0, 60, 300, 300] {
+            let now = retry.next
+            retry.update(now: now, reachable: false)
+            try require(retry.next == now + delay, "retry delay")
+        }
+        let suite = "XPinPerfTest.test." + UUID().uuidString
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let peers = (1...220).compactMap { i in
+            WirelessPeer(TestDevice(id: "192.168.1.\(i):5555", state: "device", model: "Lab \(i)",
+                                    transport: "Wi-Fi", hardwareSerial: "test-\(i)"))
+        }
+        prefs.set(try JSONEncoder().encode(peers), forKey: "wirelessPeers.v1")
+        let center = DeviceCenter(adb: nil, ios: nil, catalog: nil)
+        center.loadHistory(prefs)
+        let meter = ProbeMeter()
+        center.linkProbe = { _ in await meter.probe() }
+        try require(center.offlinePeers.count == 220 && peers.filter { $0.matches("lab 219") }.count == 1, "pool search")
+        await center.checkHistory(now: 0)
+        await center.checkHistory(now: 29)
+        try require(await meter.count == 5, "recent probes or backoff")
+        await center.checkHistory(now: 30)
+        try require(await meter.count == 10, "missing retry")
+        center.visibleHistory = Set(peers.map(\.id))
+        await center.checkHistory(now: 31)
+        try require(await meter.count == 225, "visible probes")
+        try require(await meter.peak <= 4, "probe concurrency")
+        print("PASS: 220 device history, search, bounded probes and backoff")
+    }
+
+    static func historyLinks(_ work: URL) async throws {
+        let suite = "XPinPerfTest.test." + UUID().uuidString
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let dir = work.appendingPathComponent("history-links")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tool = dir.appendingPathComponent("adb")
+        let script = try String(contentsOf: work.appendingPathComponent("adb"), encoding: .utf8)
+        try script.replacingOccurrences(of: "192.0.2.3", with: "192.168.2.3").write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        func center() -> DeviceCenter {
+            let result = DeviceCenter(adb: ADB(executable: tool), ios: nil, catalog: nil)
+            result.loadHistory(prefs)
+            result.linkProbe = { _ in true }
+            return result
+        }
+        prefs.set(true, forKey: "autoReconnect")
+        let first = center()
+        let phone = TestDevice(id:"192.168.2.3:44444", state:"device", model:"Test", transport:"Wi-Fi", hardwareSerial:"serial9")
+        var unknown = phone
+        unknown.hardwareSerial = nil
+        let row = WirelessPeer(phone)!
+        try require(prefs.object(forKey: "autoReconnect") == nil && WirelessPeer(unknown) == nil, "unsafe defaults")
+        let mdns = "adb-serial91-a _adb-tls-connect._tcp 192.168.1.2:40500\nadb-serial9-b _adb-tls-connect._tcp 192.168.1.3:40501"
+        try require(row.endpoint(services: mdns) == "192.168.1.3:40501" &&
+                    !WirelessPeer.isLAN("8.8.8.8:5555") && !WirelessPeer.isLAN("127.0.0.1:5000"), "endpoint selection")
+        first.reconcile(.init(devices:[phone, phone]))
+        try require(first.remembered.count == 1 && first.offlinePeers.isEmpty, "duplicate online history")
+        let second = center()
+        await second.discoverAtLaunch()
+        let calls = dir.appendingPathComponent("calls")
+        let passive = try String(contentsOf: calls, encoding: .utf8)
+        try require(!passive.contains("connect ") && second.availability[row.id] == .reachable, "passive startup connected")
+        second.linkProbe = { _ in false }
+        await second.checkHistory(force: true)
+        try require(second.availability[row.id] == .unavailable, "offline status")
+        prefs.set(true, forKey: "autoReconnect")
+        let third = center()
+        await third.discoverAtLaunch()
+        try require(!third.devices.contains(where: { $0.id == phone.id }), "legacy preference reconnected")
+        await third.reconnect(row)
+        guard let wifi = third.devices.first(where: { $0.id == phone.id }) else { throw Failed("opt-in reconnect") }
+        try require(!third.running, "auto capture started")
+        let future = ProcessInfo.processInfo.systemUptime + 601
+        third.idleMinutes = 0
+        await third.releaseIdle(now: future)
+        try require(third.devices.contains(wifi), "disabled idle release")
+        third.idleMinutes = 10
+        await third.releaseIdle(now: future)
+        try require(!third.devices.contains(wifi), "owned idle link retained")
+        await third.beginShutdown().value
+        let fourth = center()
+        await fourth.discoverAtLaunch()
+        guard let paused = fourth.offlinePeers.first(where: { $0.id == row.id }), paused.paused else {
+            throw Failed("explicit disconnect did not persist")
+        }
+        await fourth.reconnect(paused)
+        try require(fourth.wirelessSuccess && fourth.devices.contains(where: { $0.id == phone.id }), "manual retry failed")
+        let actions = try String(contentsOf: calls, encoding: .utf8)
+        try require(!actions.contains("kill-server") && !actions.contains("tcpip") &&
+                    actions.split(separator:"\n").filter { $0.hasPrefix("connect ") }.count == 2, "disruptive reconnect")
+        await fourth.beginShutdown().value
+        let fifth = center()
+        unknown.hardwareSerial = "new-phone"
+        fifth.reconcile(.init(devices:[unknown]))
+        await fifth.checkHistory()
+        try require(fifth.availability[row.id] == .changed, "address reuse")
+        fifth.forget(row)
+        try require(!center().remembered.contains(where: { $0.id == row.id }), "forgotten peer restored")
+        let hdcURL = dir.appendingPathComponent("hdc")
+        let bridgeURL = dir.appendingPathComponent("bridge")
+        for to in [hdcURL, bridgeURL] {
+            try FileManager.default.copyItem(at: work.appendingPathComponent(to.lastPathComponent), to: to)
+        }
+        let harmony = DeviceCenter(adb: nil, ios: nil, hdc: HDC(executable: hdcURL), catalog: nil)
+        let key = "192.0.2.4:5555"
+        await harmony.connectHarmonyWireless(address: key)
+        guard let link = harmony.devices.first(where: { $0.isWireless }) else { throw Failed("HDC link") }
+        await harmony.disconnect(link)
+        guard let old = harmony.offlinePeers.first else { throw Failed("missing Harmony history") }
+        let replacement = dir.appendingPathComponent("replacement")
+        try Data().write(to: replacement)
+        await harmony.reconnect(old)
+        try require(!harmony.wirelessSuccess && !harmony.devices.contains(where: { $0.isWireless }),
+                    "reassigned HDC address accepted")
+        try FileManager.default.removeItem(at: replacement)
+        await harmony.reconnect(old)
+        let transcript = try String(contentsOf: dir.appendingPathComponent("hdc-calls"), encoding: .utf8)
+        try require(harmony.wirelessSuccess && !transcript.contains("tmode"), "HDC history restarted debug service")
+        await harmony.beginShutdown().value
+
+        let apple = DeviceCenter(adb: nil, ios: IOSBridge(executable: bridgeURL), catalog: nil)
+        try Data().write(to: dir.appendingPathComponent("apple-wifi"))
+        prefs.removePersistentDomain(forName: suite)
+        apple.linkProbe = { _ in false }
+        apple.loadHistory(prefs)
+        await apple.discoverAtLaunch()
+        guard let pairedPhone = apple.devices.first(where: { $0.id == "wifi:phone" }) else { throw Failed("iPhone discovery") }
+        await apple.disconnect(pairedPhone)
+        await apple.refreshDevices(userInitiated: false, includeDetached: false)
+        guard let detached = apple.offlinePeers.first(where: { $0.address == pairedPhone.id }) else { throw Failed("iPhone detach") }
+        let reopened = DeviceCenter(adb: nil, ios: IOSBridge(executable: bridgeURL), catalog: nil)
+        reopened.loadHistory(prefs)
+        reopened.linkProbe = { _ in false }
+        await reopened.discoverAtLaunch()
+        try require(!reopened.devices.contains(where: { $0.id == pairedPhone.id }), "detached iPhone returned on startup")
+        await apple.reconnect(detached)
+        try require(apple.wirelessSuccess && apple.selected?.device.id == pairedPhone.id && apple.offlinePeers.isEmpty,
+                    "iPhone rediscovery")
+        print("PASS: Harmony history identity, no tmode, iPhone detach and rediscovery")
+        print("PASS: passive discovery, pairing identity, reachability, opt-in, disconnect, retry and forget")
+    }
+
+    static func recovery(_ ios: IOSBridge, _ work: URL) async throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.arguments = [work.path, "--interrupt-store"]
+        try child.run()
+        child.waitUntilExit()
+        try require(child.terminationStatus == 73, "interrupted process did not checkpoint")
+        let interrupted = DeviceCenter(adb: nil, ios: nil, catalog: nil)
+        let directory = work.appendingPathComponent("interrupted")
+        interrupted.enableRecovery(at: directory)
+        guard let saved = interrupted.selected else { throw Failed("lost interrupted session") }
+        for _ in 0..<80 where saved.unloaded != nil { try await Task.sleep(for: .milliseconds(10)) }
+        try require(saved.history.count == 2 && !saved.running && saved.hasUnexportedChanges, "interrupted samples")
+        await interrupted.beginShutdown().value
+        let kept = try interrupted.store?.headers()
+        try require(kept?.count == 1, "keep on exit")
+        let reopened = DeviceCenter(adb: nil, ios: nil, catalog: nil)
+        reopened.enableRecovery(at: directory)
+        try require(reopened.unexported.count == 1 && reopened.canKeepRecords(), "missing saved record on restart")
+        await reopened.beginShutdown().value
+        let retained = try reopened.store?.headers()
+        try require(retained?.count == 1, "second exit lost unexported record")
+        print("PASS: interrupted process and repeated save on exit")
+        let folder = work.appendingPathComponent("records")
+        let center = DeviceCenter(adb: nil, ios: ios, catalog: nil)
+        center.enableRecovery(at: folder)
+        center.reconcile(.init(devices: [TestDevice(id:"phone", state:"device", model:"Phone", transport:"USB", platform:.iPhone)]))
+        let live = center.connected[0]
+        live.package = "com.example.my-game"
+        center.start(live)
+        for _ in 0..<80 where live.history.count < 2 { try await Task.sleep(for: .milliseconds(50)) }
+        try require(live.recordStatus == .capturing && center.records.isEmpty, "active record in history")
+        live.stop()
+        try require(live.history.count == 2 && center.records.first === live && live.recordStatus == .pending,
+                    "stopped record not visible immediately")
+        await live.export(to: work.appendingPathComponent("saved.xlsx"))
+        try require(live.recordStatus == .exported, "missing export badge")
+        live.dualCell = true
+        try require(live.recordStatus == .modified, "stale export after changing power")
+        live.selectedRange = 1...1
+        await live.deleteSelection()
+        live.package = "com.example.other"
+        try require(center.canKeepRecords(), "journal did not flush")
+        let archived = center.records[0]
+        for _ in 0..<40 where archived.unloaded == nil { try await Task.sleep(for: .milliseconds(10)) }
+        try require(archived.recordStatus == .modified && archived.unloaded != nil && archived.history.isEmpty && archived.sampleCount == 1,
+                    "inactive archive retained samples")
+        // Reopen independently without calling shutdown, as after an interrupted run.
+        let restored = DeviceCenter(adb: nil, ios: nil, catalog: nil)
+        restored.enableRecovery(at: folder)
+        guard let opened = restored.selected else { throw Failed("missing recovered sidebar record") }
+        for _ in 0..<80 where opened.unloaded != nil { try await Task.sleep(for: .milliseconds(10)) }
+        try require(opened.isArchived && opened.history.count == 1 && opened.canUndoDeletion &&
+                    opened.dualCell && opened.history.first?.power.value == 4.6 &&
+                    opened.recordedBundleID == "com.example.my-game" && restored.unexported.count == 1,
+                    "record recovery incomplete")
+        await opened.undoDeletion()
+        opened.dualCell = false
+        try require(opened.history.count == 2 && !opened.hasUnexportedChanges &&
+                    abs((opened.summaryLowFPS?.value ?? 0) - 48) < 0.001, "restored export or frame state")
+        try require(opened.recordStatus == .exported && restored.canKeepRecords(), "export state after undo")
+        await restored.beginShutdown().value
+        let history = DeviceCenter(adb: nil, ios: ios, catalog: nil)
+        history.enableRecovery(at: folder)
+        guard let previous = history.records.first else { throw Failed("exported record lost at exit") }
+        try require(previous.recordStatus == .exported, "export status lost at restart")
+        for _ in 0..<80 where previous.unloaded != nil { try await Task.sleep(for: .milliseconds(10)) }
+        previous.selectedRange = 1...1
+        await previous.deleteSelection()
+        try require(previous.recordStatus == .modified, "cut did not invalidate export")
+        await previous.undoDeletion()
+        try require(previous.recordStatus == .exported, "undo did not restore badge")
+        history.reset(previous)
+        let remaining = try history.store?.headers()
+        try require(remaining?.isEmpty == true, "removed archive resurrected")
+        history.reconcile(.init(devices: [live.device]))
+        let repeated = history.connected[0]
+        repeated.package = "com.example.my-game"
+        for _ in 0..<2 {
+            history.start(repeated)
+            for _ in 0..<80 where repeated.history.count < 2 { try await Task.sleep(for: .milliseconds(50)) }
+            repeated.stop()
+        }
+        let ids = Set(history.records.map(\.recordID))
+        try require(ids.count == 2 && history.canKeepRecords(), "same app rerun lost a record")
+        try history.store?.remove(repeated.recordID)
+        try require(!history.canKeepRecords(), "missing checkpoint should prevent exit")
+        print("PASS: status badges, exported history retained, repeat capture, missing checkpoint")
+        print("PASS: autosave, lazy archive, crash recovery, edits, export state, deletion")
     }
 
     static func selectionLabels() throws {
@@ -480,7 +804,8 @@ struct Regression {
         try require(session.visible.count == 1 && session.visible[0].seconds == 0, "first point after cutting all")
         session.apply(.undo)
         session.append(tick(9, segment: 1))
-        try require(session.visible.last?.lowFPS.value == nil, "new layer inherited old slow frames")
+        try require(session.visible.last?.lowFPS.value == session.selectionLow(session.visible[...]),
+                    "new segment lost retained intervals")
         try require(session.apply(.delete(0.2...0.3)) == 0, "empty edit")
         session.setDualCell(true)
         session.clear()
@@ -521,7 +846,7 @@ struct Regression {
     static func connections(_ adb: ADB, _ ios: IOSBridge, _ work: URL) async throws {
         let center = DeviceCenter(adb: adb, ios: ios, catalog: nil)
         defer { center.stopAll() }
-        await center.refreshDevices(discoverWireless: false)
+        await center.refreshDevices(includeDetached: false)
         try require(center.connected.count == 2 && !center.running, "two discovered devices")
         let android = center.connected[0], apple = center.connected[1]
         try require(android.device.hardwareSerial == "serial2", "initial identity")
@@ -633,7 +958,7 @@ struct Regression {
         try require(center.monitoring.count == 1 && android.running, "stop affected another session")
         let oldBundle = apple.recordedBundleID
         apple.package = " \(oldBundle) "
-        try require(center.records.isEmpty && apple.hasRecording, "same app archived")
+        try require(center.records.count == 1 && center.records.first === apple && apple.hasRecording, "stopped app missing or duplicated")
         apple.selectedRange = 0...0
         apple.package = "com.example.next"
         apple.package = "com.example.nextgame"
@@ -726,7 +1051,7 @@ struct Regression {
         try require(wifi.hasUnexportedChanges && wifi.history.count == 2, "iPhone detach lost samples")
         try require(usb.connection == .online, "iPhone Wi-Fi detach removed its USB")
         try require(other.running, "iPhone detach stopped another sampler \(other.sessionMessage)")
-        await center.refreshDevices(discoverWireless: false, userInitiated: false)
+        await center.refreshDevices(userInitiated: false, includeDetached: false)
         let args = try String(contentsOf: dir.appendingPathComponent("apple-args"), encoding: .utf8)
         try require(args.hasSuffix("--exclude wifi:phone") && args.contains("--known wifi:other") && center.connected.count == 2 &&
                     center.connected.contains(where: { $0 === usb }), "iPhone reappeared on background scan")
@@ -736,7 +1061,7 @@ struct Regression {
         try require(center.connected.count == 3 && center.records.first === wifi && wifi.history.count == 2 &&
                     center.connected.last?.hasRecording == false, "iPhone did not reconnect independently of its recording")
         await center.disconnect(usb.device)
-        await center.refreshDevices(discoverWireless: false, userInitiated: false)
+        await center.refreshDevices(userInitiated: false, includeDetached: false)
         try require(usb.connection == .offline && center.connected.count == 2 && center.connected.allSatisfy { $0.device.isWireless },
                     "iPhone USB detach interfered with Wi-Fi")
         print("PASS: iPhone per-transport detach, capture locks, history, background suppression and manual rediscovery")
@@ -755,7 +1080,7 @@ struct Regression {
             try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8).split(separator: "\n")
         }
         try flag("usb")
-        await center.refreshDevices(discoverWireless: false)
+        await center.refreshDevices(includeDetached: false)
         let usb = center.connected[0], other = center.connected[1]
         try require(usb.device.hardwareSerial == "serial9" && !usb.device.isWireless, "wrong USB fixture")
         await center.connectAndroidWireless(address: "192.0.2.7")
@@ -766,7 +1091,7 @@ struct Regression {
         let mdns = "target _adb-tls-connect._tcp 192.0.2.3:44444"
         try require(ADB.mdnsWirelessAddresses(mdns, excluding: ["target._adb-tls-connect._tcp"]).isEmpty,
                     "mDNS name reconnected a suppressed phone")
-        try require(try await adb.connectDiscoveredWireless().isEmpty, "passive discovery failed")
+        try require(try await adb.connectDiscoveredWireless(host: "192.0.2.99").isEmpty, "connected another host")
         await center.pairAndroidWireless(address: "192.0.2.3:40001", code: "123456")
         try require(center.wirelessRetry?.address == "192.0.2.3:44444",
                     "pairing retry did not use the discovered connection port")
@@ -825,7 +1150,7 @@ struct Regression {
         try require(!wifi.history.isEmpty, "no wireless sample after blocked actions")
         wifi.stop()
         try flag("extra-ports")
-        await center.refreshDevices(discoverWireless: false)
+        await center.refreshDevices(includeDetached: false)
         center.select(other)
         center.start(other)
         // A bystander at the same host stops returning its serial on recheck.
@@ -910,6 +1235,11 @@ struct Regression {
                 await center.connectAndroidWireless(address: address)
                 try require(center.wirelessSuccess && center.selected?.device.adbSessionID == nil,
                             "shared transport unexpectedly claimed")
+                guard let shared = center.selected else { throw Failed("missing shared device") }
+                await center.releaseIdle(now: ProcessInfo.processInfo.systemUptime + 1000)
+                try require(shared.connection == .online, "shared idle release")
+                await center.disconnect(shared.device)
+                try require(!center.connected.contains(where: { $0 === shared }), "shared local detach")
             case "pending":
                 try mark("delayed-connect")
                 pending = Task { await center.connectAndroidWireless(address: address) }
@@ -922,17 +1252,19 @@ struct Regression {
                 if mode == "discovered" {
                     try mark("target-present")
                     await center.refreshDevices()
-                } else {
-                    await center.connectAndroidWireless(address: address)
+                    try require(!center.devices.contains(where: { $0.adbSessionID != nil }), "automatic mDNS connection")
                 }
+                await center.connectAndroidWireless(address: address)
                 guard let privateLink = center.connected.first(where: { $0.device.adbSessionID != nil }) else {
                     throw Failed("new wireless connection not isolated")
                 }
                 center.select(privateLink)
                 privateLink.package = "org.test.app"
                 center.start(privateLink)
+                await center.releaseIdle(now: ProcessInfo.processInfo.systemUptime + 1000)
+                try require(privateLink.running && privateLink.connection == .online, "released active link")
                 try mark("shared-target")
-                await center.refreshDevices(discoverWireless: false)
+                await center.refreshDevices(includeDetached: false)
                 try require(center.monitoring.first === privateLink && center.connected.count == 2 &&
                             center.selected === privateLink, "parallel shared connection took over active handset")
             }

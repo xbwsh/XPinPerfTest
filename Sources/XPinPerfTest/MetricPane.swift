@@ -170,21 +170,21 @@ struct MetricPane: View {
     }
 
     private func lowFPSChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, title: "1% Low", symbol: "arrow.down.to.line", unit: "fps", color: Color(red: 0.75, green: 0.64, blue: 1),
+        MetricChart(height: height, title: "1% Low", symbol: "arrow.down.to.line", unit: "fps", color: lowColor,
                     samples: monitor.history, metric: \.lowFPS, reading: monitor.history.last?.lowFPS,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.frameAxis, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport, selectedLow: selectedLow)
     }
 
     private func powerChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, title: "整机功耗", symbol: "bolt.fill", unit: "W", color: Color(red: 0.98, green: 0.79, blue: 0.45),
+        MetricChart(height: height, title: "整机功耗", symbol: "bolt.fill", unit: "W", color: powerColor,
                     samples: monitor.history, metric: \.power, reading: monitor.history.last?.power,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.powerAxis, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport)
     }
 
     private func cpuChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, title: "CPU", symbol: "cpu", unit: "%", color: Color(red: 0.42, green: 0.68, blue: 1),
+        MetricChart(height: height, title: "CPU", symbol: "cpu", unit: "%", color: cpuColor,
                     samples: monitor.history, metric: \.cpu, reading: monitor.history.last?.cpu,
                     revision: monitor.sampleRevision, axis: .cpu, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport)
@@ -194,8 +194,6 @@ struct MetricPane: View {
         func text(_ value: Double?, format: String = "%.1f") -> String {
             value.map { String(format: format, $0) } ?? "—"
         }
-        let cpuColor = Color(red: 0.42, green: 0.68, blue: 1)
-        let powerColor = Color(red: 0.98, green: 0.79, blue: 0.45)
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 5) {
@@ -226,7 +224,7 @@ struct MetricPane: View {
             .lineLimit(1).minimumScaleFactor(0.75)
             .frame(width: 202, alignment: .leading)
             Rectangle()
-                .fill(Color.white.opacity(0.08))
+                .fill(hairline)
                 .frame(width: 1)
                 .frame(maxHeight: 72)
             GeometryReader { space in
@@ -236,7 +234,7 @@ struct MetricPane: View {
                     selectionStat("平均帧率", text(stats.fps.average), "fps", accent)
                     selectionStat("最低帧率", text(stats.fps.minimum), "fps", accent)
                     selectionStat("最高帧率", text(stats.fps.maximum), "fps", accent)
-                    selectionStat(window == nil ? "1% Low" : "区间 1% Low", text(window == nil ? monitor.history.cumulativeLow?.value : selectedLow), "fps", Color(red: 0.75, green: 0.64, blue: 1))
+                    selectionStat(window == nil ? "1% Low" : "区间 1% Low", text(window == nil ? monitor.history.cumulativeLow?.value : selectedLow), "fps", lowColor)
                         .help("框选后仅计算区间内的逐帧间隔，至少需要 100 个。未框选和 Excel 汇总使用最后统计段的累计结果。")
                     selectionStat("平均功耗", text(stats.power.average, format: "%.2f"), "W", powerColor)
                     selectionStat("平均 CPU", text(stats.cpu.average), "%", cpuColor)

@@ -102,7 +102,8 @@ enum UpdateService {
 
     static func appVersion() -> String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-        return version.isEmpty ? "dev" : version
+        guard !version.isEmpty else { return "dev" }
+        return Bundle.main.infoDictionary?["XPinBuildChannel"] as? String == "development" ? version + "-dev" : version
     }
 
     static func isNewer(_ candidate: String, than current: String) -> Bool {
@@ -117,6 +118,7 @@ enum UpdateService {
             let r = index < right.count ? right[index] : 0
             if l != r { return l > r ? 1 : -1 }
         }
+        if lhs.hasSuffix("-dev") != rhs.hasSuffix("-dev") { return lhs.hasSuffix("-dev") ? -1 : 1 }
         return 0
     }
 

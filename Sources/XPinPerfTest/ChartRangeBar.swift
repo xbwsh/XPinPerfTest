@@ -21,7 +21,7 @@ struct ChartRangeBar: View {
             let track = max(1, geometry.size.width)
             let thumb = ChartThumb(track: track, visible: range, duration: duration)
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.10)).frame(height: 5)
+                Capsule().fill(Color.primary.opacity(0.10)).frame(height: 5)
                 HStack(spacing: 0) {
                     grip
                     Spacer(minLength: 0)

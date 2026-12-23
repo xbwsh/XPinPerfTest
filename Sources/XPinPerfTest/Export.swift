@@ -1,6 +1,6 @@
 import Foundation
 
-struct RecordingMetadata: Sendable {
+struct RecordingMetadata: Sendable, Codable {
     var platform = ""
     var device = ""
     var deviceModel = ""

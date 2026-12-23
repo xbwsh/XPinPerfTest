@@ -43,7 +43,7 @@ struct ChartHover: View {
             }
             .stroke(plot.color.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
             if let value {
-                Circle().fill(.white)
+                Circle().fill(panel)
                     .overlay(Circle().stroke(plot.color, lineWidth: 2))
                     .frame(width: 7, height: 7)
                     .position(x: x, y: plot.axis.plotY(value, height: size.height))
@@ -51,7 +51,7 @@ struct ChartHover: View {
             tooltip(time: sample.seconds, value: value)
                 .frame(width: width, height: height)
                 .background(canvas.opacity(0.97), in: RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(.white.opacity(0.16)))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(.primary.opacity(0.16)))
                 .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
                 .offset(x: left, y: top)
         }
@@ -75,7 +75,7 @@ struct ChartHover: View {
             }
             .font(.system(size: 12, weight: .medium))
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(.primary)
         .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
         .padding(.horizontal, 9)
     }

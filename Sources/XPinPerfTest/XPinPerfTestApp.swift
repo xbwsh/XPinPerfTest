@@ -11,7 +11,6 @@ struct XPinPerfTestApp: App {
             Dashboard(center: lifecycle.center, requestInstall: lifecycle.requestInstall)
                 .background(DashboardCloseHandler())
                 .frame(minWidth: 980, minHeight: 700)
-                .preferredColorScheme(.dark)
         }
         .defaultSize(width: 1180, height: 828)
         .windowStyle(.hiddenTitleBar)
@@ -26,15 +25,11 @@ struct XPinPerfTestApp: App {
     }
 }
 
-let canvas = Color(red: 0.054, green: 0.067, blue: 0.086)
-let panel = Color(red: 0.092, green: 0.113, blue: 0.14)
-let sidebar = Color(red: 0.074, green: 0.092, blue: 0.115)
-let accent = Color(red: 0.32, green: 0.87, blue: 0.75)
-let muted = Color(red: 0.62, green: 0.68, blue: 0.74)
-let hairline = Color.white.opacity(0.085)
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 struct Dashboard: View {
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage("appAppearance") private var appearance = AppAppearance.system
     @ObservedObject var center: DeviceCenter
     var automaticTasks = true
     var requestInstall: ((PreparedUpdate) -> Void)?
@@ -52,8 +47,7 @@ struct Dashboard: View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 9) {
-                    Image(nsImage: appIconImage)
-                        .resizable().interpolation(.high).frame(width: 44, height: 44)
+                    appIcon.frame(width: 44, height: 44).accessibilityHidden(true)
                     Text("XPinPerfTest")
                         .font(.system(size: 23, weight: .bold, design: .rounded))
                         .lineLimit(1).minimumScaleFactor(0.86)
@@ -84,6 +78,22 @@ struct Dashboard: View {
                 HStack(spacing: 8) {
                     Text("v\(appVersion)").font(.caption.monospacedDigit())
                         .foregroundStyle(muted).textSelection(.enabled)
+                    Menu {
+                        Picker("外观", selection: $appearance) {
+                            ForEach(AppAppearance.allCases) { mode in
+                                Label(mode.title, systemImage: mode.symbol).tag(mode)
+                            }
+                        }.pickerStyle(.inline)
+                    } label: {
+                        Image(systemName: appearance.symbol).frame(width: 20, height: 24)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .foregroundStyle(muted)
+                    .help("外观 · \(appearance.title)")
+                    .accessibilityLabel("外观")
+                    .accessibilityValue(appearance.title)
                     Spacer(minLength: 2)
                     Button {
                         Task { await handleUpdateButton() }
@@ -141,13 +151,24 @@ struct Dashboard: View {
             .background(sidebar)
             Rectangle().fill(hairline).frame(width: 1)
             if let monitor = center.selected {
-                SessionPane(center: center, monitor: monitor)
-                    .id(monitor.id)
+                if monitor.unloaded != nil {
+                    ProgressView("正在载入测试记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    SessionPane(center: center, monitor: monitor)
+                        .id(monitor.id)
+                }
             } else {
                 ConnectionGuide(center: center, search: search)
             }
         }
         .background(canvas.ignoresSafeArea())
+        .onAppear {
+            appearance.apply()
+            AppArtwork.updateDock(scheme)
+        }
+        .onChange(of: appearance) { $0.apply() }
+        .onChange(of: scheme) { AppArtwork.updateDock($0) }
+        .task { if automaticTasks { await center.discoverAtLaunch() } }
         .task(id: center.hasSearched ? center.running : nil) {
             if automaticTasks { await center.watchDevices() }
         }
@@ -202,16 +223,18 @@ struct Dashboard: View {
     }
 
     private func search() {
-        Task { await center.refreshDevices() }
+        Task { await center.refreshDevices(includeDetached: true) }
     }
 
-    private var appIconImage: NSImage {
-        // The Dock applies its own mask. The sidebar needs its rounded artwork.
-        if let url = Bundle.main.url(forResource: "SidebarIcon", withExtension: "png"),
-           let image = NSImage(contentsOf: url) {
-            return image
+    @ViewBuilder private var appIcon: some View {
+        if scheme == .dark, let image = AppArtwork.dark {
+            Image(nsImage: image).resizable().interpolation(.high)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(hairline))
+                .frame(width: 36, height: 36)
+        } else if let image = AppArtwork.light {
+            Image(nsImage: image).resizable().interpolation(.high)
         }
-        return NSApp.applicationIconImage
     }
 
     private var appVersion: String { UpdateService.appVersion() }
@@ -251,7 +274,7 @@ struct Dashboard: View {
                 Image(systemName: release != nil
                       ? "arrow.down.circle.fill"
                       : (bothFailed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
-                    .foregroundStyle(release != nil ? accent : (bothFailed ? Color.orange : Color.secondary))
+                    .foregroundStyle(release != nil ? accent : (bothFailed ? warningColor : Color.secondary))
                 Text(title).font(.headline)
                 Spacer()
                 Text("当前 v\(appVersion)").font(.caption).foregroundStyle(.secondary)
@@ -332,7 +355,7 @@ struct Dashboard: View {
             }
         } else {
             icon = "exclamationmark.triangle.fill"
-            color = .orange
+            color = warningColor
             state = result?.error ?? "检测失败"
         }
         return HStack(spacing: 8) {
@@ -347,7 +370,7 @@ struct Dashboard: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func handleUpdateButton() async {
@@ -496,7 +519,7 @@ struct ApplicationIcon: View {
             } else {
                 let name = app.name == app.id || app.name.isEmpty
                     ? String(app.id.split(separator: ".").last ?? "") : app.name
-                let palette = [accent, Color.cyan, Color.orange, Color.purple, Color.blue]
+                let palette = [accent, cpuColor, warningColor, lowColor, powerColor]
                 let tint = palette[app.id.utf8.reduce(0) { $0 + Int($1) } % palette.count]
                 Text(name.isEmpty ? "·" : String(name.prefix(1)).uppercased())
                     .font(.system(size: size * 0.47, weight: .semibold, design: .rounded))

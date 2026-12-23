@@ -88,7 +88,7 @@ final class Monitor: ObservableObject, Identifiable {
             if hasRecording, newValue.trimmingCharacters(in: .whitespacesAndNewlines) != recordedBundleID {
                 guard let onArchive else { return }
                 onArchive(archivedRecording())
-                resetRecording()
+                clearRecording()
                 recordingMetadata = RecordingMetadata()
             }
             invalidateForeground()
@@ -98,6 +98,72 @@ final class Monitor: ObservableObject, Identifiable {
     }
     @Published private(set) var packages: [InstalledApp] = []
     private var timeline = RecordingTimeline()
+    var store: RecordingStore?
+    private(set) var recordID = UUID()
+    private(set) var unloaded: RecordingHeader?
+    private var saveGeneration = 0
+    var onSaveFailure: ((String) -> Void)?
+    var shouldUnload: ((Monitor) -> Bool)?
+    var sampleCount: Int { unloaded?.count ?? history.count }
+
+    static func restored(_ header: RecordingHeader) -> Monitor {
+        let meta = header.metadata
+        let device = TestDevice(id: header.id.uuidString, state: "offline", model: meta.device,
+                                transport: header.transport, platform: header.platform,
+                                modelCode: meta.deviceModel, osVersion: meta.osVersion)
+        let record = Monitor(device: device, adb: nil, ios: nil, catalog: nil)
+        record.isArchived = true
+        record.connection = .offline
+        record.recordID = header.id
+        record.recordingMetadata = meta
+        record.draftPackage = meta.bundleID
+        record.lastExport = header.exported
+        record.unloaded = header
+        return record
+    }
+
+    func loadRecording() async throws {
+        guard let unloaded, let store else { return }
+        let result = try await store.load(unloaded)
+        guard self.unloaded?.id == unloaded.id else { return }
+        objectWillChange.send()
+        timeline = result
+        self.unloaded = nil
+        sampleRevision &+= 1
+    }
+
+    func matchesCheckpoint(_ saved: RecordingHeader) -> Bool {
+        saved.exported == lastExport && saved.state == (unloaded?.state ?? timeline.exportState) && saved.edits == (unloaded?.edits ?? timeline.edits)
+    }
+
+    func checkpoint() {
+        guard let store, unloaded == nil, timeline.hasRecording else { return }
+        let header = RecordingHeader(id: recordID, metadata: recordingMetadata,
+                                     platform: selectedPlatform, transport: device.transport,
+                                     date: recordedAt, duration: recordingDuration, state: timeline.exportState,
+                                     edits: timeline.edits, exported: lastExport)
+        saveGeneration &+= 1
+        let generation = saveGeneration
+        store.save(header, samples: timeline.originals) { [weak self] error in
+            guard let self, self.recordID == header.id, self.saveGeneration == generation else { return }
+            if let error { self.onSaveFailure?(error); return }
+            guard self.connection == .offline, !self.editing, !self.exporting,
+                  self.shouldUnload?(self) == true else { return }
+            self.unloaded = header
+            self.timeline.clear()
+        }
+    }
+
+    private func retireRecording() -> Bool {
+        if let store, hasRecording {
+            do { try store.remove(recordID) }
+            catch { onSaveFailure?(error.localizedDescription); return false }
+        }
+        unloaded = nil
+        recordID = UUID()
+        return true
+    }
+
     private var lastExport: RecordingTimeline.ExportState?
     @Published private(set) var editing = false
     var history: [Sample] { timeline.visible }
@@ -108,8 +174,23 @@ final class Monitor: ObservableObject, Identifiable {
         }
         return await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
     }
-    var hasRecording: Bool { timeline.hasRecording }
-    var hasUnexportedChanges: Bool { hasRecording && lastExport != timeline.exportState }
+    var hasRecording: Bool { unloaded != nil || timeline.hasRecording }
+    var hasUnexportedChanges: Bool { hasRecording && lastExport != (unloaded?.state ?? timeline.exportState) }
+    enum RecordStatus: String {
+        case capturing = "采集中"
+        case exporting = "导出中"
+        case pending = "未导出"
+        case exported = "已导出"
+        case modified = "待重新导出"
+    }
+
+    var recordStatus: RecordStatus {
+        if exporting { return .exporting }
+        if running { return .capturing }
+        if lastExport == nil { return .pending }
+        return hasUnexportedChanges ? .modified : .exported
+    }
+
     var canUndoDeletion: Bool { timeline.canUndo }
     var removedCount: Int { timeline.removedCount }
     var dualCell: Bool {
@@ -118,6 +199,7 @@ final class Monitor: ObservableObject, Identifiable {
             guard !editing, !exporting, newValue != dualCell else { return }
             objectWillChange.send()
             timeline.setDualCell(newValue)
+            checkpoint()
             sampleRevision &+= 1
             exportMessage = ""
         }
@@ -193,6 +275,7 @@ final class Monitor: ObservableObject, Identifiable {
 
     func disconnect() {
         connection = .offline
+        packages = packages.filter { $0.id == recordedBundleID }
         invalidateForeground()
         iosPackageTask?.cancel()
         iosPackageTask = nil
@@ -202,18 +285,19 @@ final class Monitor: ObservableObject, Identifiable {
             stop()
             sessionMessage = "设备已断开，采集已停止。"
         }
+        checkpoint()
     }
 
-    var recordedAt: Date { history.first?.capturedAt ?? recordingMetadata.startedAt }
+    var recordedAt: Date { unloaded?.date ?? history.first?.capturedAt ?? recordingMetadata.startedAt }
     var recordedApp: String { recordingMetadata.application }
     var recordedBundleID: String { recordingMetadata.bundleID }
     var activeApp: InstalledApp? { packages.first { $0.id == targetPackage } }
 
     var targetPackage: String { package.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var recordingDuration: Double { history.recordingDuration }
+    var recordingDuration: Double { unloaded?.duration ?? history.recordingDuration }
     /// Whole-recording global 1% Low, matching PerfDog's summary value (J9):
     /// the last sample's cumulative 1% Low over all frame intervals collected
-    /// since the start (or the last reset/layer change).
+    /// across retained segments, excluding gaps between sources.
     var summaryLowFPS: Reading? { history.cumulativeLow }
     var canReset: Bool { !editing && !exporting && (running || hasRecording) }
     var exportRecording: SampleRecording {
@@ -284,10 +368,8 @@ final class Monitor: ObservableObject, Identifiable {
         guard let target else { return }
         // Give typed package names a short debounce before querying SurfaceFlinger.
         try? await Task.sleep(for: .milliseconds(250))
-        while !Task.isCancelled, layerTarget == target {
-            await refreshLayers(for: target, userInitiated: false)
-            try? await Task.sleep(for: .seconds(3))
-        }
+        guard !Task.isCancelled, layerTarget == target else { return }
+        await refreshLayers(for: target, userInitiated: false)
     }
 
     func refreshLayers(for target: LayerTarget?, userInitiated: Bool = true) async {
@@ -448,6 +530,10 @@ final class Monitor: ObservableObject, Identifiable {
         guard canStart, !running else { return }
         invalidateForeground()
         sessionMessage = ""
+        if hasRecording {
+            guard let onArchive else { return }
+            onArchive(archivedRecording())
+        }
         beginRecording()
         switch selectedPlatform {
         case .android:
@@ -588,6 +674,7 @@ final class Monitor: ObservableObject, Identifiable {
         raw.capturedAt = sampledAt
         objectWillChange.send()
         timeline.append(raw)
+        checkpoint()
         sampleRevision &+= 1
     }
 
@@ -613,6 +700,7 @@ final class Monitor: ObservableObject, Identifiable {
         }.value
         updated.catchUp(with: timeline)
         timeline = updated
+        checkpoint()
         sampleRevision &+= 1
         chartInteraction.reset()
         exportMessage = ""
@@ -628,6 +716,8 @@ final class Monitor: ObservableObject, Identifiable {
         record.packages = packages.filter { $0.id == recordedBundleID }
         record.recordingMetadata = recordingMetadata
         record.timeline = timeline
+        record.recordID = recordID
+        recordID = UUID()
         record.sampleRevision = sampleRevision
         record.lastExport = lastExport
         record.exportMessage = exportMessage
@@ -638,7 +728,11 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     func resetRecording() {
-        guard canReset else { return }
+        guard canReset, retireRecording() else { return }
+        clearRecording()
+    }
+
+    private func clearRecording() {
         resetGeneration += 1
         timeline.clear()
         lastExport = nil
@@ -676,6 +770,7 @@ final class Monitor: ObservableObject, Identifiable {
             }.value
             // Samples may have arrived while the workbook was being written.
             lastExport = state
+            checkpoint()
             exportMessage = "已导出 \(snapshot.samples.count) 条记录 · \(url.lastPathComponent)"
         } catch {
             exportMessage = "导出失败：\(error.localizedDescription)"

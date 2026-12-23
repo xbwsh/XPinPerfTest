@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
     let id: String
@@ -16,7 +17,7 @@ struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
 
     var isWireless: Bool { transport == "Wi-Fi" }
     var disconnectsLocally: Bool {
-        !isWireless || platform == .iPhone || (platform == .harmonyOS && hdcOwned != true)
+        !isWireless || platform == .iPhone || (platform == .android && adbSessionID == nil) || (platform == .harmonyOS && hdcOwned != true)
     }
 
     var systemLabel: String {
@@ -26,6 +27,14 @@ struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
             return platform.rawValue + system.dropFirst("HarmonyOS".count)
         }
         return system
+    }
+
+    // A missing Wi-Fi serial cannot establish that two transports are different phones.
+    // Use this conservative check for locks only, never to select a connection.
+    func conflictsWithCapture(on other: TestDevice) -> Bool {
+        if samePhone(as: other) { return true }
+        guard platform == .android, other.platform == .android else { return false }
+        return (isWireless && hardwareSerial == nil) || (other.isWireless && other.hardwareSerial == nil)
     }
 
     func samePhone(as other: TestDevice) -> Bool {
@@ -96,7 +105,9 @@ struct ADB: Sendable {
     private var sessionID: UUID?
     private var pinnedTransport: Int?
 
-    init(executable: URL) {
+    private let sharedCheck: SharedADBCheck?
+    init(executable: URL, checkSharedServer: Bool = false) {
+        sharedCheck = checkSharedServer ? SharedADBCheck() : nil
         self.executable = executable
         wireless = WirelessADBServer(executable: executable)
     }
@@ -180,7 +191,7 @@ struct ADB: Sendable {
             + ["\(home)/Library/Android/sdk/platform-tools/adb", "/opt/homebrew/bin/adb", "/usr/local/bin/adb"]
             + (environment["PATH"] ?? "").split(separator: ":").map { "\($0)/adb" }
         return paths.first(where: FileManager.default.isExecutableFile(atPath:))
-            .map { ADB(executable: URL(fileURLWithPath: $0)) }
+            .map { ADB(executable: URL(fileURLWithPath: $0), checkSharedServer: true) }
     }
 
     private func transports() async throws -> [TestDevice] {
@@ -199,28 +210,46 @@ struct ADB: Sendable {
         }
     }
 
-    func devices(verifyWireless: Bool = false, excludingUSB skipped: Set<String> = []) async throws -> [TestDevice] {
-        var result = try await scoped(to: nil).transports().filter { $0.isWireless || !skipped.contains($0.id) }
-        if let id = await wireless.runningID {
+    func privateDevices() async -> [TestDevice] {
+        guard let id = await wireless.runningID else { return [] }
+        return (try? await devices(onlySession: id)) ?? []
+    }
+
+    func devices(verifyWireless: Bool = false, excludingUSB skipped: Set<String> = [],
+                 onlySession: UUID? = nil, onlyAddress: String? = nil) async throws -> [TestDevice] {
+        var result: [TestDevice] = []
+        if onlySession == nil {
+            result = try await scoped(to: nil).transports().filter { !skipped.contains($0.id) }
+        }
+        if let id = await wireless.runningID, onlySession == nil || onlySession == id {
             result += try await scoped(to: id).transports().filter(\.isWireless)
         }
-        await identityCache.prune(to: Set(result.filter { $0.state == "device" }.map(IdentityCache.Key.init)))
-        await withTaskGroup(of: (Int, DeviceIdentity).self) { group in
-            for (index, device) in result.enumerated() where device.state == "device" {
-                group.addTask {
-                    if !(verifyWireless && device.isWireless), let cached = await identityCache.get(device) {
-                        return (index, cached)
+        if let onlyAddress {
+            result.removeAll { $0.id != onlyAddress }
+        } else if onlySession == nil {
+            await identityCache.prune(to: Set(result.filter { $0.state == "device" }.map(IdentityCache.Key.init)))
+        }
+        let indices = result.indices.filter { result[$0].state == "device" }
+        for start in stride(from: 0, to: indices.count, by: 4) {
+            try Task.checkCancellation()
+            await withTaskGroup(of: (Int, DeviceIdentity).self) { group in
+                for index in indices[start...].prefix(4) {
+                    let device = result[index]
+                    group.addTask {
+                        if !(verifyWireless && device.isWireless), let cached = await identityCache.get(device) {
+                            return (index, cached)
+                        }
+                        let identity = await pinned(to: device).lookupIdentity(device: device.id)
+                        await identityCache.store(identity, for: device)
+                        return (index, identity)
                     }
-                    let identity = await pinned(to: device).lookupIdentity(device: device.id)
-                    await identityCache.store(identity, for: device)
-                    return (index, identity)
                 }
-            }
-            for await (index, identity) in group {
-                if let name = identity.name { result[index].model = name }
-                result[index].hardwareSerial = identity.serial
-                result[index].modelCode = identity.modelCode
-                result[index].osVersion = identity.osVersion
+                for await (index, identity) in group {
+                    if let name = identity.name { result[index].model = name }
+                    result[index].hardwareSerial = identity.serial
+                    result[index].modelCode = identity.modelCode
+                    result[index].osVersion = identity.osVersion
+                }
             }
         }
         try Task.checkCancellation()
@@ -403,6 +432,34 @@ struct ADB: Sendable {
         }
     }
 
+    func advertisedServices() async -> String {
+        (try? await run(["mdns", "services"], timeout: 3)) ?? ""
+    }
+
+    func reconnect(address: String, serial: String) async throws {
+        let before = try await devices(verifyWireless: true, onlyAddress: address)
+        if before.contains(where: { $0.isWireless && $0.state == "device" && $0.hardwareSerial == serial }) { return }
+        guard !before.contains(where: { $0.id == address && $0.state != "offline" }) else {
+            throw CommandError.failed("无线地址已占用，无法确认原设备。")
+        }
+        _ = try await connect(address: address)
+        let after = try await devices(verifyWireless: true, onlyAddress: address)
+        guard let link = after.first(where: { $0.id == address && $0.state == "device" }) else {
+            throw CommandError.failed("尚未确认无线连接，请检查手机的调试授权。")
+        }
+        guard link.hardwareSerial == serial else {
+            // Never remove a shared transport or other ports of a different phone.
+            if let session = link.adbSessionID, let transport = link.transportID {
+                let client = scoped(to: session)
+                if let list = try? await client.transports(),
+                   list.contains(where: { $0.id == address && $0.transportID == transport }) {
+                    _ = try? await client.run(["disconnect", address], timeout: 3)
+                }
+            }
+            throw CommandError.failed("无线地址对应的设备身份不符或无法确认，请检查手机地址。")
+        }
+    }
+
     func restartWirelessServer() async throws {
         await wireless.stop()
         _ = try await wireless.start()
@@ -436,7 +493,7 @@ struct ADB: Sendable {
         return excluding.contains(host) || excluding.contains { $0.hasPrefix(host + ":") }
     }
 
-    func connectDiscoveredWireless(retries: Int = 1, excluding: Set<String> = [], host: String? = nil) async throws -> [String] {
+    func connectDiscoveredWireless(retries: Int = 1, excluding: Set<String> = [], host: String) async throws -> [String] {
         var unreachable: Unreachable?
         for attempt in 0..<max(1, retries) {
             if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
@@ -445,10 +502,11 @@ struct ADB: Sendable {
             let shared = existing.filter { $0.isWireless && $0.state == "device" }.map(\.id)
             var batch: [String] = []
             for address in Self.mdnsWirelessAddresses(output, excluding: excluding.union(shared)) {
-                guard host == nil || host == Self.hostPart(address) else { continue }
+                guard host == Self.hostPart(address) else { continue }
                 do {
                     _ = try await connect(address: address)
                     batch.append(address)
+                    break
                 } catch let error as Unreachable {
                     unreachable = error
                 } catch {
@@ -458,7 +516,7 @@ struct ADB: Sendable {
             if !batch.isEmpty { return batch }
         }
         // Offer recovery only for a phone the user explicitly paired.
-        if host != nil, let unreachable { throw unreachable }
+        if let unreachable { throw unreachable }
         return []
     }
 
@@ -477,7 +535,8 @@ struct ADB: Sendable {
         }
         // Recheck the actual transport before disconnecting. A confirmation can
         // stay open while the device at this address is replaced.
-        let list = try await devices(verifyWireless: true)
+        // Only recheck the private session. A shared server can contain hundreds of other phones.
+        let list = try await devices(verifyWireless: true, onlySession: device.adbSessionID)
         guard let current = list.first(where: { $0.id == device.id && $0.adbSessionID == device.adbSessionID &&
                                                 $0.state == "device" && $0.isWireless }),
               current.transportID == device.transportID,
@@ -485,6 +544,9 @@ struct ADB: Sendable {
             throw CommandError.failed("设备连接已变化，请重新查找后再试。")
         }
         // Disconnect extra ports only when the phone's serial confirms them.
+        guard current.adbSessionID != nil else {
+            throw CommandError.failed("共享 ADB 连接仅允许在本软件内移除。")
+        }
         // A shared IP alone isn't enough to disconnect an unrelated transport.
         let targets = list.filter {
             $0.adbSessionID == current.adbSessionID && $0.state == "device" && $0.isWireless &&
@@ -618,6 +680,79 @@ struct ADB: Sendable {
         if let sessionID {
             return try await wireless.run(on: sessionID, arguments, timeout: timeout, input: input)
         }
-        return try await Subprocess.run(executable, arguments, timeout: timeout, input: input)
+        try await sharedCheck?.validate(executable)
+        // If our client has to launch a server, do not request paired Wi-Fi connections.
+        var environment = ProcessInfo.processInfo.environment
+        environment["ADB_MDNS_AUTO_CONNECT"] = "0"
+        return try await Subprocess.run(executable, arguments, timeout: timeout, input: input, environment: environment)
+    }
+}
+
+/// Query the shared server without invoking an ADB client that could restart it.
+/// Only the independently managed private server bypasses this check.
+actor SharedADBCheck {
+    private var clientVersion: Int?
+    static let incompatible = CommandError.failed("共享 ADB 版本不兼容或无法核实，已跳过访问以保护其他工具的连接。请使用与现有服务兼容的 ADB。")
+
+    static func version(_ reply: [UInt8]) throws -> Int {
+        guard reply.count == 12, reply.starts(with: "OKAY0004".utf8),
+              let value = Int(String(decoding: reply.suffix(4), as: UTF8.self), radix: 16),
+              value > 0 else { throw incompatible }
+        return value
+    }
+
+    func validate(_ executable: URL) async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["ADB_SERVER_SOCKET"] == nil,
+              ["localhost", "127.0.0.1"].contains(env["ANDROID_ADB_SERVER_ADDRESS"] ?? "127.0.0.1"),
+              let port = UInt16(env["ANDROID_ADB_SERVER_PORT"] ?? "5037"), port > 0 else {
+            throw Self.incompatible
+        }
+        if clientVersion == nil {
+            let output = try await Subprocess.run(executable, ["version"], timeout: 2)
+            guard let first = output.split(separator: "\n").first, first.hasPrefix("Android Debug Bridge version "),
+                  let number = first.split(separator: ".").last, let value = Int(number) else {
+                throw Self.incompatible
+            }
+            clientVersion = value
+        }
+        // Keep blocking socket I/O off the main actor and the sampling executor.
+        let server = try await Task.detached(priority: .utility) { try Self.readVersion(port: port) }.value
+        try Self.check(server: server, client: clientVersion)
+    }
+
+    static func check(server: Int?, client: Int?) throws {
+        if let server, server != client { throw incompatible }
+    }
+
+    static func readVersion(port: UInt16) throws -> Int? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw incompatible }
+        defer { Darwin.close(fd) }
+        var limit = timeval(tv_sec: 0, tv_usec: 500000)
+        var one: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0
+        else { throw incompatible }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = port.bigEndian
+        let result = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if result != 0 {
+            if errno == ECONNREFUSED { return nil }
+            throw incompatible
+        }
+        let request = Array("000chost:version".utf8)
+        var response = [UInt8](repeating: 0, count: 12)
+        guard Darwin.send(fd, request, request.count, 0) == request.count,
+              Darwin.recv(fd, &response, 12, MSG_WAITALL) == 12 else { throw incompatible }
+        return try version(response)
     }
 }
