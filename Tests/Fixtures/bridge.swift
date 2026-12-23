@@ -37,7 +37,7 @@ case "sample":
         "gameIntervalsNS": Array(repeating: 20_833_333, count: 100), "gameSegment": 1, "deviceWatts": 2.3
     ])
     try emit([
-        "elapsed": 1, "sampledAt": 1_700_000_001, "cpu": 16, "gameFPSStatus": "等待游戏呈现帧",
+        "elapsed": 1, "sampledAt": 1_700_000_001, "cpu": 16, "gameFPSStatus": "等待应用呈现帧",
         "gameSegment": 1, "gameIntervalsNS": [Int]()
     ])
     while let line = readLine(), let number = Int(line.split(separator: " ")[1]) {

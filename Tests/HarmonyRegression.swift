@@ -276,7 +276,7 @@ extension Regression {
         await center.disconnectHarmonyWireless(wifi.device)
         try require(center.wirelessSuccess && wifi.connection == .offline && wifi.hasUnexportedChanges &&
                     usb.connection == .online && android.running && apple.connection == .online &&
-                    !center.isDisconnecting(wifi.device) && center.disconnected.contains(where: { $0 === wifi }),
+                    !center.isDisconnecting(wifi.device) && center.records.contains(where: { $0 === wifi }),
                     "manual HDC disconnect affected other links or lost data")
         try require(try androidScans() == previousScans, "Harmony disconnect triggered an unrelated ADB scan")
         let removals = try String(contentsOf: work.appendingPathComponent("hdc-calls"), encoding: .utf8)
@@ -398,7 +398,7 @@ extension Regression {
                     try mark("replacement")
                     try fm.removeItem(at: dir.appendingPathComponent("unidentified"))
                     await center.refreshDevices(discoverWireless: false)
-                    try require(!source.running && center.disconnected.first === source && source.hasUnexportedChanges &&
+                    try require(!source.running && center.records.first === source && source.hasUnexportedChanges &&
                                 center.connected.first?.device.hardwareSerial != original &&
                                 center.connected.first?.hasRecording == false, "another handset took over an HDC recording")
                 }

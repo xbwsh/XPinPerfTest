@@ -65,7 +65,9 @@ final class DeviceCenter: ObservableObject {
     var monitoring: [Monitor] { monitors.filter(\.running) }
     var running: Bool { monitors.contains(where: \.running) }
     var devices: [TestDevice] { connected.map(\.device) }
-    var disconnected: [Monitor] { monitors.filter { $0.connection == .offline && $0.hasRecording } }
+    var records: [Monitor] {
+        monitors.filter { $0.connection == .offline && $0.hasRecording }.sorted { $0.recordedAt > $1.recordedAt }
+    }
     var unexported: [Monitor] { monitors.filter(\.hasUnexportedChanges) }
     var writingRecords: Bool { monitors.contains { $0.exporting || $0.editing } }
 
@@ -185,7 +187,7 @@ final class DeviceCenter: ObservableObject {
         async let android = Self.androidScan(adb: adb, discover: discoverWireless, excluding: suppressedHosts,
                                             excludingUSB: skipped[.android] ?? [])
         // Keep per-session hints for a paired phone when usbmuxd drops its Wi-Fi row.
-        let known = monitors.filter { $0.device.platform == .iPhone }.map { $0.device.id }
+        let known = monitors.filter { !$0.isArchived && $0.device.platform == .iPhone }.map { $0.device.id }
         async let apple = Self.iosScan(ios, known: known, excluding: Array(skipped[.iPhone] ?? []))
         async let harmony = Self.harmonyScan(hdc, excluding: skipped[.harmonyOS] ?? [])
         let (a, i, h) = await (android, apple, harmony)
@@ -304,6 +306,7 @@ final class DeviceCenter: ObservableObject {
             }
             let monitor = Monitor(device: device, adb: adb, ios: ios, hdc: hdc, catalog: catalog)
             monitor.onStateChange = { [weak self] in self?.objectWillChange.send() }
+            monitor.onArchive = { [weak self] record in self?.monitors.append(record) }
             monitors.append(monitor)
             matched.insert(monitor.id)
         }
@@ -330,7 +333,7 @@ final class DeviceCenter: ObservableObject {
     private func prune() {
         monitors.removeAll { $0.connection == .offline && !$0.hasRecording && !$0.running }
         if selected == nil {
-            selection = monitoring.first?.id ?? connected.first?.id ?? disconnected.first?.id
+            selection = monitoring.first?.id ?? connected.first?.id ?? records.first?.id
         }
     }
 

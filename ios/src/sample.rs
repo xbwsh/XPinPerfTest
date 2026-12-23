@@ -310,7 +310,9 @@ impl Stream {
                     continue;
                 }
                 if received >= self.lookup_at {
-                    self.pid = timeout(Duration::from_secs(5), self.app.pid(dt)).await??;
+                    self.pid = crate::within(
+                        5, "查询 iPhone 应用进程", "请将目标应用保持在前台后重试", self.app.pid(dt),
+                    ).await?;
                     self.frames.select(self.pid);
                     self.lookup_at = Instant::now() + Duration::from_secs(2);
                 }
@@ -348,12 +350,11 @@ impl Stream {
 pub async fn run(target: &str, bundle: &str, batches: bool) -> Result<()> {
     let mut phone = crate::device::open(target).await?;
     let provider = phone.provider.clone();
-    let (mut stream, mut dt) = timeout(
-        Duration::from_secs(120),
+    let (mut stream, mut dt) = crate::within(
+        120, "准备 iPhone 采集环境", "请检查开发者模式及网络连接",
         Stream::setup(&provider, &mut phone, bundle, batches),
     )
-    .await
-    .context("iPhone 准备超时，请检查开发者模式及网络连接")??;
+    .await?;
     let (tx, rx) = watch::channel(Power::default());
     let (reset_tx, mut resets) = watch::channel(0);
     let (stop, mut closed) = tokio::sync::oneshot::channel();
@@ -379,8 +380,10 @@ pub async fn run(target: &str, bundle: &str, batches: bool) -> Result<()> {
         _=power::track(provider,tx)=>Ok(()),
         result=async{
             loop {
-                timeout(Duration::from_secs(12),stream.next_sample(&mut dt,&rx,&mut resets)).await
-                    .context("iPhone 响应超时，请检查 USB 或 Wi-Fi 连接与开发者模式")??;
+                crate::within(
+                    12, "等待 iPhone 采样数据", "请检查 USB 或 Wi-Fi 连接与开发者模式",
+                    stream.next_sample(&mut dt, &rx, &mut resets),
+                ).await?;
             }
         }=>result
     };

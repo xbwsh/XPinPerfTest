@@ -26,7 +26,7 @@ struct DeviceSidebar: View {
     var body: some View {
         GeometryReader { geometry in
             let checking = center.monitors.filter { $0.connection == .checking }
-            let saved = center.disconnected
+            let saved = center.records
             // The headings stay visible even with a large lab of phones.
             // Leave at least one full row in each list at the minimum height.
             let hasSaved = !saved.isEmpty
@@ -47,7 +47,7 @@ struct DeviceSidebar: View {
                       height: min(liveHeight, remaining - first), empty: "暂无监控任务")
                 if hasSaved {
                     Divider().padding(.horizontal, 8)
-                    group("已断开的记录", saved, type: .saved, height: savedHeight)
+                    group("测试记录", saved, type: .saved, height: max(savedHeight, rowSpace - first - liveHeight))
                 }
             }
             .padding(.horizontal, 10)

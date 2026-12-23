@@ -177,7 +177,7 @@ async fn on_lan(serial: &str) -> Result<Phone> {
 
 pub async fn open(target: &str) -> Result<Phone> {
     let wifi = target.strip_prefix("wifi:");
-    let found = timeout(Duration::from_secs(4), async {
+    let found = crate::within(4, "iPhone USB 连接", "请检查数据线并重试", async {
         let d = mux()
             .await?
             .into_iter()
@@ -187,16 +187,15 @@ pub async fn open(target: &str) -> Result<Phone> {
     })
     .await;
     match found {
-        Ok(Ok(phone)) => Ok(phone),
+        Ok(phone) => Ok(phone),
         _ if wifi.is_some() => {
-            let mut phone = timeout(Duration::from_secs(7), on_lan(wifi.unwrap()))
-                .await
-                .context("iPhone 无线连接超时")??;
+            let mut phone = crate::within(
+                7, "iPhone 无线连接", "请确认手机和 Mac 在同一 Wi-Fi 下", on_lan(wifi.unwrap()),
+            ).await?;
             phone.keep_alive().await?;
             Ok(phone)
         }
-        Ok(Err(e)) => Err(e),
-        _ => bail!("iPhone 响应超时，请检查 USB 连接"),
+        Err(e) => Err(e),
     }
 }
 

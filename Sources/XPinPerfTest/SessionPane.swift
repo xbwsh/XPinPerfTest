@@ -32,9 +32,9 @@ struct SessionPane: View {
             }
         }
         .task(id: monitor.layerTarget) { await monitor.watchLayers(for: monitor.layerTarget) }
-        .alert("重置这台设备的记录？", isPresented: $showResetConfirm) {
+        .alert(monitor.isArchived ? "移除这份测试记录？" : "重置这台设备的记录？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
-            Button("重置", role: .destructive) { center.reset(monitor) }
+            Button(monitor.isArchived ? "移除" : "重置", role: .destructive) { center.reset(monitor) }
         } message: { Text(resetConfirmationText) }
         .alert("开始新的采集？", isPresented: $showStartConfirm) {
             Button("取消", role: .cancel) {}
@@ -46,10 +46,10 @@ struct SessionPane: View {
 
     private var titleBar: some View {
         let device = monitor.device
-        let status = monitor.connection == .offline ? "已断开" :
+        let status = monitor.isArchived ? "历史记录" : monitor.connection == .offline ? "已断开" :
             monitor.connection == .checking ? "确认连接中" :
             monitor.running ? "监控中" : monitor.history.isEmpty ? "待采集" : "已停止"
-        let color = monitor.connection != .online ? Color.orange : monitor.running ? accent : muted
+        let color = monitor.isArchived ? muted : monitor.connection != .online ? Color.orange : monitor.running ? accent : muted
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 10) {
@@ -79,7 +79,7 @@ struct SessionPane: View {
             }
             Spacer(minLength: 5)
             Button { showResetConfirm = true } label: {
-                Label("重置", systemImage: "arrow.counterclockwise")
+                Label(monitor.isArchived ? "移除记录" : "重置", systemImage: monitor.isArchived ? "trash" : "arrow.counterclockwise")
             }.buttonStyle(MonitorButtonStyle()).disabled(!monitor.canReset || monitor.exporting)
             Button(action: exportExcel) {
                 Label(monitor.exporting ? "导出中" : "导出 Excel", systemImage: "square.and.arrow.up")
@@ -89,7 +89,12 @@ struct SessionPane: View {
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if monitor.connection == .offline {
+            if monitor.isArchived {
+                appTarget
+                Label("采集时间 " + monitor.recordedAt.formatted(date: .abbreviated, time: .standard),
+                      systemImage: "clock.arrow.circlepath")
+                    .font(.caption).foregroundStyle(muted).frame(minHeight: 24)
+            } else if monitor.connection == .offline {
                 let status = monitor.history.isEmpty ? "已删除全部采样，可在下方撤销删除。" :
                     "已保留「\(monitor.recordedApp)」的记录，可继续查看或导出。"
                 Label(status, systemImage: "clock.arrow.circlepath")
@@ -97,7 +102,7 @@ struct SessionPane: View {
                     .lineLimit(2).help(status)
             } else {
                 HStack(spacing: 10) {
-                    appTarget
+                    appTarget.disabled(monitor.editing || monitor.exporting)
                     if !monitor.running {
                         Button {
                             applicationSearch = ""
@@ -106,7 +111,7 @@ struct SessionPane: View {
                             Label("选择应用", systemImage: "list.bullet")
                         }
                         .buttonStyle(MonitorButtonStyle())
-                        .disabled(monitor.connection != .online)
+                        .disabled(monitor.connection != .online || monitor.editing || monitor.exporting)
                         .popover(isPresented: $showApplications, arrowEdge: .bottom) { applicationPicker }
 
                         if monitor.selectedPlatform != .iPhone {
@@ -124,7 +129,7 @@ struct SessionPane: View {
                                 Label(monitor.foregroundLoading ? "检测中" : "前台应用", systemImage: "scope")
                             }
                             .buttonStyle(MonitorButtonStyle())
-                            .disabled(monitor.foregroundLoading || monitor.connection != .online)
+                            .disabled(monitor.foregroundLoading || monitor.connection != .online || monitor.editing || monitor.exporting)
                             .help("读取并选择手机当前的前台应用")
                         }
                     }
@@ -157,9 +162,6 @@ struct SessionPane: View {
                 if !monitor.running, !monitor.packageMessage.isEmpty {
                     message(monitor.packageMessage, color: muted)
                 }
-                if !monitor.running, !monitor.history.isEmpty, monitor.targetPackage != monitor.recordedBundleID {
-                    message("下方曲线和导出仍属于上一次采集的「\(monitor.recordedApp)」。", color: .orange)
-                }
             }
             if !monitor.exportMessage.isEmpty {
                 message(monitor.exportMessage, color: muted)
@@ -187,7 +189,7 @@ struct SessionPane: View {
     }
 
     private var appTarget: some View {
-        let app = monitor.activeApp
+        let app = monitor.isArchived ? (monitor.activeApp ?? InstalledApp(id: monitor.recordedBundleID, name: monitor.recordedApp)) : monitor.activeApp
         return HStack(spacing: 10) {
             if let app { ApplicationIcon(app: app, size: 34) }
             else {
@@ -198,7 +200,7 @@ struct SessionPane: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(app?.name ?? (monitor.selectedPlatform == .iPhone ? "Bundle ID" : "应用包名"))
                     .font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                if monitor.running {
+                if monitor.running || monitor.isArchived {
                     Text(monitor.recordedBundleID).foregroundStyle(muted)
                         .font(.system(size: 12, design: .monospaced))
                         .textSelection(.enabled).lineLimit(1).truncationMode(.middle)

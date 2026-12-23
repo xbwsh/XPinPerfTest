@@ -36,6 +36,7 @@ struct MetricPane: View {
                 .padding(.horizontal, panelInset)
                 .padding(.top, 8)
             metricGrid(stats)
+                .environmentObject(interaction.cursor)
         }
         .task(id: lowKey) {
             guard let window, let key = lowKey else { lowResult = nil; return }

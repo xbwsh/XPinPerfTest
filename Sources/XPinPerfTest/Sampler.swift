@@ -26,7 +26,7 @@ struct Sample: Identifiable, Sendable {
     let fps: Reading
     let fpsRevision: Int
     let cpu: Reading
-    var lowFPS = Reading(detail: "等待游戏呈现帧")
+    var lowFPS = Reading(detail: "等待应用呈现帧")
     var power = Reading(detail: "等待读取电池数据")
     // A batch contains only the real intervals that ended in this sample.
     // Keep the capture clock independent from the editable display timeline.

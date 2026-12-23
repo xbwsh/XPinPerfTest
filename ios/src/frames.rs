@@ -125,7 +125,7 @@ impl Frames {
             return json!({"gameFPSStatus":"当前 iOS 版本的帧追踪尚未验证"});
         }
         if self.failed {
-            return json!({"gameFPSStatus":"游戏帧追踪不可用"});
+            return json!({"gameFPSStatus":"应用帧追踪不可用"});
         }
         if self.pid.is_none() {
             return json!({"gameFPSStatus":"请在 iPhone 上打开所选应用"});
@@ -188,7 +188,7 @@ impl Frames {
                 return out;
             }
         }
-        out["gameFPSStatus"] = "等待游戏呈现帧".into();
+        out["gameFPSStatus"] = "等待应用呈现帧".into();
         out
     }
 }

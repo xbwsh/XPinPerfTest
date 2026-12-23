@@ -1,10 +1,9 @@
 import SwiftUI
 
-/// The cursor is local to one chart. Pointer movement must not redraw the
-/// sampled series, change the selection, or refresh any other metric.
 struct ChartHover: View {
     let plot: MetricPlot
-    @ViewState private var cursor: CGPoint?
+    @EnvironmentObject private var cursor: ChartCursor
+    @ViewState private var chartID = UUID()
 
     var body: some View {
         GeometryReader { geometry in
@@ -13,15 +12,15 @@ struct ChartHover: View {
                 .contentShape(Rectangle())
                 .onContinuousHover { phase in
                     switch phase {
-                    case .active(let point): cursor = point
-                    case .ended: cursor = nil
+                    case .active(let point): cursor.move(point, in: size, from: chartID)
+                    case .ended: cursor.leave(chartID)
                     }
                 }
+                .onDisappear { cursor.leave(chartID) }
                 .overlay(alignment: .topLeading) {
-                    if let cursor, CGRect(origin: .zero, size: size).contains(cursor), size.width > 0,
-                       let sample = plot.samples.hoverSample(at: plot.visible.time(at: cursor.x / size.width),
-                                                             in: plot.visible) {
-                        annotation(sample, cursor: cursor, size: size)
+                    if let position = cursor.position, size.width > 0, size.height > 0,
+                       let sample = cursor.sample(in: plot.samples, visible: plot.visible) {
+                        annotation(sample, cursorY: position.y * size.height, size: size)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
@@ -29,14 +28,14 @@ struct ChartHover: View {
         }
     }
 
-    private func annotation(_ sample: Sample, cursor: CGPoint, size: CGSize) -> some View {
+    private func annotation(_ sample: Sample, cursorY: CGFloat, size: CGSize) -> some View {
         let x = size.width * plot.visible.fraction(at: sample.seconds)
         let value = sample[keyPath: plot.metric].value.flatMap { $0.isFinite ? $0 : nil }
         let gap: CGFloat = 10
         let width = max(0, min(plot.metric == \Sample.fps ? 106 : 136, size.width / 2 - gap))
         let height: CGFloat = 52
         let left = x + gap + width <= size.width ? x + gap : max(0, x - gap - width)
-        let top = max(0, min(size.height - height, cursor.y - height / 2))
+        let top = max(0, min(size.height - height, cursorY - height / 2))
         return ZStack(alignment: .topLeading) {
             Path { path in
                 path.move(to: CGPoint(x: x, y: 0))

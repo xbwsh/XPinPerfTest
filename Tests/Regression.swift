@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 @main @MainActor
 struct Regression {
@@ -232,6 +233,27 @@ struct Regression {
                     data.hoverSample(at: 0.7, in: 0...12.5)?.id == 1 &&
                     data.hoverSample(at: 2, in: 0...12.5)?.id == 1 &&
                     data.hoverSample(at: 12.5, in: 0...12.5)?.id == 3, "nearest timestamp or tie breaking")
+        let interaction = ChartInteraction()
+        let cursor = interaction.cursor
+        let fps = UUID(), cpu = UUID()
+        cursor.move(CGPoint(x: 100, y: 25), in: CGSize(width: 1000, height: 100), from: fps)
+        let synced = cursor.sample(in: data, visible: 0...12.5)
+        try require(synced?.seconds == 1.25 && synced?.fps.value == nil && synced?.cpu.value == 1 &&
+                    synced?.power.value == 4.325 && synced?.lowFPS.value == nil, "hover did not share one timestamp")
+        try require(ChartInteraction().cursor.position == nil, "hover leaked between devices")
+        cursor.move(CGPoint(x: 50, y: 50), in: CGSize(width: 500, height: 200), from: cpu)
+        cursor.leave(fps)
+        try require(cursor.sample(in: data, visible: 0...12.5)?.id == synced?.id &&
+                    cursor.sample(in: data, visible: 2.5...5)?.id == 2, "late exit or zoom lost hover")
+        interaction.selection = 1...3
+        try require(cursor.position == nil, "selection did not clear hover")
+        interaction.selection = nil
+        cursor.move(.zero, in: CGSize(width: 100, height: 100), from: fps)
+        cursor.leave(fps)
+        try require(cursor.position == nil, "pointer exit did not clear hover")
+        cursor.move(.zero, in: CGSize(width: 100, height: 100), from: cpu)
+        interaction.reset()
+        try require(cursor.position == nil, "reset did not clear hover")
         let partial = data.hoverSample(at: 1.8, in: 1.1...3)
         try require(partial?.fps.value == nil && partial?.cpu.value == 1, "borrowed a neighboring FPS value")
         try require(data.hoverSample(at: 0.6, in: 0.4...2)?.id == 1 &&
@@ -609,10 +631,29 @@ struct Regression {
         let androidHistory = android.history.count
         apple.stop()
         try require(center.monitoring.count == 1 && android.running, "stop affected another session")
+        let oldBundle = apple.recordedBundleID
+        apple.package = " \(oldBundle) "
+        try require(center.records.isEmpty && apple.hasRecording, "same app archived")
+        apple.selectedRange = 0...0
+        apple.package = "com.example.next"
+        apple.package = "com.example.nextgame"
+        try require(center.records.count == 1 && !apple.hasRecording && apple.selectedRange == nil &&
+                    apple.recordedBundleID.isEmpty && apple.canStart && android.running, "game switch did not isolate samples")
+        let archived = center.records[0]
+        center.select(archived)
+        try require(center.selected === archived && archived.isArchived && !archived.canStart &&
+                    archived.exportRecording.bundleID == oldBundle && archived.history.first?.cpu.value == 17 &&
+                    archived.selectedRange == 0...0 && center.unexported.contains { $0 === archived },
+                    "lost original recording on game switch")
+        await archived.export(to: work.appendingPathComponent("archived.xlsx"))
+        try require(!archived.hasUnexportedChanges && apple.history.isEmpty, "archived export affected live device")
+        center.reset(archived)
+        try require(center.records.isEmpty && center.selected !== archived && android.running, "archive reset leaked")
+        center.select(android)
         center.reconcile(.init(devices: [apple.device], androidComplete: false))
         try require(android.running, "transient ADB scan")
         for _ in 0..<6 { center.reconcile(.init(devices: [apple.device])) }
-        try require(!android.running && center.disconnected.contains(where: { $0 === android }) &&
+        try require(!android.running && center.records.contains(where: { $0 === android }) &&
                     android.history.count >= androidHistory && center.unexported.contains { $0 === android },
                     "lost offline recording or missing export warning")
         try Data().write(to: work.appendingPathComponent("changed"))
@@ -620,10 +661,10 @@ struct Regression {
         try require(replacement?.hardwareSerial == "serial7" && replacement?.name == "phone7",
                     "stale identity at reused IP")
         center.reconcile(.init(devices: [replacement!, apple.device]))
-        try require(center.connected.count == 2 && center.disconnected.count == 1,
+        try require(center.connected.count == 2 && center.records.count == 1,
                     "new device inherited old recording")
         center.reset(android)
-        try require(center.disconnected.isEmpty && center.selected !== android, "stale offline selection")
+        try require(center.records.isEmpty && center.selected !== android, "stale offline selection")
         let named = TestDevice(id: "C", state: "device", model: "HUAWEI · 典藏版", transport: "USB", platform: .harmonyOS)
         let phone = TestDevice(id: "D", state: "device", model: "iPhone19,7 · iOS 27.3", transport: "Wi-Fi", platform: .iPhone)
         try require(named.name == "HUAWEI · 典藏版" && named.label == "HUAWEI · 典藏版 · USB" &&
@@ -680,7 +721,7 @@ struct Regression {
                     "simultaneous iPhone reads stalled before disconnect (\(wifi.history.count), \(other.history.count)) \(wifi.sessionMessage) \(other.sessionMessage)")
         wifi.stop()
         await center.disconnect(wifi.device)
-        try require(center.wirelessSuccess && center.disconnected.first === wifi,
+        try require(center.wirelessSuccess && center.records.first === wifi,
                     "stale iPhone connection after disconnect \(center.wirelessMessage)")
         try require(wifi.hasUnexportedChanges && wifi.history.count == 2, "iPhone detach lost samples")
         try require(usb.connection == .online, "iPhone Wi-Fi detach removed its USB")
@@ -692,7 +733,7 @@ struct Regression {
         center.reconcile(.init(devices: [usb.device, wifi.device, other.device]), background: true)
         try require(center.connected.count == 2 && other.running, "late iPhone scan undid explicit disconnect")
         await center.refreshDevices()
-        try require(center.connected.count == 3 && center.disconnected.first === wifi && wifi.history.count == 2 &&
+        try require(center.connected.count == 3 && center.records.first === wifi && wifi.history.count == 2 &&
                     center.connected.last?.hasRecording == false, "iPhone did not reconnect independently of its recording")
         await center.disconnect(usb.device)
         await center.refreshDevices(discoverWireless: false, userInitiated: false)
@@ -800,7 +841,7 @@ struct Regression {
         try FileManager.default.removeItem(at: dir.appendingPathComponent("hold-disconnect"))
         await pending.value
         try require(center.wirelessSuccess && !center.wirelessBusy && center.selected === other && other.running &&
-                    center.disconnected.contains { $0 === wifi } && !wifi.history.isEmpty &&
+                    center.records.contains { $0 === wifi } && !wifi.history.isEmpty &&
                     usb.connection == .online && center.devices.contains { $0.hardwareSerial == "serial11" },
                     "targeted disconnect affected recording, USB or another phone")
         other.stop()

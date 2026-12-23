@@ -2,7 +2,7 @@ import Foundation
 
 struct FPSLayer: Identifiable {
     enum Role: String, CaseIterable {
-        case game = "游戏画面"
+        case surface = "独立画面"
         case window = "应用窗口"
         case auxiliary = "辅助图层"
     }
@@ -38,9 +38,9 @@ struct FPSLayer: Identifiable {
         if name.localizedCaseInsensitiveContains("leash") { return (.auxiliary, "过渡动画层") }
 
         if name.contains("SurfaceView") {
-            if name.hasSuffix("(BLAST)") { return (.game, "画面渲染层") }
+            if name.hasSuffix("(BLAST)") { return (.surface, "画面渲染层") }
             if surfacesWithBuffers.contains(name) { return (.auxiliary, "画面容器") }
-            return (.game, "独立渲染层")
+            return (.surface, "独立渲染层")
         }
         if name.hasPrefix("VRI-") { return (.window, "界面绘制层") }
         if !package.isEmpty, name.contains("\(package)/") { return (.window, "窗口图层") }

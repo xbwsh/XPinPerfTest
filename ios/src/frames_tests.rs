@@ -126,7 +126,7 @@ fn reject_unknown_layouts_and_truncated_headers() {
     unsupported.select(Some(72));
     assert!(unsupported.sample(0., None).get("gameFPS").is_none());
     f.fail();
-    assert_eq!(f.sample(0., None)["gameFPSStatus"], "游戏帧追踪不可用");
+    assert_eq!(f.sample(0., None)["gameFPSStatus"], "应用帧追踪不可用");
 }
 
 #[test]

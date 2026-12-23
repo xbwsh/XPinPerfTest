@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Combine
 
 enum DevicePlatform: String, CaseIterable, Identifiable, Codable {
@@ -8,13 +9,50 @@ enum DevicePlatform: String, CaseIterable, Identifiable, Codable {
     var id: Self { self }
 }
 
+/// Only the four annotation overlays observe pointer motion. Relative coordinates
+/// keep charts of different sizes aligned as the visible time range changes.
+@MainActor
+final class ChartCursor: ObservableObject {
+    @Published private(set) var position: CGPoint?
+    private var owner: UUID?
+
+    func move(_ point: CGPoint, in size: CGSize, from chart: UUID) {
+        guard size.width > 0, size.height > 0, CGRect(origin: .zero, size: size).contains(point) else {
+            leave(chart)
+            return
+        }
+        owner = chart
+        let next = CGPoint(x: point.x / size.width, y: point.y / size.height)
+        if position != next { position = next }
+    }
+
+    func leave(_ chart: UUID) {
+        // A late exit from another chart must not erase the new hover.
+        if owner == chart { clear() }
+    }
+
+    func clear() {
+        owner = nil
+        if position != nil { position = nil }
+    }
+
+    func sample(in samples: [Sample], visible: ClosedRange<Double>) -> Sample? {
+        guard let position else { return nil }
+        return samples.hoverSample(at: visible.time(at: position.x), in: visible)
+    }
+}
+
 /// Cursor movement should not redraw the sidebar and device controls.
 @MainActor
 final class ChartInteraction: ObservableObject {
-    @Published var selection: ClosedRange<Double>?
+    let cursor = ChartCursor()
+    @Published var selection: ClosedRange<Double>? {
+        didSet { if selection != nil { cursor.clear() } }
+    }
     @Published var viewport = ChartViewport()
 
     func reset() {
+        cursor.clear()
         selection = nil
         viewport = ChartViewport()
     }
@@ -40,10 +78,19 @@ final class Monitor: ObservableObject, Identifiable {
     @Published private(set) var exporting = false
     var selectedDevice: String { device.id }
     var selectedPlatform: DevicePlatform { device.platform }
+    private(set) var isArchived = false
+    var onArchive: ((Monitor) -> Void)?
+
     var package: String {
         get { running ? recordingMetadata.bundleID : draftPackage }
         set {
-            guard !running, newValue != draftPackage else { return }
+            guard !running, !editing, !exporting, connection != .offline, newValue != draftPackage else { return }
+            if hasRecording, newValue.trimmingCharacters(in: .whitespacesAndNewlines) != recordedBundleID {
+                guard let onArchive else { return }
+                onArchive(archivedRecording())
+                resetRecording()
+                recordingMetadata = RecordingMetadata()
+            }
             invalidateForeground()
             draftPackage = newValue
             resetLayers()
@@ -518,7 +565,7 @@ final class Monitor: ObservableObject, Identifiable {
         let detail = event.powerStatus ?? "等待读取电池数据"
         let sample = Sample(
             id: history.count, seconds: elapsed,
-            fps: Reading(value: event.gameFPS, detail: event.gameFPSStatus ?? "游戏进程 · 实际呈现"),
+            fps: Reading(value: event.gameFPS, detail: event.gameFPSStatus ?? "应用进程 · 实际呈现"),
             fpsRevision: event.gameSegment ?? 0,
             cpu: Reading(value: event.cpu, detail: "整机 CPU · 所有核心平均"),
             lowFPS: Reading(value: event.gameLowFPS, detail: event.gameLowFPS == nil
@@ -570,6 +617,24 @@ final class Monitor: ObservableObject, Identifiable {
         chartInteraction.reset()
         exportMessage = ""
         onStateChange?()
+    }
+
+    // Keep the value-typed timeline (including undo history) without retaining a device bridge.
+    private func archivedRecording() -> Monitor {
+        let record = Monitor(device: device, adb: nil, ios: nil, catalog: nil)
+        record.isArchived = true
+        record.connection = .offline
+        record.draftPackage = recordedBundleID
+        record.packages = packages.filter { $0.id == recordedBundleID }
+        record.recordingMetadata = recordingMetadata
+        record.timeline = timeline
+        record.sampleRevision = sampleRevision
+        record.lastExport = lastExport
+        record.exportMessage = exportMessage
+        record.selectedRange = selectedRange
+        record.chartInteraction.viewport = chartInteraction.viewport
+        record.onStateChange = onStateChange
+        return record
     }
 
     func resetRecording() {

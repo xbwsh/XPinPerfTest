@@ -83,8 +83,13 @@ struct IOSBridge: Sendable {
     }
 
     private func list<T: Decodable>(_ arguments: [String], timeout: Double) async throws -> T {
-        let output = try await Subprocess.run(executable, arguments, timeout: timeout)
-        return try JSONDecoder().decode(T.self, from: Data(output.utf8))
+        do {
+            let output = try await Subprocess.run(executable, arguments, timeout: timeout)
+            return try JSONDecoder().decode(T.self, from: Data(output.utf8))
+        } catch CommandError.timeout {
+            let operation = arguments.first == "devices" ? "查找 iPhone 设备" : "读取 iPhone 应用列表"
+            throw CommandError.failed("\(operation)超时（\(Int(timeout)) 秒），请检查设备连接后重试。（Command timed out）")
+        }
     }
 
     func sample(device: String, bundle: String, control: IOSSampleControl? = nil,
