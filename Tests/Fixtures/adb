@@ -37,7 +37,9 @@ case "$1" in
         echo 'List of devices attached'
         if test "$scope" = private; then
             if test -f "$socket.target" && ! test -f target-disconnected; then
-                if test -f default-port; then
+                if test -f recovery-transport; then
+                    echo '192.0.2.3:44444 device model:Target transport_id:19'
+                elif test -f default-port; then
                     echo '192.0.2.3:5555 device model:Target transport_id:9'
                 else
                     echo '192.0.2.3:44444 device model:Target transport_id:9'
@@ -117,7 +119,7 @@ case "$1" in
                 ;;
             *getprop*)
                 case "$2" in
-                    10|12) echo "XPIN_SERIAL=serial9" ;;
+                    10|12|19) echo "XPIN_SERIAL=serial9" ;;
                     11) if test -f unreadable-serial; then echo 'XPIN_SERIAL=unknown'; else echo 'XPIN_SERIAL=serial11'; fi ;;
                     2) if test -f reused; then echo 'XPIN_SERIAL=replacement'; else echo 'XPIN_SERIAL=serial2'; fi ;;
                     *) echo "XPIN_SERIAL=serial$2" ;;

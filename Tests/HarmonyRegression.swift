@@ -264,7 +264,7 @@ extension Regression {
         }
         try require(center.wirelessBusy && center.isDisconnecting(wifi.device) &&
                     !center.isDisconnecting(usb.device) && !center.isDisconnecting(android.device) &&
-                    !center.isDisconnecting(apple.device) && !center.disconnectingAllAndroid,
+                    !center.isDisconnecting(apple.device),
                     "disconnect progress must follow just the active Harmony transport")
         await center.disconnect(wifi.device)
         try clear("hold-remove")

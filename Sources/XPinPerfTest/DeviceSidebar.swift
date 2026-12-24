@@ -35,14 +35,7 @@ struct DeviceSidebar: View {
             rows(live)
         } records: {
             rows(saved)
-        } tools: {
-            let owned = center.devices.filter { $0.platform == .android && $0.adbSessionID != nil }
-            if center.disconnectingAllAndroid {
-                DisconnectProgress()
-            } else if owned.count > 1 {
-                DisconnectButton(center: center, target: .androidGroup(owned))
-            }
-        }
+        } tools: { EmptyView() }
         .alert(center.notice?.title ?? "", isPresented: Binding(
             get: { center.notice != nil }, set: { if !$0 { center.notice = nil } }
         ), presenting: center.notice) { _ in
@@ -60,7 +53,7 @@ struct DeviceSidebar: View {
                     .id(monitor.id.uuidString)
                     .sidebarTransition()
             } else {
-                DeviceRow(monitor: monitor, name: name, selected: center.selection == monitor.id) {
+                DeviceRow(center: center, monitor: monitor, name: name, selected: center.selection == monitor.id) {
                     center.select(monitor)
                 }
                 .id(monitor.id.uuidString)
@@ -71,6 +64,8 @@ struct DeviceSidebar: View {
 }
 
 private struct DeviceRow: View {
+    let center: DeviceCenter
+    @ViewState private var deletion: UUID?
 
     @ObservedObject var monitor: Monitor
     let name: String
@@ -79,6 +74,27 @@ private struct DeviceRow: View {
     @ViewState private var hovered = false
 
     var body: some View {
+        HStack(spacing: 4) {
+            selector
+            if !monitor.running {
+                RecordActions(format: "Excel", context: monitor.recordedApp + " · " + name,
+                              canExport: monitor.sampleCount > 0, export: { center.exportExcel(monitor) }) {
+                    deletion = monitor.recordID
+                }
+                .disabled(!monitor.canReset)
+            }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 7).frame(minHeight: 58)
+        .background(selected ? accent.opacity(0.11) : Color.primary.opacity(hovered ? 0.05 : 0),
+                    in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? accent.opacity(0.29) : .clear))
+        .motion(selected)
+        .motion(hovered, duration: 0.1)
+        .onHover { hovered = $0 }
+        .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion))
+    }
+
+    private var selector: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
@@ -93,13 +109,14 @@ private struct DeviceRow: View {
                     if monitor.connection == .checking {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(warningColor)
                             .help("正在确认设备连接，采集尚未停止")
-                    } else if !monitor.running {
-                        Text(monitor.recordedAt, style: .time).font(.caption2).foregroundStyle(muted)
                     }
-                    Text(elapsedTimeText(monitor.recordingDuration)).transaction { $0.animation = nil }
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(monitor.running ? accent : muted)
-                        .fixedSize()
+                    if monitor.running {
+                        Text(elapsedTimeText(monitor.recordingDuration)).transaction { $0.animation = nil }
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(accent).fixedSize()
+                    } else {
+                        statusLabel.fixedSize()
+                    }
                 }
                 HStack(alignment: .bottom, spacing: 6) {
                     Text(name)
@@ -107,19 +124,21 @@ private struct DeviceRow: View {
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    statusLabel.fixedSize()
+                    if monitor.running { statusLabel.fixedSize() }
+                }
+                if !monitor.running {
+                    HStack(spacing: 6) {
+                        Text(monitor.recordedAt, format: .dateTime.month().day().hour().minute())
+                        Text("·")
+                        Text(elapsedTimeText(monitor.recordingDuration)).monospacedDigit()
+                    }
+                    .font(.system(size: 11)).foregroundStyle(muted).lineLimit(1)
                 }
             }
-            .padding(.horizontal, 11).padding(.vertical, 7).frame(minHeight: 58)
-            .background(selected ? accent.opacity(0.11) : Color.primary.opacity(hovered ? 0.05 : 0),
-                        in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? accent.opacity(0.29) : .clear))
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .motion(selected)
-        .motion(hovered, duration: 0.1)
-        .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help("\(monitor.recordedApp) · \(name) · \(monitor.recordedAt.formatted())")
     }

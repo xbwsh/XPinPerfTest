@@ -9,6 +9,7 @@ struct SessionPane: View {
     @ViewState private var exported = false
     private let panelInset: CGFloat = 24
     @ViewState private var showResetConfirm = false
+    @ViewState private var deletion: UUID?
     @ViewState private var showApplications = false
     @ViewState private var applicationSearch = ""
     @ViewState private var showFPSLayers = false
@@ -37,11 +38,12 @@ struct SessionPane: View {
         .onChange(of: monitor.targetPackage) { _ in center.touch(monitor) }
         .onChange(of: showApplications) { _ in center.touch(monitor) }
         .task(id: monitor.layerTarget) { await monitor.watchLayers(for: monitor.layerTarget) }
-        .alert(monitor.isArchived ? "移除这份测试记录？" : "重置这台设备的记录？", isPresented: $showResetConfirm) {
+        .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion))
+        .alert("重置这台设备的记录？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
-            Button(monitor.isArchived ? "移除" : "重置", role: .destructive) { center.reset(monitor) }
+            Button("重置", role: .destructive) { if monitor.running { center.reset(monitor) } }
         } message: {
-            let warning = monitor.hasUnexportedChanges ? "这份记录有尚未导出的数据，移除后无法恢复。\n" : ""
+            let warning = monitor.hasUnexportedChanges ? "这份记录有尚未导出的数据，重置后无法恢复。\n" : ""
             Text(warning + resetConfirmationText)
         }
     }
@@ -80,10 +82,13 @@ struct SessionPane: View {
                 }.foregroundStyle(muted).font(.system(size: 12))
             }
             Spacer(minLength: 5)
-            Button { showResetConfirm = true } label: {
-                Label(monitor.isArchived ? "移除记录" : "重置", systemImage: monitor.isArchived ? "trash" : "arrow.counterclockwise")
+            Button {
+                if monitor.running { showResetConfirm = true } else { deletion = monitor.recordID }
+            } label: {
+                Label(monitor.running || !monitor.hasRecording ? "重置" : "删除记录",
+                      systemImage: monitor.running || !monitor.hasRecording ? "arrow.counterclockwise" : "trash")
             }.buttonStyle(MonitorButtonStyle()).disabled(!monitor.canReset || monitor.exporting)
-            Button(action: exportExcel) {
+            Button { center.exportExcel(monitor) } label: {
                 HStack(spacing: 5) {
                     if monitor.exporting {
                         ProgressView().controlSize(.small)
@@ -95,7 +100,10 @@ struct SessionPane: View {
                 }
                 .frame(minWidth: 76)
                 .fadingLabel(monitor.exporting ? 2 : exported ? 1 : 0)
-            }.buttonStyle(MonitorButtonStyle()).disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
+            }
+            .keyboardShortcut("e", modifiers: .command)
+            .buttonStyle(MonitorButtonStyle())
+            .disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
         }
     }
 
@@ -242,31 +250,7 @@ struct SessionPane: View {
     }
 
     private var resetConfirmationText: String {
-        let count = monitor.history.count
-        if monitor.canUndoDeletion {
-            let note = monitor.running ? "采集将从 00:00 继续。" : ""
-            return "将清空当前 \(count) 条样本和删除历史。\(note)重置后无法撤销删除，已导出的文件不受影响。"
-        }
-        if monitor.running {
-            return "当前已记录 \(count) 条样本。将清空这些样本并重新从 00:00 计时，采集会继续；已导出的文件不受影响。"
-        }
-        return "将清空当前已记录的 \(count) 条样本。已导出的文件不受影响，此操作不可撤销。"
-    }
-
-    private func exportExcel() {
-        let preview = monitor.exportRecording
-        guard !preview.samples.isEmpty else { return }
-        let panel = NSSavePanel()
-        panel.title = "导出 Excel"
-        panel.prompt = "导出"
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = SampleExcelExporter.suggestedFilename(for: preview)
-        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        if let type = UTType(filenameExtension: "xlsx") {
-            panel.allowedContentTypes = [type]
-        }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { await monitor.export(to: url) }
+        "将清空当前 \(monitor.history.count) 条样本和删除历史，从 00:00 继续采集。重置不可撤销，已导出的文件不受影响。"
     }
 
     private var applicationPicker: some View {
@@ -537,5 +521,46 @@ struct SessionPane: View {
             }
         }
         .padding(.vertical, 3)
+    }
+}
+
+struct DeleteRecordConfirmation: ViewModifier {
+    let center: DeviceCenter
+    @ObservedObject var monitor: Monitor
+    @Binding var deletion: UUID?
+
+    func body(content: Content) -> some View {
+        content.alert("删除这份测试记录？", isPresented: Binding(
+            get: { deletion != nil }, set: { if !$0 { deletion = nil } }
+        ), presenting: deletion) { id in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { center.deleteRecord(monitor, id: id) }
+        } message: { _ in
+            let warning = monitor.hasUnexportedChanges ? "记录中有尚未导出的数据。\n" : ""
+            Text("\(monitor.recordedApp) · \(monitor.device.name) · \(monitor.recordedAt.formatted())\n\(warning)将永久删除这份记录及其编辑历史。已导出的文件不受影响。")
+        }
+    }
+}
+
+extension DeviceCenter {
+    func exportExcel(_ monitor: Monitor) {
+        let id = monitor.recordID
+        Task {
+            guard monitor.recordID == id, !shuttingDown else { return }
+            await monitor.export(onFailure: { reason in
+                self.notice = Notice(title: "导出失败", message: reason)
+            }) { preview in
+                let panel = NSSavePanel()
+                panel.title = "导出 Excel"
+                panel.prompt = "导出"
+                panel.canCreateDirectories = true
+                panel.nameFieldStringValue = SampleExcelExporter.suggestedFilename(for: preview)
+                panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+                if let type = UTType(filenameExtension: "xlsx") {
+                    panel.allowedContentTypes = [type]
+                }
+                return panel.runModal() == .OK ? panel.url : nil
+            }
+        }
     }
 }

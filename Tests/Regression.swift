@@ -35,6 +35,7 @@ struct Regression {
             try await androidPortTests(work)
             try await historyLinks(work)
             try await recovery(ios, work)
+            try androidWindows()
             try intervalStatistics()
             try updateCleanup(work)
             print("PASS: historical power correction, frame coverage, independent selection Low and update cleanup")
@@ -47,7 +48,7 @@ struct Regression {
             try threeRounds()
             try await connections(mock, ios, work)
             try await wirelessControls(mock, ios, work)
-            try await groupDisconnect(mock, ios, work)
+            try await recoverPrivateLink(mock, work)
             try await wirelessOwnership(mock, work)
             try await appleDisconnect(ios, work)
             try harmonyReadings()
@@ -65,6 +66,55 @@ struct Regression {
             print("FAILED: \(error)")
             exit(1)
         }
+    }
+
+    static func androidWindows() throws {
+        var batch = AndroidFrameBatch()
+        let step: Int64 = 8_300_000
+        let start: Int64 = 1_000_000_000
+        let stall: Int64 = 706_000_000
+        let fresh = (0...61).map { start + stall + Int64($0) * step }
+        batch.add([start], layer: "weibo")
+        batch.add([start - step] + fresh, layer: "weibo")
+        let gap = batch.take()
+        try require(gap.intervals == Array(repeating: step, count: 61) &&
+                    gap.fps.detail.contains("不连续") && abs((gap.fps.value ?? 0) - 1e9 / Double(step)) < 0.001,
+                    "stale prefix cannot bridge a lost buffer")
+        batch.reset()
+        batch.add([start], layer: "weibo")
+        batch.add([start] + fresh, layer: "weibo")
+        let real = batch.take()
+        try require(real.intervals == [stall] + gap.intervals && abs((real.fps.value ?? 0) - 51.14) < 0.1,
+                    "real 706 ms stall must lower FPS")
+        batch.add(fresh, layer: "weibo")
+        let idle = batch.take()
+        try require(idle.fps.value == 0 && idle.intervals.isEmpty, "duplicate window")
+        try require(batch.take().fps.value == nil, "no new poll is not zero FPS")
+        let times = (0...120).map { fresh.last! + Int64($0) * step }
+        for end in stride(from: 24, through: 120, by: 24) {
+            batch.add(Array(times[0...end].suffix(62)), layer: "weibo")
+        }
+        let high = batch.take()
+        try require(high.intervals == Array(repeating: step, count: 120), "overlapping 62-frame buffers")
+        batch.add([times.last!, times.last! + 4_000_000_000], layer: "weibo")
+        let freeze = batch.take()
+        try require(freeze.fps.value == 0.25, "confirmed freeze over three seconds")
+        var timeline = RecordingTimeline()
+        for (i, value) in [high, real, freeze].enumerated() {
+            timeline.append(Sample(id: i, seconds: Double(i), fps: value.fps, fpsRevision: 0,
+                                   cpu: Reading(detail: ""), frameIntervalsNS: value.intervals,
+                                   continuousAndroidIntervals: true))
+        }
+        try require(timeline.visible.last?.lowFPS.value == timeline.selectionLow(timeline.visible[...]) &&
+                    (timeline.visible.last?.lowFPS.value ?? 10) < 0.5, "both stalls in full and selected Low")
+        let beforeGap = timeline.visible.last?.lowFPS.value
+        let missing = Reading(detail: "offline")
+        timeline.append(Sample(id: 3, seconds: 3, fps: missing, fpsRevision: 0, cpu: missing, wirelessGap: true))
+        try require(timeline.visible.last?.lowFPS.value == nil, "cumulative Low bridged wireless gap")
+        timeline.append(Sample(id: 4, seconds: 4, fps: missing, fpsRevision: 1, cpu: missing, frameIntervalsNS: []))
+        try require(timeline.visible.last?.lowFPS.value == beforeGap, "wireless gap erased slow frames")
+        batch.add([1,2], layer: "other")
+        try require(batch.take().intervals.isEmpty, "layer change resets baseline")
     }
 
     static func intervalStatistics() throws {
@@ -541,6 +591,14 @@ struct Regression {
         for _ in 0..<40 where archived.unloaded == nil { try await Task.sleep(for: .milliseconds(10)) }
         try require(archived.recordStatus == .modified && archived.unloaded != nil && archived.history.isEmpty && archived.sampleCount == 1,
                     "inactive archive retained samples")
+        let selection = center.selection
+        var previewCount = 0
+        await archived.export { preview in
+            previewCount = preview.samples.count
+            return nil
+        }
+        try require(previewCount == 1 && center.selection == selection && archived.unloaded != nil &&
+                    !archived.exporting && archived.recordStatus == .modified, "sidebar export changed record on cancel")
         // Reopen independently without calling shutdown, as after an interrupted run.
         let restored = DeviceCenter(adb: nil, ios: nil, catalog: nil)
         restored.enableRecovery(at: folder)
@@ -566,7 +624,9 @@ struct Regression {
         try require(previous.recordStatus == .modified, "cut did not invalidate export")
         await previous.undoDeletion()
         try require(previous.recordStatus == .exported, "undo did not restore badge")
-        history.reset(previous)
+        history.deleteRecord(previous, id: UUID())
+        try require(previous.hasRecording, "stale confirmation deleted wrong record")
+        history.deleteRecord(previous, id: previous.recordID)
         let remaining = try history.store?.headers()
         try require(remaining?.isEmpty == true, "removed archive resurrected")
         history.reconcile(.init(devices: [live.device]))
@@ -579,6 +639,16 @@ struct Regression {
         }
         let ids = Set(history.records.map(\.recordID))
         try require(ids.count == 2 && history.canKeepRecords(), "same app rerun lost a record")
+        if let inactive = history.records.first(where: { $0 !== repeated }) {
+            let selection = history.selection
+            let target = work.appendingPathComponent("sidebar.xlsx")
+            await inactive.export(to: target)
+            try require(FileManager.default.fileExists(atPath: target.path) && history.selection == selection &&
+                        inactive.recordStatus == .exported, "background sidebar export")
+            history.deleteRecord(inactive, id: inactive.recordID)
+            try require(history.records.count == 1 && history.records.first === repeated &&
+                        history.selection == selection, "sidebar delete changed active record")
+        }
         try history.store?.remove(repeated.recordID)
         try require(!history.canKeepRecords(), "missing checkpoint should prevent exit")
         print("PASS: status badges, exported history retained, repeat capture, missing checkpoint")
@@ -1235,8 +1305,6 @@ struct Regression {
         try require(!center.wirelessSuccess && center.wirelessMessage.contains("停止"), "direct connect bypassed lock")
         await center.disconnectAndroidWireless(wifi.device)
         try require(!center.wirelessSuccess && center.wirelessMessage.contains("停止"), "alternate link disconnect")
-        await center.disconnectAllAndroidWireless()
-        try require(!center.wirelessSuccess && usb.running, "global disconnect bypassed lock")
         usb.stop()
         center.select(wifi)
         wifi.package = "org.test.app"
@@ -1266,7 +1334,7 @@ struct Regression {
             try await Task.sleep(for: .milliseconds(20))
         }
         try require(center.isDisconnecting(wifi.device) && !center.isDisconnecting(usb.device) &&
-                    !center.isDisconnecting(other.device) && !center.disconnectingAllAndroid,
+                    !center.isDisconnecting(other.device),
                     "Android disconnect marked the wrong row")
         try FileManager.default.removeItem(at: dir.appendingPathComponent("hold-disconnect"))
         await pending.value
@@ -1292,31 +1360,46 @@ struct Regression {
         print("PASS: USB/Wi-Fi recording locks, targeted disconnect, stale actions, confirmed ADB recovery")
     }
 
-    static func groupDisconnect(_ mock: ADB, _ ios: IOSBridge, _ work: URL) async throws {
-        let dir = work.appendingPathComponent("group-disconnect")
-        let fm = FileManager.default
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let path = dir.appendingPathComponent("adb")
-        try fm.copyItem(at: mock.executable, to: path)
-        for name in ["usb", "second-owned", "hold-stop"] {
-            try Data().write(to: dir.appendingPathComponent(name))
+    static func recoverPrivateLink(_ mock: ADB, _ work: URL) async throws {
+        let dir = work.appendingPathComponent("private-recovery")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let exe = dir.appendingPathComponent("adb")
+        try FileManager.default.copyItem(at: mock.executable, to: exe)
+        let adb = ADB(executable: exe)
+        let center = DeviceCenter(adb: adb, ios: nil, catalog: nil)
+        let endpoint = "192.0.2.3:44444"
+        await center.connectAndroidWireless(address: endpoint)
+        guard let live = center.connected.first(where: { $0.device.adbSessionID != nil }) else {
+            throw Failed("missing private Wi-Fi monitor")
         }
-        let center = DeviceCenter(adb: ADB(executable: path), ios: ios, catalog: nil)
-        await center.connectAndroidWireless(address: "192.0.2.3:44444")
-        let owned = center.devices.filter { $0.adbSessionID != nil }
-        let shared = center.connected.filter { $0.device.adbSessionID == nil }
-        try require(owned.count == 2 && shared.count == 3, "expected two owned and three unrelated links")
-        let pending = Task { await center.disconnectAllAndroidWireless() }
-        for _ in 0..<100 where !fm.fileExists(atPath: dir.appendingPathComponent("stopping").path) {
-            try await Task.sleep(for: .milliseconds(15))
-        }
-        try require(center.disconnectingAllAndroid && owned.allSatisfy { center.isDisconnecting($0) } &&
-                    shared.allSatisfy { !center.isDisconnecting($0.device) }, "incorrect group progress")
-        try fm.removeItem(at: dir.appendingPathComponent("hold-stop"))
-        await pending.value
-        try require(center.wirelessSuccess && !center.wirelessBusy && !center.disconnectingAllAndroid &&
-                    center.connected.map(\.id) == shared.map(\.id), "disconnect changed unrelated transports")
-        print("PASS: disconnect progress for a single link or owned group, shared links preserved")
+        center.select(live)
+        live.package = "org.test.app"
+        center.start(live)
+        try await Task.sleep(for: .milliseconds(1200))
+        let before = live.history.count
+        try Data().write(to: dir.appendingPathComponent("target-disconnected"))
+        try Data().write(to: dir.appendingPathComponent("recovery-transport"))
+        await center.refreshDevices(userInitiated: false)
+        try require(live.running && live.connection == .checking, "gap ended recording or trusted connect reply")
+        try await Task.sleep(for: .milliseconds(1300))
+        try require(live.history.count > before && live.history.last?.fps.value == nil &&
+                    live.history.last?.cpu.value == nil && live.history.last?.power.value == nil, "fake gap data")
+        await center.refreshDevices(userInitiated: false)
+        try require(center.monitoring.first === live && live.connection == .online &&
+                    live.device.transportID == 19 && live.device.hardwareSerial == "serial9", "resume verified handset")
+        try await Task.sleep(for: .milliseconds(1600))
+        let calls = try String(contentsOf: dir.appendingPathComponent("routes"), encoding: .utf8)
+        try require(calls.components(separatedBy: "private connect " + endpoint).count == 3 &&
+                    calls.contains("private -t 19 shell dumpsys SurfaceFlinger") &&
+                    !calls.contains("shared connect") && !calls.contains("disconnect") &&
+                    !calls.contains("kill-server"), "retry was not scoped and repinned")
+        var replacement = live.device
+        replacement.hardwareSerial = "other"
+        replacement.transportID = 20
+        center.reconcile(.init(devices: [replacement]), background: true)
+        try require(!live.running && live.connection == .offline, "resumed different handset")
+        await center.beginShutdown().value
+        print("PASS: private reconnect, missing samples, pinned transport and replacement refusal")
     }
 
     static func wirelessOwnership(_ mock: ADB, _ work: URL) async throws {

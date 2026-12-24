@@ -97,9 +97,12 @@ struct RecordingTimeline: Sendable {
             slowFrames = SlowFrames()
         }
 
-        if raw.frameIntervalsNS != nil || slowFrames.lowFPS != nil {
+        if raw.wirelessGap == true {
+            // Leave a hole in every series without resetting cumulative statistics.
+            sample.lowFPS = raw.fps
+        } else if raw.frameIntervalsNS != nil || slowFrames.lowFPS != nil {
             let intervals = raw.frameIntervalsNS ?? []
-            for interval in intervals where interval > 0 && interval <= 3_000_000_000 {
+            for interval in intervals where interval > 0 && (interval <= 3_000_000_000 || raw.continuousAndroidIntervals == true) {
                 slowFrames.add(interval)
             }
             sample.frameIntervalsNS = nil // Only the original needs the batch.
@@ -121,7 +124,7 @@ struct RecordingTimeline: Sendable {
         for sample in samples {
             guard !Task.isCancelled, originals.indices.contains(sample.id) else { return nil }
             guard let batch = originals[sample.id].frameIntervalsNS else { continue }
-            for interval in batch where interval > 0 && interval <= 3_000_000_000 {
+            for interval in batch where interval > 0 && (interval <= 3_000_000_000 || sample.continuousAndroidIntervals == true) {
                 slow.add(interval)
             }
         }

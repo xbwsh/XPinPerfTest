@@ -72,7 +72,7 @@ struct ConnectedDeviceRow: View {
                         Text("可拔线").connectionBadge()
                             .help("已确认这台设备的 Wi-Fi 连接，可以拔掉 USB 数据线。")
                     }
-                    DisconnectButton(center: center, target: .device(device))
+                    DisconnectButton(center: center, device: device)
                 }
             }
         }
@@ -140,83 +140,57 @@ struct DisconnectProgress: View {
 }
 
 struct DisconnectButton: View {
-    enum Target: Equatable {
-        case device(TestDevice)
-        case androidGroup([TestDevice])
-    }
-
     @ObservedObject var center: DeviceCenter
-    let target: Target
+    let device: TestDevice
     @ViewState private var presented = false
 
     var body: some View {
         Button { presented = true } label: {
-            switch target {
-            case .device(let device):
-                LinkMenuIcon(presented: presented)
-                    .accessibilityLabel("断开 \(center.displayLabel(for: device)) 的连接")
-                    .help("断开 \(center.displayLabel(for: device)) 的连接")
-            case .androidGroup:
-                Text("断开 Android Wi-Fi").font(.caption)
-                    .help("断开 XPinPerfTest 建立的全部 Android 无线连接")
-            }
+            LinkMenuIcon(presented: presented)
+                .accessibilityLabel("断开 \(center.displayLabel(for: device)) 的连接")
+                .help("断开 \(center.displayLabel(for: device)) 的连接")
         }
         .buttonStyle(.plain)
         .disabled(center.wirelessBusy || center.refreshing)
         .popover(isPresented: $presented, arrowEdge: .trailing) {
-            DisconnectPanel(center: center, target: target)
+            DisconnectPanel(center: center, device: device)
         }
-        .onChange(of: target) { _ in presented = false }
+        .onChange(of: device) { _ in presented = false }
     }
 }
 
 struct DisconnectPanel: View {
     @ObservedObject var center: DeviceCenter
-    let target: DisconnectButton.Target
+    let device: TestDevice
     @Environment(\.dismiss) private var dismiss
 
-    private var lock: String? {
-        switch target {
-        case .device(let device):
-            return center.connectionLock(for: device)
-        case .androidGroup:
-            return center.monitoring.contains { $0.selectedPlatform == .android }
-                ? "请先停止 Android 设备的采集，再断开全部无线连接。" : nil
-        }
-    }
+    private var lock: String? { center.connectionLock(for: device) }
 
     private var detail: String {
-        switch target {
-        case .androidGroup(let devices):
-            return "将断开 XPinPerfTest 建立的 \(devices.count) 条 Android 无线连接。共享 ADB、USB 和其他平台的连接会保留。"
-        case .device(let device):
-            if device.platform == .iPhone {
-                return "只断开 XPinPerfTest 中的这条连接，保留配对和采集记录。点击「查找设备」可重新连接。"
-            }
-            if !device.isWireless {
-                return "只断开 XPinPerfTest 中的 USB 连接，保留采集记录。点击「查找设备」可重新连接。"
-            }
-            if device.platform == .harmonyOS && device.hdcOwned != true {
-                return "只在 XPinPerfTest 中断开，保留共享 HDC 连接和采集记录。点击「查找设备」可重新连接。"
-            }
-            if device.platform == .android && device.adbSessionID == nil {
-                return "只在 XPinPerfTest 中移除，其他工具的共享 ADB 连接和采集记录会保留。"
-            }
-            return "将断开这台手机的 Wi-Fi 调试连接，保留 USB 连接和采集记录。"
+        if device.platform == .iPhone {
+            return "只断开 XPinPerfTest 中的这条连接，保留配对和采集记录。点击「查找设备」可重新连接。"
         }
+        if !device.isWireless {
+            return "只断开 XPinPerfTest 中的 USB 连接，保留采集记录。点击「查找设备」可重新连接。"
+        }
+        if device.platform == .harmonyOS && device.hdcOwned != true {
+            return "只在 XPinPerfTest 中断开，保留共享 HDC 连接和采集记录。点击「查找设备」可重新连接。"
+        }
+        if device.platform == .android && device.adbSessionID == nil {
+            return "只在 XPinPerfTest 中移除，其他工具的共享 ADB 连接和采集记录会保留。"
+        }
+        return "将断开这台手机的 Wi-Fi 调试连接，保留 USB 连接和采集记录。"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label(lock == nil ? "断开连接" : "采集中，无法断开", systemImage: lock == nil ? "link" : "lock.fill")
                 .font(.headline)
-            if case .device(let device) = target {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(center.displayName(for: device)).font(.system(size: 14, weight: .semibold))
-                    Text("\(device.platform.rawValue) · \(device.transport ?? "USB")").font(.caption).foregroundStyle(muted)
-                }
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(center.displayName(for: device)).font(.system(size: 14, weight: .semibold))
+                Text("\(device.platform.rawValue) · \(device.transport ?? "USB")").font(.caption).foregroundStyle(muted)
             }
+            .fixedSize(horizontal: false, vertical: true)
             Text(lock ?? detail)
                 .font(.system(size: 12)).foregroundStyle(lock == nil ? muted : warningColor)
                 .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
@@ -229,10 +203,7 @@ struct DisconnectPanel: View {
                         dismiss()
                         Task {
                             guard !center.wirelessBusy, !center.refreshing, !center.shuttingDown else { return }
-                            switch target {
-                            case .device(let device): await center.disconnect(device)
-                            case .androidGroup: await center.disconnectAllAndroidWireless()
-                            }
+                            await center.disconnect(device)
                             if !center.wirelessSuccess && !center.shuttingDown {
                                 center.notice = .init(title: "无法断开连接", message: center.wirelessMessage)
                             }

@@ -197,6 +197,10 @@ struct ADB: Sendable, AndroidLink {
         }
     }
 
+    func retry(_ link: WirelessRecovery) async {
+        await wireless.retry(link)
+    }
+
     func privateDevices() async -> [TestDevice] {
         guard let id = await wireless.runningID else { return [] }
         return (try? await devices(onlySession: id)) ?? []
@@ -433,10 +437,6 @@ struct ADB: Sendable, AndroidLink {
             }
         }
         return Set(targets.map { Self.hostPart($0.id) })
-    }
-
-    func disconnectOwnedWireless() async {
-        await wireless.stop()
     }
 
     func openConfirmedPort(_ source: TestDevice, serial: String) async throws -> TestDevice {

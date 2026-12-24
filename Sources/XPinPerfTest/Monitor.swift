@@ -228,7 +228,11 @@ final class Monitor: ObservableObject, Identifiable {
     private var adb: ADB?
     private let ios: IOSBridge?
     private let hdc: HDC?
-    private var misses = 0
+    private(set) var misses = 0
+    private var linkRevision = 0
+    var recovery: WirelessRecovery? {
+        WirelessRecovery(device, session: device.adbSessionID, transport: device.transportID)
+    }
     private var lastHeartbeat: Date?
     private var fpsRevision = 0
     private var layerRequest: UUID?
@@ -265,6 +269,11 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     func confirm(_ newDevice: TestDevice, adb: ADB?) {
+        if running, recovery != nil, connection == .checking || device.transportID != newDevice.transportID {
+            linkRevision += 1
+            fpsRevision += 1
+            sessionMessage = ""
+        }
         misses = 0
         if connection != .online { connection = .online; protectSharedHarmony() }
         if newDevice != device {
@@ -280,9 +289,15 @@ final class Monitor: ObservableObject, Identifiable {
            Date().timeIntervalSince(lastHeartbeat) < 8 {
             return // A recent live sample is stronger evidence than Bonjour.
         }
+        // A failed discovery command is not a confirmed loss of a live transport.
+        if !complete, recovery != nil { return }
         if complete { misses += 1 }
         let threshold = running ? (device.isWireless ? 6 : 2) : (background ? 2 : 1)
         if !complete || misses < threshold {
+            if running, recovery != nil, connection != .checking {
+                linkRevision += 1
+                sessionMessage = "无线连接中断，正在确认设备身份…"
+            }
             connection = .checking
             return
         }
@@ -603,7 +618,7 @@ final class Monitor: ObservableObject, Identifiable {
         return (device.modelCode ?? "", device.osVersion ?? "")
     }
 
-    private func startPolling(_ sampler: any PollingSampler) {
+    private func startPolling(_ initial: any PollingSampler) {
         running = true
         session = Task {
             if selectedPlatform == .harmonyOS, let hdc {
@@ -611,9 +626,31 @@ final class Monitor: ObservableObject, Identifiable {
                 guard !Task.isCancelled else { return }
                 if let version { recordingMetadata.appVersion = version }
             }
+            var sampler = initial
+            var boundRevision = linkRevision
+            var frameTask = (sampler as? Sampler).map { android in
+                Task { await android.pollFrames() }
+            }
+            defer { frameTask?.cancel() }
             let start = ProcessInfo.processInfo.systemUptime
             while !Task.isCancelled {
                 let generation = resetGeneration
+                if boundRevision != linkRevision, let adb, selectedPlatform == .android {
+                    frameTask?.cancel()
+                    if connection == .checking {
+                        let missing = Reading(detail: "无线连接中断，等待恢复")
+                        append(Sample(id: history.count, seconds: ProcessInfo.processInfo.systemUptime - start,
+                                      fps: missing, fpsRevision: fpsRevision, cpu: missing, lowFPS: missing,
+                                      power: missing, wirelessGap: true), sampledAt: Date())
+                        try? await Task.sleep(for: .seconds(pollInterval))
+                        continue
+                    }
+                    // Preserve the recording clock and leases but discard all old baselines.
+                    let next = Sampler(adb: adb, device: selectedDevice, package: targetPackage)
+                    sampler = next
+                    boundRevision = linkRevision
+                    frameTask = Task { await next.pollFrames() }
+                }
                 if pendingSamplerReset {
                     pendingSamplerReset = false
                     await sampler.resetSamplingState()
@@ -625,7 +662,7 @@ final class Monitor: ObservableObject, Identifiable {
                 let revision = fpsRevision
                 let readings = await sampler.readings(layer: layer, revision: revision)
                 guard !Task.isCancelled else { return }
-                guard generation == resetGeneration else { continue }
+                guard generation == resetGeneration, boundRevision == linkRevision else { continue }
                 let frameReadings = readings.frames
                 let fpsReading = revision == fpsRevision ? frameReadings.fps : Reading(detail: "正在切换 FPS 图层")
                 let waitingForSource = revision != fpsRevision || (selectedPlatform == .harmonyOS && fpsReading.value == nil)
@@ -634,6 +671,7 @@ final class Monitor: ObservableObject, Identifiable {
                               fpsRevision: fpsRevision, cpu: readings.cpu,
                               lowFPS: Reading(detail: lowDetail), power: readings.power,
                               frameIntervalsNS: revision == fpsRevision ? frameReadings.intervals : [],
+                              continuousAndroidIntervals: frameTask == nil ? nil : true,
                               frameSegment: frameReadings.segment), sampledAt: sampledAt)
                 let delay = pollInterval - (ProcessInfo.processInfo.systemUptime - tick)
                 if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
@@ -787,12 +825,27 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     func export(to url: URL) async {
-        guard !exporting, !editing, !history.isEmpty else { return }
-        let snapshot = exportRecording
-        let state = timeline.exportState
+        await export { _ in url }
+    }
+
+    func export(onFailure: ((String) -> Void)? = nil, chooseDestination: (SampleRecording) -> URL?) async {
+        guard !exporting, !editing, sampleCount > 0 else { return }
         exporting = true
-        defer { exporting = false }
+        let archivedHeader = unloaded
+        defer {
+            exporting = false
+            if let archivedHeader, unloaded == nil, shouldUnload?(self) == true,
+               matchesCheckpoint(archivedHeader) {
+                unloaded = archivedHeader
+                timeline.clear()
+            }
+        }
         do {
+            try await loadRecording()
+            guard !history.isEmpty, !Task.isCancelled else { return }
+            let snapshot = exportRecording
+            let state = timeline.exportState
+            guard let url = chooseDestination(snapshot) else { return }
             try await Task.detached(priority: .userInitiated) {
                 let data = try SampleExcelExporter.workbookData(for: snapshot)
                 try data.write(to: url, options: .atomic)
@@ -804,6 +857,7 @@ final class Monitor: ObservableObject, Identifiable {
             exportMessage = "已导出 \(snapshot.samples.count) 条记录 · \(url.lastPathComponent)"
         } catch {
             exportMessage = "导出失败：\(error.localizedDescription)"
+            onFailure?(error.localizedDescription)
         }
     }
 

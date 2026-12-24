@@ -202,6 +202,12 @@ final class DeviceCenter: ObservableObject {
         monitor.start()
     }
 
+    func deleteRecord(_ monitor: Monitor, id: UUID) {
+        guard monitor.recordID == id, !monitor.running, monitor.canReset,
+              monitors.contains(where: { $0 === monitor }) else { return }
+        reset(monitor)
+    }
+
     func reset(_ monitor: Monitor) {
         monitor.resetRecording()
         prune()
@@ -522,6 +528,18 @@ final class DeviceCenter: ObservableObject {
         reconcile(Scan(devices: a.devices + i.devices + h.devices, issues: a.issues + i.issues + h.issues,
                        androidComplete: a.androidComplete, harmonyComplete: h.harmonyComplete, usbComplete: i.usbComplete,
                        wifiComplete: i.wifiComplete), background: background)
+        guard background, a.androidComplete, !wirelessBusy, !refreshing, let adb else { return }
+        let retries = monitors.compactMap { monitor -> WirelessRecovery? in
+            guard monitor.connection == .checking, let link = monitor.recovery,
+                  detached[.android]?.contains(link.address) != true,
+                  link.shouldRetry(misses: monitor.misses, visible: a.devices) else { return nil }
+            return link
+        }
+        // Only retry the missing private endpoints. Do not replace the scan
+        // with an unverified connect response or delay other devices serially.
+        await withTaskGroup(of: Void.self) { group in
+            for link in retries { group.addTask { await adb.retry(link) } }
+        }
     }
 
     nonisolated private static func harmonyScan(_ hdc: HDC?, excluding skipped: Set<String>) async -> Scan {
@@ -633,6 +651,19 @@ final class DeviceCenter: ObservableObject {
                 let old = existing.device
                 let changedIdentity = old.hardwareSerial != nil && device.hardwareSerial != nil
                     && old.hardwareSerial != device.hardwareSerial
+                if let link = existing.recovery, old.adbSessionID == device.adbSessionID,
+                   old.transportID != device.transportID || existing.connection == .checking {
+                    if link.accepts(device, session: device.adbSessionID, transport: device.transportID) {
+                        existing.confirm(device, adb: adb)
+                        matched.insert(existing.id)
+                        continue
+                    }
+                    if !changedIdentity {
+                        existing.missedScan(complete: scan.androidComplete, background: background)
+                        matched.insert(existing.id)
+                        continue
+                    }
+                }
                 if !changedIdentity, old.transportID == device.transportID,
                    old.adbSessionID == device.adbSessionID {
                     existing.confirm(device, adb: adb)
@@ -692,14 +723,13 @@ final class DeviceCenter: ObservableObject {
         case phone(TestDevice)
         case disconnect(TestDevice)
         case address(String, DevicePlatform = .android)
-        case allAndroid
         case restart(WirelessRetry)
 
         var platform: DevicePlatform {
             switch self {
             case .phone(let device), .disconnect(let device): device.platform
             case .address(_, let platform): platform
-            case .allAndroid, .restart: .android
+            case .restart: .android
             }
         }
 
@@ -707,14 +737,9 @@ final class DeviceCenter: ObservableObject {
             switch self {
             case .phone(let device), .disconnect(let device): device.hardwareSerial
             case .restart(let retry): retry.hardware
-            case .address, .allAndroid: nil
+            case .address: nil
             }
         }
-    }
-
-    var disconnectingAllAndroid: Bool {
-        if case .allAndroid = wirelessTarget { return true }
-        return false
     }
 
     func isDisconnecting(_ device: TestDevice) -> Bool {
@@ -722,8 +747,6 @@ final class DeviceCenter: ObservableObject {
         case .disconnect(let target):
             return target.platform == device.platform && target.id == device.id &&
                 target.adbSessionID == device.adbSessionID && target.transportID == device.transportID
-        case .allAndroid:
-            return device.platform == .android && device.isWireless && device.adbSessionID != nil
         default:
             return false
         }
@@ -742,7 +765,7 @@ final class DeviceCenter: ObservableObject {
                     && (platform == .android ? ADB.hostPart($0.device.id) == host : $0.device.id == address)
             }
             return monitoring.first { active in matches.contains { active.device.conflictsWithCapture(on: $0.device) } }
-        case .allAndroid, .restart:
+        case .restart:
             return monitoring.first { $0.device.platform == .android }
         }
     }
@@ -981,24 +1004,6 @@ final class DeviceCenter: ObservableObject {
             }
             markDetached(device)
             return "已断开「\(displayName(for: device))」的 Wi-Fi 连接。"
-        }
-    }
-
-    func disconnectAllAndroidWireless() async {
-        await performWireless("正在断开 XPinPerfTest 建立的无线连接…", target: .allAndroid) { adb in
-            let before = devices.filter { $0.adbSessionID != nil }
-            await adb.disconnectOwnedWireless()
-            let androidScanSucceeded = await refreshAndroidAfterDisconnect()
-            let remaining = devices.filter { $0.adbSessionID != nil }
-            if androidScanSucceeded {
-                for removed in before where !remaining.contains(removed) {
-                    markDetached(removed)
-                }
-            }
-            guard androidScanSucceeded, remaining.isEmpty else {
-                throw CommandError.failed("部分连接尚未确认断开，请重新查找设备。")
-            }
-            return "已断开 XPinPerfTest 建立的无线连接，共享 ADB 连接已保留。"
         }
     }
 }

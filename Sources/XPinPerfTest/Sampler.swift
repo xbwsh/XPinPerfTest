@@ -33,9 +33,11 @@ struct Sample: Identifiable, Codable, Sendable {
     // A batch contains only the real intervals that ended in this sample.
     // Keep the capture clock independent from the editable display timeline.
     var frameIntervalsNS: [Int64]? = nil
+    var continuousAndroidIntervals: Bool? = nil
     var frameSegment = 0
     var capturedAt: Date? = nil
     var followsCut = false
+    var wirelessGap: Bool? = nil
 
     func sameFrameSegment(as previous: Sample) -> Bool {
         fpsRevision == previous.fpsRevision && frameSegment == previous.frameSegment
@@ -52,8 +54,9 @@ actor Sampler: PollingSampler {
     private let device: String
     private let package: String
     private var cpuBaseline: CPUCounters?
-    private var frameBaseline: FrameBaseline?
-    private var frameWindow = FrameWindow()
+    private var batch = AndroidFrameBatch()
+    private var manualLayer: String?
+    private var generation = 0
     private var nextLayerSearch = 0.0
     private var frameRevision: Int?
     private var batteryUnits = BatteryUnits()
@@ -65,68 +68,72 @@ actor Sampler: PollingSampler {
     }
 
     func readings(layer: String?, revision: Int) async -> (frames: FrameReadings, cpu: Reading, power: Reading) {
-        async let frames = self.frames(layer: layer, revision: revision)
+        if frameRevision != revision || manualLayer != layer {
+            frameRevision = revision
+            manualLayer = layer
+            resetFrames()
+        }
+        let frames = batch.take()
         async let cpu = self.cpu()
         async let power = self.power()
         return await (frames, cpu, power)
     }
 
-    func resetSamplingState() {
-        cpuBaseline = nil
-        frameBaseline = nil
-        frameWindow.reset()
+    private func resetFrames() {
+        generation += 1
+        batch.reset()
         nextLayerSearch = 0
     }
 
-    func frames(layer manualLayer: String?, revision: Int) async -> FrameReadings {
-        if frameRevision != revision {
-            frameRevision = revision
-            frameBaseline = nil
-            nextLayerSearch = 0
-            frameWindow.reset()
-        }
+    func resetSamplingState() {
+        cpuBaseline = nil
+        resetFrames()
+    }
 
-        do {
-            if let manualLayer {
-                let times = try await frameTimes(manualLayer)
-                guard !times.isEmpty else {
-                    frameBaseline = nil
-                    return waitingFrames("所选图层没有可读帧 · 可切回自动或换层", layer: manualLayer)
+    // A 62-frame history lasts only about 0.51 s at 120 Hz. Read it independently
+    // of battery/CPU polling. Never queue concurrent polls on a slow transport.
+    func pollFrames() async {
+        while !Task.isCancelled {
+            let start = ContinuousClock.now
+            if frameRevision != nil {
+                let token = generation
+                do {
+                    let result = try await readWindow()
+                    guard !Task.isCancelled else { return }
+                    if token == generation {
+                        if let result, !result.times.isEmpty {
+                            batch.add(result.times, layer: result.layer)
+                        } else {
+                            batch.unavailable(manualLayer == nil ? "没有可读的画面帧 · 请将应用切到前台" :
+                                "所选图层没有可读帧 · 可切回自动或换层", layer: manualLayer)
+                        }
+                    }
+                } catch {
+                    if token == generation {
+                        batch.unavailable(error.localizedDescription, layer: manualLayer)
+                        nextLayerSearch = 0
+                    }
                 }
-                return recordFrames(times, layer: manualLayer)
             }
-
-            let now = ProcessInfo.processInfo.systemUptime
-            if now >= nextLayerSearch {
-                nextLayerSearch = now + 4
-                let layers = try await Self.layers(adb: adb, device: device, package: package)
-                let candidates = try await findFrameCandidates(in: layers)
-                if let freshest = candidates.map(\.latest).max(),
-                   let active = candidates.first(where: { freshest - $0.latest <= 250_000_000 }) {
-                    return recordFrames(active.times, layer: active.layer)
-                }
-                frameBaseline = nil
-                return waitingFrames("没有可读的画面帧 · 请将应用切到前台")
-            }
-
-            if let layer = frameBaseline?.layer {
-                let times = try await frameTimes(layer)
-                if !times.isEmpty {
-                    return recordFrames(times, layer: layer)
-                }
-                nextLayerSearch = 0
-            }
-            frameBaseline = nil
-            return waitingFrames("等待有效的 SurfaceFlinger 帧")
-        } catch {
-            frameBaseline = nil
-            nextLayerSearch = 0
-            return waitingFrames(error.localizedDescription, layer: manualLayer)
+            try? await Task.sleep(until: start + .milliseconds(200), clock: .continuous)
         }
     }
 
-    private func waitingFrames(_ detail: String, layer: String? = nil) -> FrameReadings {
-        FrameReadings(fps: Reading(detail: detail, layer: layer), intervals: [], segment: frameWindow.segment)
+    private func readWindow() async throws -> (layer: String, times: [Int64])? {
+        if let manualLayer { return (manualLayer, try await frameTimes(manualLayer)) }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextLayerSearch {
+            nextLayerSearch = now + 4
+            let layers = try await Self.layers(adb: adb, device: device, package: package)
+            let candidates = try await findFrameCandidates(in: layers)
+            guard let freshest = candidates.map(\.latest).max(),
+                  let active = candidates.first(where: { freshest - $0.latest <= 250_000_000 }) else { return nil }
+            return (active.layer, active.times)
+        }
+        guard let layer = batch.layer else { return nil }
+        let times = try await frameTimes(layer)
+        if times.isEmpty { nextLayerSearch = 0 }
+        return (layer, times)
     }
 
     static func layers(adb: ADB, device: String, package: String) async throws -> [String] {
@@ -193,33 +200,6 @@ actor Sampler: PollingSampler {
             return time
         }
         return Set(timestamps).sorted()
-    }
-
-    private func recordFrames(_ times: [Int64], layer: String) -> FrameReadings {
-        let intervals = frameWindow.add(times, layer: layer)
-        let segment = frameWindow.segment
-        func reading(_ fps: Reading) -> FrameReadings {
-            FrameReadings(fps: fps, intervals: intervals, segment: segment)
-        }
-        guard let latest = times.last, let earliest = times.first else {
-            return reading(Reading(detail: "等待有效的 SurfaceFlinger 帧"))
-        }
-        let previous = frameBaseline
-        frameBaseline = FrameBaseline(layer: layer, latest: latest)
-        guard let previous, previous.layer == layer, previous.latest <= latest else {
-            return reading(Reading(detail: "已找到画面图层 · 正在建立基线", layer: layer))
-        }
-        guard latest > previous.latest else {
-            return reading(Reading(value: 0, detail: "SurfaceFlinger · 无新画面帧", layer: layer))
-        }
-
-        // Use device presentation timestamps, excluding any gap rolled out of
-        // SurfaceFlinger's circular buffer.
-        let baseline = max(previous.latest, earliest)
-        let span = Double(latest - baseline) / 1_000_000_000
-        guard span > 0 else { return reading(Reading(detail: "正在建立采样间隔", layer: layer)) }
-        let count = times.count - times.prefix(while: { $0 <= baseline }).count
-        return reading(Reading(value: Double(count) / span, detail: frameWindow.lostOverlap ? "SurfaceFlinger · 帧窗口不连续，仅统计可用帧" : "SurfaceFlinger · 画面呈现速率", layer: layer))
     }
 
     func cpu() async -> Reading {
@@ -358,9 +338,61 @@ private struct FrameCandidate: Sendable {
     let latest: Int64
 }
 
-private struct FrameBaseline {
-    let layer: String
-    let latest: Int64
+/// Aggregate adjacent presentation timestamps, never averages of per-poll FPS.
+struct AndroidFrameBatch {
+    private(set) var layer: String?
+    private var last: Int64?
+    private var intervals: [Int64] = []
+    private var segment = 0
+    private var gap = false
+    private var status = Reading(detail: "正在建立采样基线")
+
+    mutating func reset() {
+        self = AndroidFrameBatch(segment: segment + 1)
+    }
+
+    mutating func unavailable(_ detail: String, layer: String?) {
+        status = Reading(detail: detail, layer: layer)
+    }
+
+    // Input is sorted and unique. A timestamp older than the previous endpoint
+    // is not proof of overlap: some devices return stale entries in the ring.
+    mutating func add(_ times: [Int64], layer source: String) {
+        guard let latest = times.last else { return }
+        defer { last = latest }
+        guard layer == source, let previous = last, latest >= previous else {
+            reset()
+            layer = source
+            status = Reading(detail: "已找到画面图层 · 正在建立基线", layer: source)
+            return
+        }
+        status = Reading(value: 0, detail: "SurfaceFlinger · 无新画面帧", layer: source)
+        guard latest > previous else { return }
+        let fresh = times.drop(while: { $0 < previous })
+        if fresh.first != previous {
+            gap = true
+            status = Reading(detail: "SurfaceFlinger · 帧窗口不连续", layer: source)
+        }
+        // Even a very long interval is real evidence when both endpoints
+        // are adjacent in this window. Never trim by duration or target FPS.
+        for (a, b) in zip(fresh, fresh.dropFirst()) { intervals.append(b - a) }
+    }
+
+    mutating func take() -> FrameReadings {
+        defer {
+            intervals = []
+            gap = false
+            status = Reading(detail: "等待新的 SurfaceFlinger 数据", layer: layer)
+        }
+        guard !intervals.isEmpty else {
+            return FrameReadings(fps: status, intervals: [], segment: segment)
+        }
+        let span = intervals.reduce(0.0) { $0 + Double($1) }
+        let fps = Reading(value: Double(intervals.count) * 1e9 / span,
+                          detail: gap ? "SurfaceFlinger · 帧窗口不连续，仅统计可用帧" : "SurfaceFlinger · 画面呈现速率",
+                          layer: layer)
+        return FrameReadings(fps: fps, intervals: intervals, segment: segment)
+    }
 }
 
 struct FrameReadings: Sendable {
