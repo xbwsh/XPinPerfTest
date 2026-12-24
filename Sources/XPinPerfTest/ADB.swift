@@ -181,8 +181,8 @@ struct ADB: Sendable, AndroidLink {
             .map { ADB(executable: URL(fileURLWithPath: $0), checkSharedServer: true) }
     }
 
-    private func transports() async throws -> [TestDevice] {
-        let output = try await run(["devices", "-l"])
+    private func transports(discovery: DebugDiscovery = .explicit) async throws -> [TestDevice] {
+        let output = try await run(["devices", "-l"], discovery: discovery)
         return output.split(separator: "\n").compactMap { line in
             guard !line.hasPrefix("List of devices"), !line.hasPrefix("*") else { return nil }
             let fields = line.split(whereSeparator: { $0.isWhitespace })
@@ -207,10 +207,10 @@ struct ADB: Sendable, AndroidLink {
     }
 
     func devices(verifyWireless: Bool = false, excludingUSB skipped: Set<String> = [],
-                 onlySession: UUID? = nil, onlyAddress: String? = nil) async throws -> [TestDevice] {
+                 onlySession: UUID? = nil, onlyAddress: String? = nil, discovery: DebugDiscovery = .explicit) async throws -> [TestDevice] {
         var result: [TestDevice] = []
         if onlySession == nil {
-            result = try await scoped(to: nil).transports().filter { !skipped.contains($0.id) }
+            result = try await scoped(to: nil).transports(discovery: discovery).filter { !skipped.contains($0.id) }
         }
         if let id = await wireless.runningID, onlySession == nil || onlySession == id {
             result += try await scoped(to: id).transports().filter(\.isWireless)
@@ -330,6 +330,10 @@ struct ADB: Sendable, AndroidLink {
         }
     }
 
+    func historyServices() async -> String {
+        (try? await run(["mdns", "services"], timeout: 3, discovery: .existingOnly)) ?? ""
+    }
+
     func advertisedServices() async -> String {
         (try? await run(["mdns", "services"], timeout: 3)) ?? ""
     }
@@ -359,6 +363,7 @@ struct ADB: Sendable, AndroidLink {
     }
 
     func closeWirelessSession() async {
+        await sharedCheck?.close()
         await wireless.stop(permanently: true)
     }
 
@@ -541,11 +546,12 @@ struct ADB: Sendable, AndroidLink {
         try await run(selector(device) + ["shell", command], timeout: timeout)
     }
 
-    private func run(_ arguments: [String], timeout: Double = 6, input: URL? = nil) async throws -> String {
+    private func run(_ arguments: [String], timeout: Double = 6, input: URL? = nil,
+                     discovery: DebugDiscovery = .explicit) async throws -> String {
         if let sessionID {
             return try await wireless.run(on: sessionID, arguments, timeout: timeout, input: input)
         }
-        try await sharedCheck?.validate(executable)
+        if let sharedCheck, try await !sharedCheck.validate(executable, discovery: discovery) { return "" }
         // If our client has to launch a server, do not request paired Wi-Fi connections.
         var environment = ProcessInfo.processInfo.environment
         environment["ADB_MDNS_AUTO_CONNECT"] = "0"

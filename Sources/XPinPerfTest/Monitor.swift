@@ -202,10 +202,12 @@ final class Monitor: ObservableObject, Identifiable {
             exportMessage = ""
         }
     }
+    private var wakeLock: CaptureWakeLock?
     private var announcedKey: String?
     @Published private(set) var running = false {
         didSet {
             guard running != oldValue else { return }
+            wakeLock = running ? CaptureWakeLock() : nil
             let key = announcedKey ?? device.physicalID
             announcedKey = running ? key : nil
             CapturePresence.shared.set(key, kind: .performance, active: running)

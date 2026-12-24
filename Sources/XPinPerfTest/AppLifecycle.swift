@@ -1,3 +1,4 @@
+import XPinCore
 import AppKit
 import SwiftUI
 
@@ -14,10 +15,27 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         requestedUpdate = nil
     }
 
-    // SwiftUI may close the last window without routing through performClose.
-    // Ask AppKit to use the same termination checks and cleanup as Command-Q.
+    override init() {
+        super.init()
+        let background = CaptureBackground.shared
+        background.menu { [center] in PerformanceMenu(center: center) }
+        center.onMonitoringChange = { [weak center] in
+            guard let center else { return }
+            let finishedHidden = background.hidden && !center.running && !center.shuttingDown
+            background.update(center.running ? .running : .idle)
+            if finishedHidden && center.notice == nil {
+                center.notice = .init(title: "后台采集已结束", message: center.canKeepRecords()
+                    ? "可在「记录」中查看已保存的采样。" : "部分记录还未保存，请检查并导出重要数据。")
+            }
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        CaptureBackground.shared.phase == .idle
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        !CaptureBackground.shared.reopen()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -40,16 +58,7 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
                 return .terminateCancel
             }
         }
-        // AppKit may enter a nested modal run loop before a main-actor Task
-        // can run, especially for a quit initiated from an update action.
-        let cleanup = center.beginShutdown()
-        Task.detached {
-            await cleanup.value
-            RunLoop.main.perform(inModes: [.modalPanel, .common, .default]) {
-                MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: true) }
-            }
-        }
-        return .terminateLater
+        return CaptureBackground.shared.terminate { center.beginShutdown() }
     }
 
     private func showMessage(_ title: String, _ text: String) {
@@ -69,13 +78,11 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
             return false
         }
         if center.running {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "停止采集并退出？"
-            alert.informativeText = "将停止当前 \(center.monitoring.count) 个采集任务。采样和剪辑历史会保存在本机，下次可在「测试记录」中查看。"
-            alert.addButton(withTitle: "停止采集并退出").keyEquivalent = "\r"
-            alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-            guard alert.runModal() == .alertFirstButtonReturn else { return false }
+            guard CaptureBackground.shared.confirmQuit(
+                title: "停止采集并退出？",
+                message: "将停止当前 \(center.monitoring.count) 个采集任务。采样和剪辑历史会保存在本机，下次可在「记录」中查看。",
+                action: "停止采集并退出"
+            ) else { return false }
         }
 
         // Check the final committed state, including any samples received during confirmation.
@@ -88,45 +95,31 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Keep the window alive when closing is cancelled. SwiftUI's onDisappear
-/// runs too late to veto a red-button or Command-W close.
-struct DashboardCloseHandler: NSViewRepresentable {
-    func makeNSView(context: Context) -> Host { Host() }
-    func updateNSView(_ view: Host, context: Context) {}
-
-    final class Host: NSView {
-        private let closeDelegate = CloseDelegate()
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard let window, window.delegate !== closeDelegate else { return }
-            closeDelegate.original = window.delegate
-            window.delegate = closeDelegate
-        }
-
-        override func viewWillMove(toWindow newWindow: NSWindow?) {
-            if let window, window.delegate === closeDelegate { window.delegate = closeDelegate.original }
-            super.viewWillMove(toWindow: newWindow)
-        }
-    }
-
-    final class CloseDelegate: NSObject {
-        weak var original: NSWindowDelegate?
-
-        // Preserve SwiftUI's sizing, fullscreen and window restoration hooks.
-        override func responds(to selector: Selector!) -> Bool {
-            super.responds(to: selector) || original?.responds(to: selector) == true
-        }
-
-        override func forwardingTarget(for selector: Selector!) -> Any? {
-            original
+private struct PerformanceMenu: View {
+    @ObservedObject var center: DeviceCenter
+    var body: some View {
+        VStack(spacing: 12) {
+            ScrollView {
+                VStack(spacing: 12) {
+                    ForEach(center.monitoring) { monitor in
+                        PerformanceRow(monitor: monitor)
+                    }
+                }
+            }.frame(height: CGFloat(min(5, center.monitoring.count)) * 60)
+            if center.monitoring.count > 1 {
+                Button("停止全部采集", action: center.stopAll)
+            }
         }
     }
 }
 
-extension DashboardCloseHandler.CloseDelegate: NSWindowDelegate {
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        NSApp.terminate(nil)
-        return false
+private struct PerformanceRow: View {
+    @ObservedObject var monitor: Monitor
+    var body: some View {
+        let fps = monitor.currentFPS?.value.map { String(format: "%.1f", $0) } ?? "—"
+        let watts = monitor.history.last?.power.value.map { String(format: "%.2f", $0) } ?? "—"
+        CaptureMenuRow(monitor.device.name,
+                       detail: "\(fps) fps · \(watts) W · \(elapsedTimeText(monitor.recordingDuration))",
+                       stop: monitor.stop)
     }
 }

@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 case "${1:-}" in
-    --dev) channel=development ;;
+    --dev|--sync-dev) channel=development ;;
     "") channel=release ;;
-    *) echo "用法：$0 [--dev]" >&2; exit 1 ;;
+    *) echo "用法：$0 [--dev|--sync-dev]" >&2; exit 1 ;;
 esac
 ./scripts/build-app-catalog.sh
 mkdir -p dist
@@ -74,8 +74,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>XPinBrandColor</key><string>blue</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.11</string>
-    <key>CFBundleVersion</key><string>11</string>
+    <key>CFBundleShortVersionString</key><string>0.0.12</string>
+    <key>CFBundleVersion</key><string>12</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
@@ -96,6 +96,11 @@ PLIST
 bash ../XPinCore/version-resource.sh "$app"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
+# After publishing, install from staging and keep the release bundle and symbols intact.
+if [[ "${1:-}" == --sync-dev ]]; then
+    xcrun swift "$core_dir/install-dev.swift" "$app"
+    exit 0
+fi
 if [ -d "$dest" ]; then mv "$dest" "$work/previous.app"; fi
 mv "$app" "$dest"
 if [[ "$channel" == development ]]; then

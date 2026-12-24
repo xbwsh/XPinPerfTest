@@ -8,6 +8,14 @@ XPinPerfTest 是一款原生 macOS 性能监测工具，可同时采集 Android�
 
 [GitHub](https://github.com/xbwsh/XPinPerfTest) · [Gitee](https://gitee.com/xbwsh/XPinPerfTest) · [GNU GPL 3.0](LICENSE)
 
+## 后台测试
+
+启动和定时扫描会复用已有调试服务，检测到对应的 USB 调试接口时才按需启动服务。如果设备没有自动出现，请点击「查找设备」进行完整扫描。
+
+测试时点击红色关闭按钮或按 ⌘W 会隐藏主窗口，采集继续。点击菜单栏的心电图图标，可查看每台设备的帧率、整机功耗和时长，单独停止某台设备或停止全部采集。点击程序坞图标或菜单栏中的「打开主窗口」即可返回。隐藏期间最后一项测试结束后，主窗口会重新显示结果。
+
+采集中会阻止 Mac 因空闲自动休眠，允许屏幕熄灭。请勿合盖或手动让 Mac 睡眠。按 ⌘Q 可确认停止测试并退出。空闲时关闭主窗口会退出应用。
+
 ## 侧栏
 
 「设备」页置顶正在监控的任务，点击「已知设备」可折叠列表。「记录」页按日期分组，可按设备和导出状态筛选。可按应用名、包名或设备名搜索。橙点表示未导出，对勾表示已导出。切换标签不会停止测试。
@@ -121,6 +129,8 @@ open /Applications/XPinPerfTest.app
 发布时只上传 `dist/XPinPerfTest-*` 中对应版本和架构的四个文件。Gitee 发布令牌保存在 `~/.config/xpinperftest/gitee-token`。
 
 `./scripts/publish-gitee.sh <版本> --check` 仅离线检查发布文件。实际发布用 `./scripts/publish-gitee.sh <版本> "<更新说明>" --attach`，令牌可放在 `~/.config/xpinperftest/gitee-token`。脚本先核验本地文件，再读取线上状态。只补齐缺失附件，遇到同名内容不同或无法核对时停止，不会先删除远端附件。
+
+双平台发布时先发 GitHub，最后运行 Gitee 发布脚本并带上 `--attach`。确认附件齐全后，脚本会从当前源码构建本应用的开发版并同步到 `/Applications`，保留 `dist/` 下的正式版。离线校验、仅创建发布页或上传失败均不会触发同步。仅发 GitHub 或同步失败时，可单独运行 `./scripts/build-app.sh --sync-dev`。已运行的应用重新打开后生效。
 
 ## 设备连接
 
@@ -261,6 +271,6 @@ XPinPerfTest 使用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识�
 
 ## 构建时依赖 XPinCore
 
-本版使用 XPinCore v0.0.5，可从 [GitHub](https://github.com/xbwsh/XPinCore/tree/v0.0.5) 或 [Gitee](https://gitee.com/xbwsh/XPinCore/tree/v0.0.5) 获取源码。
+本版使用 XPinCore v0.0.6，可从 [GitHub](https://github.com/xbwsh/XPinCore/tree/v0.0.6) 或 [Gitee](https://gitee.com/xbwsh/XPinCore/tree/v0.0.6) 获取源码。
 
 在同一父目录下放置本仓库和 `XPinCore/`，目录名保留不变。运行 `./scripts/test.sh` 和 `./scripts/build-app.sh --dev`。构建脚本通过 SwiftPM 静态链接公共库，Rust 助手直接引用公共 Bonjour 模块。运行应用无需安装公共库。每个应用单独管理更新签名、设备会话和记录。两个新版同时运行时，同一台设备允许并行读取，采集中会阻止另一端重启调试服务或移除正在使用的 HDC 连接。

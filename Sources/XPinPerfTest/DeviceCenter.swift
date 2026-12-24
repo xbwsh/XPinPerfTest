@@ -72,12 +72,15 @@ final class DeviceCenter: ObservableObject {
         notice = Notice(title: "本地记录保存或读取失败", message: "请及时导出 Excel，并检查可用空间。"+reason)
     }
 
+    var onMonitoringChange: (() -> Void)?
+
     private func configure(_ monitor: Monitor) {
         monitor.store = store
         monitor.shouldUnload = { [weak self] record in self?.selected !== record }
         monitor.onSaveFailure = { [weak self] reason in self?.storageWarning(reason) }
         monitor.onStateChange = { [weak self, weak monitor] in
             if let monitor { self?.touch(monitor) }
+            self?.onMonitoringChange?()
             self?.objectWillChange.send()
         }
         monitor.onArchive = { [weak self] record in
@@ -219,6 +222,7 @@ final class DeviceCenter: ObservableObject {
     func beginShutdown() -> Task<Void, Never> {
         if let shutdownTask { return shutdownTask }
         shuttingDown = true
+        discoveryTasks.shutdown()
         probeTask?.cancel()
         stopAll()
         let task = Task.detached(priority: .userInitiated) { [adb, hdc, store] in
@@ -396,7 +400,7 @@ final class DeviceCenter: ObservableObject {
 
     private func probeHistory(_ peers: [WirelessPeer], now: TimeInterval) async {
         guard !running, !Task.isCancelled else { return }
-        let services = peers.contains { $0.platform == .android } ? await adb?.advertisedServices() ?? "" : ""
+        let services = peers.contains { $0.platform == .android } ? await adb?.historyServices() ?? "" : ""
         let probe = linkProbe
         var addresses: [String: [WirelessPeer]] = [:]
         let visible = (lastDiscovery?.devices ?? []) + devices
@@ -529,26 +533,33 @@ final class DeviceCenter: ObservableObject {
         } else if scanning || wirelessBusy {
             return
         }
-        await scan(background: !userInitiated, checking: peer)
+        let discovery: DebugDiscovery = userInitiated && includeDetached ? .explicit : .automatic
+        await scan(background: !userInitiated, checking: peer, discovery: discovery)
         if userInitiated { refreshing = false }
         if !running { await checkHistory(force: userInitiated, only: peer?.id) }
     }
 
-    private func scan(background: Bool = false, checking peer: WirelessPeer? = nil) async {
+    private let discoveryTasks = DiscoveryTasks()
+
+    private func scan(background: Bool = false, checking peer: WirelessPeer? = nil, discovery: DebugDiscovery = .automatic) async {
+        await discoveryTasks.run { await self.performScan(background: background, checking: peer, discovery: discovery) }
+    }
+
+    private func performScan(background: Bool, checking peer: WirelessPeer?, discovery: DebugDiscovery) async {
         while scanning, !shuttingDown, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
         guard !shuttingDown, !Task.isCancelled else { return }
         scanning = true
         defer { scanning = false }
         syncHistory()
         let skipped = detached
-        async let android = Self.androidScan(adb: adb,
+        async let android = Self.androidScan(adb: adb, discovery: discovery,
                                             excludingUSB: skipped[.android] ?? [])
         // Keep per-session hints for a paired phone when usbmuxd drops its Wi-Fi row.
         let activeIDs = monitors.filter { !$0.isArchived && $0.device.platform == .iPhone }.map { $0.device.id }
         let pairedIDs = running ? [] : remembered.prefix(5).filter { $0.platform == .iPhone && !$0.paused && !$0.address.isEmpty }.map { $0.address }
         let known = activeIDs + (peer.map { $0.platform == .iPhone ? ["wifi:" + $0.serial] : [] } ?? pairedIDs)
         async let apple = Self.iosScan(ios, known: known, excluding: Array(skipped[.iPhone] ?? []))
-        async let harmony = Self.harmonyScan(hdc, excluding: skipped[.harmonyOS] ?? [])
+        async let harmony = Self.harmonyScan(hdc, discovery: discovery, excluding: skipped[.harmonyOS] ?? [])
         let (a, i, h) = await (android, apple, harmony)
         guard !shuttingDown, !Task.isCancelled else { return }
         reconcile(Scan(devices: a.devices + i.devices + h.devices, issues: a.issues + i.issues + h.issues,
@@ -568,20 +579,20 @@ final class DeviceCenter: ObservableObject {
         }
     }
 
-    nonisolated private static func harmonyScan(_ hdc: HDC?, excluding skipped: Set<String>) async -> Scan {
+    nonisolated private static func harmonyScan(_ hdc: HDC?, discovery: DebugDiscovery, excluding skipped: Set<String>) async -> Scan {
         guard let hdc else { return Scan(harmonyComplete: false) }
         do {
-            return Scan(devices: try await hdc.devices(excluding: skipped))
+            return Scan(devices: try await hdc.devices(excluding: skipped, discovery: discovery))
         } catch {
             return Scan(issues: ["Harmony · \(error.localizedDescription)"], harmonyComplete: false)
         }
     }
 
-    nonisolated private static func androidScan(adb: ADB?,
+    nonisolated private static func androidScan(adb: ADB?, discovery: DebugDiscovery,
                                                excludingUSB: Set<String>) async -> Scan {
         guard let adb else { return Scan(issues: ["找不到 ADB"], androidComplete: false) }
         do {
-            return Scan(devices: try await adb.devices(excludingUSB: excludingUSB))
+            return Scan(devices: try await adb.devices(excludingUSB: excludingUSB, discovery: discovery))
         } catch {
             let devices = await adb.privateDevices()
             return Scan(devices: devices, issues: ["Android · \(error.localizedDescription)"], androidComplete: false)
@@ -929,7 +940,7 @@ final class DeviceCenter: ObservableObject {
             }
             do { try await hdc.disconnect(device) }
             catch {
-                let result = await Self.harmonyScan(hdc, excluding: detached[.harmonyOS] ?? [])
+                let result = await Self.harmonyScan(hdc, discovery: .existingOnly, excluding: detached[.harmonyOS] ?? [])
                 if !shuttingDown && !Task.isCancelled { reconcile(result, only: .harmonyOS) }
                 throw error
             }
@@ -1005,7 +1016,7 @@ final class DeviceCenter: ObservableObject {
     // still be recording, or take several seconds to answer a discovery probe.
     @discardableResult
     private func refreshAndroidAfterDisconnect() async -> Bool {
-        let result = await Self.androidScan(adb: adb,
+        let result = await Self.androidScan(adb: adb, discovery: .existingOnly,
                                             excludingUSB: detached[.android] ?? [])
         guard !shuttingDown, !Task.isCancelled else { return false }
         reconcile(result, only: .android)

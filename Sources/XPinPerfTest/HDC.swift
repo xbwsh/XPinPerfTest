@@ -9,7 +9,13 @@ actor HDC {
     private var pending: Task<String, Error>?
     private var closed = false
 
-    init(executable: URL) {
+    // Only the bundled build is known to support the unpublished -p switch.
+    nonisolated private let bundled: Bool
+    nonisolated private let managed: Bool
+
+    init(executable: URL, managed: Bool = false, bundled: Bool = false) {
+        self.managed = managed
+        self.bundled = bundled
         self.executable = executable
     }
 
@@ -18,18 +24,18 @@ actor HDC {
     static func locate(resources: URL? = Bundle.main.resourceURL,
                        environment env: [String: String] = ProcessInfo.processInfo.environment) -> HDC? {
         let fm = FileManager.default
-        func tool(at path: String?) -> HDC? {
+        func tool(at path: String?, bundled: Bool = false) -> HDC? {
             var directory: ObjCBool = false
             guard let path, path.hasPrefix("/"), fm.fileExists(atPath: path, isDirectory: &directory),
                   !directory.boolValue, fm.isExecutableFile(atPath: path) else { return nil }
-            return HDC(executable: URL(fileURLWithPath: path))
+            return HDC(executable: URL(fileURLWithPath: path), managed: true, bundled: bundled)
         }
         // The shipped host loads libusb relative to its own executable. An
         // explicit override wins, just like XPIN_ADB. Avoid probing external
         // SDK directories at startup when the bundled tool is available.
         if let override = tool(at: AppSettings(environment: env)["HDC"]) { return override }
         if let resources, fm.isReadableFile(atPath: resources.appendingPathComponent("libusb-1.0.0.dylib").path),
-           let bundled = tool(at: resources.appendingPathComponent("hdc").path) {
+           let bundled = tool(at: resources.appendingPathComponent("hdc").path, bundled: true) {
             return bundled
         }
         let home = fm.homeDirectoryForCurrentUser.path
@@ -56,7 +62,8 @@ actor HDC {
     }
 
     nonisolated private func run(_ args: [String], timeout: Double = 5) async throws -> String {
-        let output = try await Subprocess.run(executable, args, timeout: timeout)
+        let command = bundled && args.first != "list" && args.first != "-p" ? ["-p"] + args : args
+        let output = try await Subprocess.run(executable, command, timeout: timeout)
             .replacingOccurrences(of: "\r", with: "")
         let first = output.prefix(100).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if first.hasPrefix("[fail]") || first.hasPrefix("[error]") || first.hasPrefix("connect failed") ||
@@ -101,8 +108,14 @@ actor HDC {
         return found
     }
 
-    nonisolated private func targets() async throws -> [TestDevice] {
-        try Self.targets(await run(["list", "targets", "-v"]))
+    private func targets(discovery: DebugDiscovery = .explicit) async throws -> [TestDevice] {
+        var args = ["list", "targets", "-v"]
+        if managed {
+            guard let command = try await discovery.hdcListArguments(bundled: bundled) else { return [] }
+            args = command
+        }
+        guard !closed || discovery == .existingOnly else { throw CancellationError() }
+        return try Self.targets(await run(args))
     }
 
     nonisolated private func describe(_ target: TestDevice) async throws -> TestDevice {
@@ -138,8 +151,8 @@ actor HDC {
         return device
     }
 
-    func devices(excluding skipped: Set<String> = [], only scope: String? = nil) async throws -> [TestDevice] {
-        let list = try await targets().filter { !skipped.contains($0.id) && (scope == nil || $0.id == scope) }
+    func devices(excluding skipped: Set<String> = [], only scope: String? = nil, discovery: DebugDiscovery = .explicit) async throws -> [TestDevice] {
+        let list = try await targets(discovery: discovery).filter { !skipped.contains($0.id) && (scope == nil || $0.id == scope) }
         var result = list
         let indices = list.indices.filter { list[$0].state == "device" }
         for start in stride(from: 0, to: indices.count, by: 4) {
@@ -429,7 +442,8 @@ actor HDC {
         _ = await pending?.result
         let links = owned
         owned.removeAll()
-        guard !links.isEmpty, let current = try? await targets() else { return }
+        guard !links.isEmpty, !managed || bundled,
+              let current = try? await targets(discovery: .existingOnly) else { return }
         await withTaskGroup(of: Void.self) { group in
             for target in current where target.isWireless && target.state == "device" {
                 guard let identity = links[target.id] else { continue }

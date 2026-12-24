@@ -11,7 +11,7 @@ struct XPinPerfTestApp: App {
     var body: some Scene {
         Window("XPinPerfTest", id: "dashboard") {
             Dashboard(center: lifecycle.center, requestInstall: lifecycle.requestInstall)
-                .background(DashboardCloseHandler())
+                .background(CaptureWindowHandler())
                 .frame(minWidth: 980, minHeight: 700)
         }
         .defaultSize(width: 1180, height: 828)
@@ -24,6 +24,7 @@ struct XPinPerfTestApp: App {
                 }
             }
         }
+        CaptureMenu("性能测试", systemImage: "waveform.path.ecg")
     }
 }
 
