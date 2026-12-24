@@ -159,6 +159,7 @@ struct Dashboard: View {
             .motion(center.selection)
         }
         .background(canvas.ignoresSafeArea())
+        .tint(accent)
         .onAppear {
             if automaticTasks { CapturePresence.shared.start() }
             appearance.apply()

@@ -1,0 +1,14 @@
+diff --git a/Sources/XPinCore/Style.swift b/Sources/XPinCore/Style.swift
+index e3b5720..45f98a5 100644
+--- a/Sources/XPinCore/Style.swift
++++ b/Sources/XPinCore/Style.swift
+@@ -45,7 +45,8 @@ public enum XPin {
+     public static let background = pair(0xF5F7FA, 0x0D1116)
+     public static let surface = pair(0xFFFFFF, 0x171D24)
+     public static let rail = pair(0xEDF1F5, 0x13171D)
+-    public static let brand = pair(0x008F78, 0x52DEBF)
++    public static let brand = Bundle.main.object(forInfoDictionaryKey: "XPinBrandColor") as? String == "blue"
++        ? pair(0x1565CE, 0x73BAFF) : pair(0x008F78, 0x52DEBF)
+     public static let muted = pair(0x546476, 0x9EB0BD)
+     public static let warning = pair(0x994C00, 0xFFAB42)
+     public static let danger = pair(0xB82C35, 0xFF8580)

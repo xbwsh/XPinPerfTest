@@ -55,10 +55,23 @@ install -m 644 LICENSE "$work/image/LICENSE.txt"
 cat > "$work/image/使用说明.txt" <<TXT
 XPinPerfTest ${version}（${arch}，macOS 13 及以上）
 
-安装：
-1. 把 XPinPerfTest 拖到「应用程序」文件夹。
-2. 首次打开前请确认安装包来源和校验结果。
-3. 开源协议为 GNU GPL 3.0。应用内可从「帮助」查看协议，源码见 https://github.com/xbwsh/XPinPerfTest
+安装与首次打开
+本应用使用本地签名，未经 Apple 公证。请确认安装包来自以下项目的发布页：
+https://github.com/xbwsh/XPinPerfTest/releases
+https://gitee.com/xbwsh/XPinPerfTest/releases
+
+1. 将 XPinPerfTest 拖到本窗口中的 Applications（应用程序）快捷方式，复制完成后在「应用程序」中双击打开。
+   如果安装在默认位置，也可以在「终端」复制执行以下命令启动：
+   open "/Applications/XPinPerfTest.app"
+2. 如果 macOS 提示无法验证开发者，且你已核实来源并信任此版本，请打开「系统设置」→「隐私与安全性」，向下滚动到「安全性」。
+   也可以在「终端」执行以下命令打开设置页：
+   open "x-apple.systempreferences:com.apple.preference.security"
+3. 核对被阻止的应用名称为 XPinPerfTest，点击「仍要打开」，再按系统提示确认「打开」。
+
+如果系统提示应用「已损坏」或「将损坏你的电脑」，请停止安装，从项目发布页重新下载并核实文件。不要关闭系统安全保护。
+Apple 说明：https://support.apple.com/zh-cn/102445
+
+开源协议为 GNU GPL 3.0。应用内可从「帮助」查看协议。
 
 Android：
 - 应用已内置 adb，目标 Mac 无需另装 Android Platform Tools。
@@ -87,6 +100,7 @@ Harmony
 - 把 XPinPerfTest 放到「应用程序」或 ~/Applications 后，可在应用内通过「检查更新」自动下载、校验并重启安装（同版本优先 Gitee，失败回退 GitHub）。
 - 从 DMG 直接运行或位于桌面/文稿/下载目录时，macOS 不允许自动替换，请先拖入「应用程序」。
 TXT
+ln -s /Applications "$work/image/Applications"
 /usr/bin/hdiutil create -volname "XPinPerfTest" -srcfolder "$work/image" -ov -format UDZO "$dmg" >/dev/null
 checker="$PWD/scripts/publish-gitee.sh"
 ( cd "$work" && "$checker" "$version" --arch "$arch" --check )

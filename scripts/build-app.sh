@@ -72,9 +72,10 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>NSHumanReadableCopyright</key><string>Copyright © 2026 xbwsh · GNU GPL v3.0</string>
     <key>CFBundleExecutable</key><string>XPinPerfTest</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>XPinBrandColor</key><string>blue</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.8</string>
-    <key>CFBundleVersion</key><string>8</string>
+    <key>CFBundleShortVersionString</key><string>0.0.9</string>
+    <key>CFBundleVersion</key><string>9</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>

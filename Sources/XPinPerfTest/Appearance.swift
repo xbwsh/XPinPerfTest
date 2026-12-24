@@ -37,6 +37,6 @@ let muted = XPin.muted
 let hairline = XPin.line
 let warningColor = XPin.warning
 let destructiveFill = XPin.danger
-let cpuColor = XPin.blue
+let cpuColor = adaptive(0x007D83, 0x49D5D7)
 let lowColor = adaptive(0x7344BA, 0xBFA3FF)
 let powerColor = adaptive(0x996000, 0xFAC973)

@@ -116,7 +116,12 @@ struct Release {
             try run("/usr/bin/hdiutil", ["detach", mount.path])
             throw ReleaseError("DMG 内的应用校验失败或与 ZIP 不一致")
         }
+        let shortcut = mount.appendingPathComponent("Applications")
+        let destination = try? fm.destinationOfSymbolicLink(atPath: shortcut.path)
         try run("/usr/bin/hdiutil", ["detach", mount.path])
+        guard destination == "/Applications" else {
+            throw ReleaseError("DMG 缺少 Applications 快捷方式或目标路径错误")
+        }
         return files
     }
 

@@ -255,4 +255,6 @@ XPinPerfTest 使用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识�
 
 本版使用 XPinCore v0.0.3，可从 [GitHub](https://github.com/xbwsh/XPinCore/tree/v0.0.3) 或 [Gitee](https://gitee.com/xbwsh/XPinCore/tree/v0.0.3) 获取源码。
 
+v0.0.9 在上述核心版本上增加蓝色主题支持。首次使用原版 v0.0.3 构建时，在本仓库根目录执行 `git -C ../XPinCore apply < scripts/xpincore-blue.patch`。已支持 `XPinBrandColor` 的核心无需重复应用。核心版本信息会标明本地修改。
+
 在同一父目录下放置本仓库和 `XPinCore/`，目录名保留不变。运行 `./scripts/test.sh` 和 `./scripts/build-app.sh --dev`。构建脚本通过 SwiftPM 静态链接公共库，Rust 助手直接引用公共 Bonjour 模块。运行应用无需安装公共库。每个应用单独管理更新签名、设备会话和记录。两个新版同时运行时，同一台设备允许并行读取，采集中会阻止另一端重启调试服务或移除正在使用的 HDC 连接。
