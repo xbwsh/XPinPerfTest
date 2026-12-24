@@ -73,8 +73,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>XPinPerfTest</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.7</string>
-    <key>CFBundleVersion</key><string>7</string>
+    <key>CFBundleShortVersionString</key><string>0.0.8</string>
+    <key>CFBundleVersion</key><string>8</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
@@ -92,6 +92,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 /usr/bin/plutil -insert XPinBuildChannel -string "$channel" "$app/Contents/Info.plist"
 ./scripts/check-ios.sh "$app"
+bash ../XPinCore/version-resource.sh "$app"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 if [ -d "$dest" ]; then mv "$dest" "$work/previous.app"; fi

@@ -99,6 +99,20 @@ final class DeviceCenter: ObservableObject {
     @Published private(set) var wirelessRetry: WirelessRetry?
     @Published private(set) var shuttingDown = false
 
+    private var lastDiscovery: Scan?
+
+    func diagnostics() -> ConnectionDiagnostics {
+        var incomplete = Set<DevicePlatform>()
+        if let scan = lastDiscovery {
+            if !scan.androidComplete { incomplete.insert(.android) }
+            if !scan.harmonyComplete { incomplete.insert(.harmonyOS) }
+            if !scan.usbComplete || !scan.wifiComplete { incomplete.insert(.iPhone) }
+        }
+        return ConnectionDiagnostics(adb: adb?.executable, hdc: hdc?.executable, helper: ios?.executable,
+                                     wireless: adb?.diagnosticServer, scanned: lastDiscovery?.devices,
+                                     visible: devices, incomplete: incomplete)
+    }
+
     private let adb: ADB?
     private var ios: IOSBridge?
     private var hdc: HDC?
@@ -573,6 +587,7 @@ final class DeviceCenter: ObservableObject {
     func reconcile(_ scan: Scan, background: Bool = false, only platform: DevicePlatform? = nil,
                    onlyAddress: String? = nil) {
         if onlyAddress == nil && (platform == nil || platform == .harmonyOS) { harmonyScanSucceeded = scan.harmonyComplete }
+        if platform == nil && onlyAddress == nil { lastDiscovery = scan }
         hasSearched = true
         // A scan already in flight at the time of a local detach may still
         // return the old transport. Filter again before creating monitors.

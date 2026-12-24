@@ -104,6 +104,7 @@ struct ADB: Sendable, AndroidLink {
     let executable: URL
     private let identityCache = IdentityCache()
     private let wireless: WirelessADBServer
+    var diagnosticServer: WirelessADBServer { wireless }
     private var sessionID: UUID?
     private var pinnedTransport: Int?
 

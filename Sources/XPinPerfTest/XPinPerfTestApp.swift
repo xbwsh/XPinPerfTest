@@ -65,11 +65,14 @@ struct Dashboard: View {
                         .disabled(center.refreshing || center.wirelessBusy)
                     ManualConnectionButton(center: center)
                 }.padding(.horizontal, 12)
+                ConnectionDiagnosticsButton(empty: center.hasSearched && center.connected.isEmpty && !center.refreshing,
+                                            snapshot: center.diagnostics)
                 DeviceSidebar(center: center)
                 Rectangle().fill(hairline).frame(height: 1)
                 HStack(spacing: 8) {
-                    Text("v\(appVersion)").font(.caption.monospacedDigit())
-                        .foregroundStyle(muted).textSelection(.enabled)
+                    VersionInfoButton(checking: checkingUpdate || preparingUpdate) {
+                        Task { await checkForUpdates(manual: true) }
+                    }
                     Menu {
                         Picker("外观", selection: $appearance) {
                             ForEach(AppAppearance.allCases) { mode in
@@ -77,12 +80,12 @@ struct Dashboard: View {
                             }
                         }.pickerStyle(.inline)
                     } label: {
-                        Image(systemName: appearance.symbol).frame(width: 20, height: 24)
+                        Image(systemName: appearance.symbol).foregroundStyle(accent).frame(width: 20, height: 24)
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .foregroundStyle(muted)
+                    .foregroundStyle(accent).tint(accent)
                     .help("外观 · \(appearance.title)")
                     .accessibilityLabel("外观")
                     .accessibilityValue(appearance.title)
@@ -95,12 +98,12 @@ struct Dashboard: View {
                                 if let progress = updateProgress {
                                     ProgressView(value: progress)
                                         .progressViewStyle(.linear)
-                                        .frame(width: 64)
+                                        .frame(minWidth: 24, maxWidth: 54)
                                     Text("\(Int((progress * 100).rounded()))%")
                                         .font(.system(.caption, design: .monospaced))
                                 } else {
                                     ProgressView().controlSize(.small)
-                                    Text(preparingStage.isEmpty ? "更新中" : preparingStage)
+                                    Text("更新中").help(preparingStage)
                                 }
                             }
                         } else if checkingUpdate {
@@ -109,16 +112,14 @@ struct Dashboard: View {
                                 Text("检查中")
                             }
                         } else if let prepared = pendingPrepared {
-                            Label("安装 v\(prepared.release.version)", systemImage: "arrow.down.circle.fill")
-                                .foregroundStyle(accent)
+                            UpdateVersionLabel(action: "安装", version: prepared.release.version)
                         } else if let release = availableRelease {
-                            Label("发现 v\(release.version)", systemImage: "arrow.down.circle.fill")
-                                .foregroundStyle(accent)
+                            UpdateVersionLabel(action: "更新", version: release.version)
                         } else {
                             Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
                         }
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(.plain).foregroundStyle(accent).lineLimit(1)
                     .font(.caption)
                     .disabled(checkingUpdate || preparingUpdate)
                     .help("检查 Gitee 和 GitHub 上的最新版本")
@@ -128,15 +129,15 @@ struct Dashboard: View {
                     Button {
                         chooseLocalUpdate()
                     } label: {
-                        Image(systemName: "folder")
+                        Image(systemName: "folder").frame(width: 22, height: 24).contentShape(Rectangle())
                             .accessibilityLabel("从文件更新…")
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(.plain).foregroundStyle(accent).lineLimit(1)
                     .font(.caption)
                     .disabled(checkingUpdate || preparingUpdate)
                     .help("选择已下载的更新 zip（同目录需有同名 .sig 签名文件）")
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 14)
                 .frame(height: 50)
             }
             .frame(width: 256)
