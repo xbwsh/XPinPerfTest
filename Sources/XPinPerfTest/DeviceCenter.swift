@@ -90,6 +90,7 @@ final class DeviceCenter: ObservableObject {
     @Published var notice: Notice?
     @Published private(set) var refreshing = false
     @Published private(set) var hasSearched = false
+    private let disconnectedHint = "设备已断开。\n点击「查找设备」刷新列表。"
     @Published private(set) var deviceMessage = ""
     @Published private var wirelessTarget: WirelessTarget?
     var wirelessBusy: Bool { wirelessTarget != nil }
@@ -168,7 +169,6 @@ final class DeviceCenter: ObservableObject {
     func select(_ monitor: Monitor) {
         guard monitors.contains(where: { $0 === monitor }) else { return }
         touch(monitor)
-        if monitor.connection == .online { promote(monitor.device) }
         guard selected !== monitor else { return }
         if monitor.connection == .online && monitor.awaitingHarmonyIdentity {
             notice = Notice(title: "正在确认 Harmony 设备", message: "身份确认后即可切换或采集，请保持手机解锁并确认调试授权。")
@@ -198,7 +198,6 @@ final class DeviceCenter: ObservableObject {
         guard !shuttingDown, !wirelessBusy, otherRecording(on: monitor) == nil,
               connected.contains(where: { $0 === monitor }) else { return }
         probeTask?.cancel()
-        promote(monitor.device)
         monitor.start()
     }
 
@@ -233,7 +232,7 @@ final class DeviceCenter: ObservableObject {
     }
 
     private var sharedHistory: WirelessHistoryStore?
-    private var syncing = false
+    private var connections = ConnectionHistory()
 
     private func syncHistory(importLegacy: Bool = false, adding: [WirelessPeer] = [], forgetting: Set<String> = []) {
         guard let store = sharedHistory else { return }
@@ -246,8 +245,6 @@ final class DeviceCenter: ObservableObject {
                 copy.paused = paused.contains(peer.id)
                 return copy
             }
-            syncing = true
-            defer { syncing = false }
             if remembered != local { remembered = local }
             preferences?.set(true, forKey: "sharedHistoryImported")
         } catch { NSLog("历史设备同步失败 %@", error.localizedDescription) }
@@ -256,13 +253,6 @@ final class DeviceCenter: ObservableObject {
     private var preferences: UserDefaults?
     @Published private(set) var remembered: [WirelessPeer] = [] {
         didSet {
-            if !syncing, sharedHistory != nil {
-                let old = Dictionary(oldValue.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-                let promoted = oldValue.count == remembered.count && oldValue.first?.id != remembered.first?.id
-                let changed = remembered.filter { !$0.paused && (old[$0.id] != $0 || (promoted && $0.id == remembered.first?.id)) }
-                let removed = Set(old.keys).subtracting(remembered.map(\.id))
-                if !changed.isEmpty || !removed.isEmpty { syncHistory(adding: changed, forgetting: removed) }
-            }
             if let data = try? JSONEncoder().encode(remembered) {
                 preferences?.set(data, forKey: "wirelessPeers.v1")
             }
@@ -319,46 +309,66 @@ final class DeviceCenter: ObservableObject {
     }
 
     var offlinePeers: [WirelessPeer] {
-        let online = Set(devices.compactMap { WirelessPeer($0)?.id })
-        return remembered.filter { !online.contains($0.id) }
+        ConnectionHistory.offline(remembered, connected: devices)
     }
 
-    // A passive rescan must not undo a forget or address change made by the other app.
-    private var lastObserved: [String: WirelessPeer] = [:]
-    private func remember(_ devices: [TestDevice]) {
-        var known = Dictionary(remembered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var added: [WirelessPeer] = []
-        for device in devices {
-            guard let peer = WirelessPeer(device) else { continue }
-            if sharedHistory != nil {
-                guard lastObserved[peer.id] != peer || known[peer.id]?.paused == true else { continue }
-                lastObserved[peer.id] = peer
-            }
-            if known[peer.id] == nil { added.append(peer) }
-            known[peer.id] = peer
-            if availability[peer.id] != nil { availability.removeValue(forKey: peer.id) }
-            probeSchedule.removeValue(forKey: peer.id)
+    var sidebarPeers: [WirelessPeer] {
+        ConnectionHistory.sidebarPeers(remembered, displayed: monitors.filter { $0.connection != .offline }.map(\.device))
+    }
+
+    var sidebarMonitors: [Monitor] {
+        // Keep one stable slot per phone without changing the underlying capture transports.
+        var rows: [Monitor] = []
+        func rank(_ item: Monitor) -> (Int, Int, Int, Int) {
+            (item.running ? 1 : 0, item.connection == .online ? 1 : 0,
+             item.id == selection ? 1 : 0, item.device.isWireless ? 1 : 0)
         }
-        let updated = added + remembered.compactMap { known[$0.id] }
-        if updated != remembered { remembered = updated }
+        for monitor in monitors where monitor.connection != .offline {
+            if let index = rows.firstIndex(where: { $0.device.samePhone(as: monitor.device) }) {
+                if rank(monitor) > rank(rows[index]) { rows[index] = monitor }
+            } else {
+                rows.append(monitor)
+            }
+        }
+        return rows
     }
 
-    private func promote(_ device: TestDevice) {
-        guard let peer = WirelessPeer(device), remembered.first != peer else { return }
-        remembered = [peer] + remembered.filter { $0.id != peer.id }
+    private func rememberConnections() {
+        let paused = Set(remembered.filter(\.paused).map(\.id))
+        let arrivals = connections.arrivals(devices).filter { !$0.address.isEmpty || !paused.contains($0.id) }
+        guard !arrivals.isEmpty else { return }
+        for peer in arrivals {
+            availability[peer.id] = nil
+            probeSchedule[peer.id] = nil
+        }
+        if sharedHistory != nil {
+            for peer in arrivals {
+                if let index = remembered.firstIndex(where: { $0.id == peer.id && $0.paused }) {
+                    remembered[index].paused = false
+                }
+            }
+            syncHistory(adding: arrivals)
+        } else {
+            remembered = ConnectionHistory.merging(arrivals, into: remembered)
+        }
     }
 
     func forget(_ peer: WirelessPeer) {
-        remembered.removeAll { $0.id == peer.id }
+        if sharedHistory != nil { syncHistory(forgetting: [peer.id]) }
+        else { remembered.removeAll { $0.id == peer.id } }
         probeSchedule.removeValue(forKey: peer.id)
         availability.removeValue(forKey: peer.id)
     }
 
+    private var detachedUSB: [String: String] = [:]
+
     private func markDetached(_ device: TestDevice) {
-        guard let peer = WirelessPeer(device),
+        guard let peer = WirelessPeer.verified(device),
               let index = remembered.firstIndex(where: { $0.id == peer.id }) else { return }
-        remembered[index].paused = true
+        if device.isWireless { remembered[index].paused = true }
+        else { detachedUSB[peer.id] = device.id }
         availability[peer.id] = .detached
+        _ = connections.arrivals(devices.filter { $0 != device })
     }
 
     func discoverAtLaunch() async {
@@ -369,11 +379,11 @@ final class DeviceCenter: ObservableObject {
 
     var linkProbe: @Sendable (String) async -> Bool = { await LinkProbe.reachable($0) }
 
-    func checkHistory(now: TimeInterval = ProcessInfo.processInfo.systemUptime, force: Bool = false) async {
+    func checkHistory(now: TimeInterval = ProcessInfo.processInfo.systemUptime, force: Bool = false, only: String? = nil) async {
         guard probeTask == nil, !running, !shuttingDown, !wirelessBusy else { return }
         let offline = offlinePeers
         let peers = offline.enumerated().compactMap { index, peer -> WirelessPeer? in
-            guard index < 5 || visibleHistory.contains(peer.id) else { return nil }
+            guard only.map({ $0 == peer.id }) ?? (index < 5 || visibleHistory.contains(peer.id)) else { return nil }
             guard force || now >= (probeSchedule[peer.id]?.next ?? 0) else { return nil }
             return peer
         }
@@ -389,19 +399,16 @@ final class DeviceCenter: ObservableObject {
         let services = peers.contains { $0.platform == .android } ? await adb?.advertisedServices() ?? "" : ""
         let probe = linkProbe
         var addresses: [String: [WirelessPeer]] = [:]
-        let occupied = Set(devices.filter(\.isWireless).map(\.id))
+        let visible = (lastDiscovery?.devices ?? []) + devices
         for peer in peers where remembered.contains(peer) {
             guard !running, !wirelessBusy, !Task.isCancelled, !shuttingDown else { return }
-            guard let address = peer.endpoint(services: services) else {
-                availability[peer.id] = peer.paused ? .detached : .unknown
+            switch ConnectionHistory.probe(peer, services: services, visible: visible) {
+            case .result(let state):
+                availability[peer.id] = state
                 probeSchedule[peer.id, default: RetrySchedule()].update(now: now, reachable: false)
-                continue
+            case .endpoint(let address):
+                addresses[address, default: []].append(peer)
             }
-            if occupied.contains(address) {
-                availability[peer.id] = .changed
-                continue
-            }
-            addresses[address, default: []].append(peer)
         }
         let keys = Array(addresses.keys)
         for start in stride(from: 0, to: keys.count, by: 4) {
@@ -422,11 +429,29 @@ final class DeviceCenter: ObservableObject {
         }
     }
 
+    func historyAction(_ peer: WirelessPeer, action: HistoryAction) async {
+        guard !refreshing, !wirelessBusy, !shuttingDown, offlinePeers.contains(peer) else { return }
+        if action.requestsConnection {
+            guard ConnectionHistory.status(peer, last: availability[peer.id], detached: false).action == action else { return }
+            await reconnect(peer)
+            return
+        }
+        if let usb = detachedUSB.removeValue(forKey: peer.id) { detached[peer.platform]?.remove(usb) }
+        await refreshDevices(includeDetached: false, checking: peer)
+        if offlinePeers.contains(peer), availability[peer.id] != .reachable, !shuttingDown {
+            notice = Notice(title: "未连接「\(peer.name)」", message: peer.connectionGuide)
+        }
+    }
+
+    private func canReconnect(_ peer: WirelessPeer) -> Bool {
+        remembered.contains(peer) && !devices.contains { WirelessPeer($0)?.id == peer.id }
+    }
+
     func reconnect(_ peer: WirelessPeer) async {
-        guard !shuttingDown, !refreshing, !wirelessBusy, offlinePeers.contains(peer) else { return }
+        guard !shuttingDown, !refreshing, !wirelessBusy, canReconnect(peer) else { return }
         availability[peer.id] = .connecting
         await performLink("正在重连…", target: .phone(peer.device)) {
-            guard offlinePeers.contains(peer) else { throw CancellationError() }
+            guard canReconnect(peer) else { throw CancellationError() }
             let device: TestDevice
             switch peer.platform {
             case .android:
@@ -451,7 +476,8 @@ final class DeviceCenter: ObservableObject {
         guard !shuttingDown else { return }
         if !wirelessSuccess {
             availability[peer.id] = .failed
-            notice = Notice(title: "无法重连「\(peer.name)」", message: wirelessMessage)
+            if peer.platform == .android { wirelessRetry = nil }
+            notice = Notice(title: "无法重连「\(peer.name)」", message: wirelessMessage + "\n" + peer.connectionGuide)
         }
     }
 
@@ -490,12 +516,12 @@ final class DeviceCenter: ObservableObject {
         }
     }
 
-    func refreshDevices(userInitiated: Bool = true, includeDetached: Bool = true) async {
+    func refreshDevices(userInitiated: Bool = true, includeDetached: Bool = true, checking peer: WirelessPeer? = nil) async {
         guard !shuttingDown else { return }
         if userInitiated {
             guard !refreshing, !wirelessBusy else { return }
             refreshing = true
-            if includeDetached { detached.removeAll() }
+            if includeDetached { detached.removeAll(); detachedUSB.removeAll() }
             if locateTools {
                 if ios == nil { ios = IOSBridge.locate() }
                 if hdc == nil { hdc = HDC.locate() }
@@ -503,12 +529,12 @@ final class DeviceCenter: ObservableObject {
         } else if scanning || wirelessBusy {
             return
         }
-        await scan(background: !userInitiated)
+        await scan(background: !userInitiated, checking: peer)
         if userInitiated { refreshing = false }
-        if !running { await checkHistory(force: userInitiated) }
+        if !running { await checkHistory(force: userInitiated, only: peer?.id) }
     }
 
-    private func scan(background: Bool = false) async {
+    private func scan(background: Bool = false, checking peer: WirelessPeer? = nil) async {
         while scanning, !shuttingDown, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
         guard !shuttingDown, !Task.isCancelled else { return }
         scanning = true
@@ -519,8 +545,8 @@ final class DeviceCenter: ObservableObject {
                                             excludingUSB: skipped[.android] ?? [])
         // Keep per-session hints for a paired phone when usbmuxd drops its Wi-Fi row.
         let activeIDs = monitors.filter { !$0.isArchived && $0.device.platform == .iPhone }.map { $0.device.id }
-        let pairedIDs = running ? [] : remembered.prefix(5).filter { $0.platform == .iPhone && !$0.paused }.map { $0.address }
-        let known = activeIDs + pairedIDs
+        let pairedIDs = running ? [] : remembered.prefix(5).filter { $0.platform == .iPhone && !$0.paused && !$0.address.isEmpty }.map { $0.address }
+        let known = activeIDs + (peer.map { $0.platform == .iPhone ? ["wifi:" + $0.serial] : [] } ?? pairedIDs)
         async let apple = Self.iosScan(ios, known: known, excluding: Array(skipped[.iPhone] ?? []))
         async let harmony = Self.harmonyScan(hdc, excluding: skipped[.harmonyOS] ?? [])
         let (a, i, h) = await (android, apple, harmony)
@@ -611,7 +637,6 @@ final class DeviceCenter: ObservableObject {
         // return the old transport. Filter again before creating monitors.
         let visible = scan.devices.filter { detached[$0.platform]?.contains($0.id) != true }
         let online = uniqueDevices(visible)
-        remember(online)
         if let retry = wirelessRetry, let recovered = online.first(where: {
             $0.platform == .android && $0.isWireless && ADB.hostPart($0.id) == ADB.hostPart(retry.address)
                 && (retry.hardware == nil || $0.hardwareSerial == retry.hardware)
@@ -695,14 +720,15 @@ final class DeviceCenter: ObservableObject {
             }
         }
         prune()
+        rememberConnections()
         if visible.contains(where: { $0.platform == .harmonyOS && $0.state == "unauthorized" }) {
             deviceMessage = "请解锁 Harmony 设备，允许此电脑进行 HDC 调试。"
         } else if visible.contains(where: { $0.state == "unauthorized" }) {
             deviceMessage = "请解锁设备，允许 USB 调试或信任此电脑。"
         } else if monitors.contains(where: { $0.connection == .checking }) {
-            deviceMessage = "暂未检测到部分设备，正在重新确认连接。"
+            deviceMessage = scan.issues.joined(separator: "\n")
         } else if connected.isEmpty && detached.values.contains(where: { !$0.isEmpty }) {
-            deviceMessage = "已断开连接。点击「查找设备」可重新连接。"
+            deviceMessage = disconnectedHint
         } else if connected.isEmpty {
             deviceMessage = (["未找到在线设备，请检查连接后重试。"] + scan.issues).joined(separator: "\n")
         } else {
@@ -886,7 +912,7 @@ final class DeviceCenter: ObservableObject {
                 detached[device.platform, default: []].insert(device.id)
                 monitor.disconnect()
                 prune()
-                if connected.isEmpty { deviceMessage = "已断开连接。点击「查找设备」可重新连接。" }
+                if connected.isEmpty { deviceMessage = disconnectedHint }
                 return "已断开「\(displayName(for: device))」的 \(device.transport ?? "USB") 连接。"
             }
         } else if device.platform == .android {
@@ -912,7 +938,7 @@ final class DeviceCenter: ObservableObject {
             // Avoid a second probe of every phone while closing this one row.
             monitor.disconnect()
             prune()
-            if connected.isEmpty { deviceMessage = "已断开连接。" }
+            if connected.isEmpty { deviceMessage = disconnectedHint }
             return "已断开「\(displayName(for: device))」的 Wi-Fi 连接。"
         }
     }

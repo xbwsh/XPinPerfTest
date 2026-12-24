@@ -78,7 +78,7 @@ struct WirelessPanel: View {
         .padding(20)
         // Match the Android pairing page, including while waiting or retrying.
         .frame(width: 412, height: 296, alignment: .topLeading)
-        .background(panel.ignoresSafeArea())
+        .xpinPanelSurface()
         .alert("重启 XPinPerfTest 的无线 ADB 服务？", isPresented: Binding(
             get: { restartConfirmation != nil }, set: { if !$0 { restartConfirmation = nil } }
         ), presenting: restartConfirmation) { retry in

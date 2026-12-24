@@ -351,7 +351,7 @@ struct Regression {
             if mode == "occupied" { try mark("wifi"); try mark("replacement") }
             await center.refreshDevices()
             if mode == "shared" { try mark("wifi") }
-            guard let peer = center.offlinePeers.first(where: { $0.serial == id }) else { throw Failed("lost history") }
+            guard let peer = center.remembered.first(where: { $0.serial == id }) else { throw Failed("lost history") }
             if mode == "busy", let usb = center.connected.first {
                 usb.package = "com.example.game.hw"
                 center.start(usb)
@@ -402,7 +402,8 @@ struct Regression {
             await center.refreshDevices()
             guard let usb = center.devices.first(where: { !$0.isWireless }) else { throw Failed("USB missing") }
             if mode == "history" {
-                await center.reconnect(center.offlinePeers.first { $0.serial == "serial9" }!)
+                try require(!center.offlinePeers.contains { $0.serial == "serial9" }, "USB duplicated in history")
+                await center.reconnect(center.remembered.first { $0.serial == "serial9" }!)
                 try require(try !calls().contains("connect 192.168.2.99"), "used stale address")
             } else {
                 let confirm = await center.enableWireless(from: usb)
@@ -457,6 +458,10 @@ struct Regression {
         second.linkProbe = { _ in false }
         await second.checkHistory(force: true)
         try require(second.availability[row.id] == .unavailable, "offline status")
+        await second.historyAction(row, action: .recheck)
+        let checked = try String(contentsOf: calls, encoding: .utf8)
+        try require(!checked.contains("connect ") && !checked.contains("kill-server") &&
+                    !checked.contains("tcpip"), "history recheck altered transports")
         prefs.set(true, forKey: "autoReconnect")
         let third = center()
         await third.discoverAtLaunch()
@@ -508,7 +513,7 @@ struct Regression {
         await harmony.connectHarmonyWireless(address: key)
         guard let link = harmony.devices.first(where: { $0.isWireless }) else { throw Failed("HDC link") }
         await harmony.disconnect(link)
-        guard let old = harmony.offlinePeers.first else { throw Failed("missing Harmony history") }
+        guard let old = harmony.remembered.first(where: { $0.address == key }) else { throw Failed("missing Harmony history") }
         let replacement = dir.appendingPathComponent("replacement")
         try Data().write(to: replacement)
         await harmony.reconnect(old)
@@ -529,7 +534,8 @@ struct Regression {
         guard let pairedPhone = apple.devices.first(where: { $0.id == "wifi:phone" }) else { throw Failed("iPhone discovery") }
         await apple.disconnect(pairedPhone)
         await apple.refreshDevices(userInitiated: false, includeDetached: false)
-        guard let detached = apple.offlinePeers.first(where: { $0.address == pairedPhone.id }) else { throw Failed("iPhone detach") }
+        try require(!apple.offlinePeers.contains { $0.serial == "phone" }, "connected USB iPhone shown in history")
+        guard let detached = apple.remembered.first(where: { $0.address == pairedPhone.id && $0.paused }) else { throw Failed("iPhone detach") }
         let reopened = DeviceCenter(adb: nil, ios: IOSBridge(executable: bridgeURL), catalog: nil)
         reopened.loadHistory(prefs)
         reopened.linkProbe = { _ in false }
@@ -540,6 +546,19 @@ struct Regression {
         try require(targetArgs == "--only wifi:phone", "iPhone retry queried unrelated devices")
         try require(apple.wirelessSuccess && apple.selected?.device.id == pairedPhone.id && apple.offlinePeers.isEmpty,
                     "iPhone rediscovery")
+        guard let otherPhone = apple.devices.first(where: { $0.id == "wifi:other" }) else { throw Failed("second iPhone") }
+        apple.reconcile(.init(devices: [otherPhone]), background: true)
+        let pendingPhones = apple.sidebarMonitors.filter { $0.device.samePhone(as: pairedPhone) }
+        try require(apple.sidebarMonitors.count == 2 && pendingPhones.count == 1 &&
+                    pendingPhones.first?.connection == .checking && apple.sidebarPeers.isEmpty &&
+                    apple.deviceMessage.isEmpty, "checking iPhone duplicated in history")
+        apple.reconcile(.init(devices: [pairedPhone, otherPhone]), background: true)
+        try require(apple.sidebarMonitors.count == 2 && apple.sidebarPeers.isEmpty &&
+                    apple.sidebarMonitors.allSatisfy { $0.connection == .online }, "iPhone recovery duplicated")
+        apple.reconcile(.init(devices: []), background: true)
+        apple.reconcile(.init(devices: []), background: true)
+        try require(apple.sidebarMonitors.isEmpty && apple.sidebarPeers.contains { $0.serial == "phone" },
+                    "confirmed disconnect did not return iPhone to history")
         print("PASS: Harmony history identity, no tmode, iPhone detach and rediscovery")
         print("PASS: passive discovery, pairing identity, reachability, opt-in, disconnect, retry and forget")
     }

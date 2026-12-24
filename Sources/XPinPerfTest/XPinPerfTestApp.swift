@@ -58,37 +58,15 @@ struct Dashboard: View {
                 }
                 .padding(.horizontal, 15)
                 .padding(.top, 28)
-                .padding(.bottom, 19)
+                .padding(.bottom, 14)
 
+                DeviceSidebar(center: center, search: search)
                 HStack(spacing: 8) {
-                    FindDevicesButton(scanning: center.refreshing, action: search)
-                        .disabled(center.refreshing || center.wirelessBusy)
-                    ManualConnectionButton(center: center)
-                }.padding(.horizontal, 12)
-                ConnectionDiagnosticsButton(empty: center.hasSearched && center.connected.isEmpty && !center.refreshing,
-                                            snapshot: center.diagnostics)
-                DeviceSidebar(center: center)
-                Rectangle().fill(hairline).frame(height: 1)
-                HStack(spacing: 8) {
-                    VersionInfoButton(checking: checkingUpdate || preparingUpdate) {
+                    SidebarSettings(checking: checkingUpdate || preparingUpdate) {
                         Task { await checkForUpdates(manual: true) }
                     }
-                    Menu {
-                        Picker("外观", selection: $appearance) {
-                            ForEach(AppAppearance.allCases) { mode in
-                                Label(mode.title, systemImage: mode.symbol).tag(mode)
-                            }
-                        }.pickerStyle(.inline)
-                    } label: {
-                        Image(systemName: appearance.symbol).foregroundStyle(accent).frame(width: 20, height: 24)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .foregroundStyle(accent).tint(accent)
-                    .help("外观 · \(appearance.title)")
-                    .accessibilityLabel("外观")
-                    .accessibilityValue(appearance.title)
+                    ConnectionDiagnosticsButton(empty: center.hasSearched && !center.refreshing && center.connected.isEmpty,
+                                                snapshot: center.diagnostics)
                     Spacer(minLength: 2)
                     Button {
                         Task { await handleUpdateButton() }
@@ -137,12 +115,9 @@ struct Dashboard: View {
                     .disabled(checkingUpdate || preparingUpdate)
                     .help("选择已下载的更新 zip（同目录需有同名 .sig 签名文件）")
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 50)
+                .xpinSidebarTools()
             }
-            .frame(width: 256)
-            .background(sidebar)
-            Rectangle().fill(hairline).frame(width: 1)
+            .xpinSidebar()
             ZStack {
                 if let monitor = center.selected {
                     if monitor.unloaded != nil {
@@ -315,15 +290,13 @@ struct Dashboard: View {
                             showUpdatePopover = false
                             Task { await startUpdate(release) }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(accent)
+                        .xpinPrimaryAction()
                     } else {
                         Button("前往下载") {
                             showUpdatePopover = false
                             NSWorkspace.shared.open(release.pageURL)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(accent)
+                        .xpinPrimaryAction()
                     }
                 }
             } else {

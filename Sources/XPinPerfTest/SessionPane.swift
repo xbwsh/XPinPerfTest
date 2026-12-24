@@ -38,7 +38,6 @@ struct SessionPane: View {
         .onChange(of: monitor.targetPackage) { _ in center.touch(monitor) }
         .onChange(of: showApplications) { _ in center.touch(monitor) }
         .task(id: monitor.layerTarget) { await monitor.watchLayers(for: monitor.layerTarget) }
-        .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion))
         .alert("重置这台设备的记录？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
             Button("重置", role: .destructive) { if monitor.running { center.reset(monitor) } }
@@ -51,9 +50,10 @@ struct SessionPane: View {
     private var titleBar: some View {
         let device = monitor.device
         let status = monitor.isArchived ? "历史记录" : monitor.connection == .offline ? "已断开" :
-            monitor.connection == .checking ? "确认连接中" :
+            monitor.connection == .checking ? "检测中" :
             monitor.running ? "监控中" : monitor.history.isEmpty ? "待采集" : "已停止"
-        let color = monitor.isArchived ? muted : monitor.connection != .online ? warningColor : monitor.running ? accent : muted
+        let color = monitor.isArchived || monitor.connection == .checking ? muted :
+            monitor.connection == .offline ? warningColor : monitor.running ? accent : muted
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 10) {
@@ -87,7 +87,10 @@ struct SessionPane: View {
             } label: {
                 Label(monitor.running || !monitor.hasRecording ? "重置" : "删除记录",
                       systemImage: monitor.running || !monitor.hasRecording ? "arrow.counterclockwise" : "trash")
-            }.buttonStyle(MonitorButtonStyle()).disabled(!monitor.canReset || monitor.exporting)
+            }
+            .foregroundStyle(monitor.running || !monitor.hasRecording ? Color.primary : XPin.danger)
+            .buttonStyle(MonitorButtonStyle()).disabled(!monitor.canReset || monitor.exporting)
+            .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion, edge: .bottom))
             Button { center.exportExcel(monitor) } label: {
                 HStack(spacing: 5) {
                     if monitor.exporting {
@@ -102,7 +105,7 @@ struct SessionPane: View {
                 .fadingLabel(monitor.exporting ? 2 : exported ? 1 : 0)
             }
             .keyboardShortcut("e", modifiers: .command)
-            .buttonStyle(MonitorButtonStyle())
+            .buttonStyle(MonitorButtonStyle(tint: accent))
             .disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
         }
     }
@@ -287,8 +290,7 @@ struct SessionPane: View {
                 .padding(.horizontal)
                 Divider()
             }
-            TextField("搜索应用名或标识", text: $applicationSearch)
-                .textFieldStyle(.roundedBorder)
+            XPinSearchField("搜索应用名或标识", text: $applicationSearch)
                 .padding(.horizontal)
             if !monitor.packages.isEmpty {
                 HStack {
@@ -529,15 +531,16 @@ struct DeleteRecordConfirmation: ViewModifier {
     @ObservedObject var monitor: Monitor
     @Binding var deletion: UUID?
 
+    var edge: Edge = .trailing
+
     func body(content: Content) -> some View {
-        content.alert("删除这份测试记录？", isPresented: Binding(
-            get: { deletion != nil }, set: { if !$0 { deletion = nil } }
-        ), presenting: deletion) { id in
-            Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) { center.deleteRecord(monitor, id: id) }
-        } message: { _ in
-            let warning = monitor.hasUnexportedChanges ? "记录中有尚未导出的数据。\n" : ""
-            Text("\(monitor.recordedApp) · \(monitor.device.name) · \(monitor.recordedAt.formatted())\n\(warning)将永久删除这份记录及其编辑历史。已导出的文件不受影响。")
+        content.recordDeletionPopover(
+            pending: $deletion, id: monitor.recordID, edge: edge,
+            title: monitor.recordedApp, detail: center.displayName(for: monitor.device),
+            date: monitor.recordedAt, status: monitor.sidebarStatus,
+            consequence: "将永久删除这份记录及其编辑历史。", enabled: monitor.canReset && !monitor.running
+        ) { id in
+            center.deleteRecord(monitor, id: id)
         }
     }
 }

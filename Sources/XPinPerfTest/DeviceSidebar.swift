@@ -10,32 +10,49 @@ extension MonitorButtonStyle {
 
 struct DeviceSidebar: View {
     @ObservedObject var center: DeviceCenter
+    let search: () -> Void
     @ViewState private var showHistory = false
 
     var body: some View {
-        let checking = center.monitors.filter { $0.connection == .checking }
-        let connected = center.connected
+        let devices = center.sidebarMonitors
+        let checking = devices.filter { $0.connection == .checking }.count
+        let selection = center.selection
         let live = center.monitoring
-        let saved = center.records
-        DeviceSections(connected: connected.map(\.id.uuidString), checking: checking.map(\.id.uuidString),
-                       peers: center.offlinePeers, live: live.map(\.id.uuidString), saved: saved.map(\.id.uuidString),
-                       selection: center.selection?.uuidString, message: center.selected == nil ? "" : center.deviceMessage,
+        let records = center.records
+        // Use the newest known label for the same platform and package, without changing stored records.
+        let labels = records.reduce(into: [DevicePlatform: [String: String]]()) { names, record in
+            let id = record.recordedBundleID
+            guard !id.isEmpty, !record.recordedApp.isEmpty, record.recordedApp != id,
+                  names[record.selectedPlatform]?[id] == nil else { return }
+            names[record.selectedPlatform, default: [:]][id] = record.recordedApp
+        }
+        let saved = records.map { monitor in
+            SidebarRecord(monitor, id: monitor.id, date: monitor.recordedAt,
+                          devices: [center.displayName(for: monitor.device)], status: monitor.sidebarStatus,
+                          keywords: [monitor.sidebarTitle(labels), monitor.recordedBundleID])
+        }
+        DeviceSections(connected: devices.count - checking, checking: checking,
+                       peers: center.sidebarPeers, live: live.count, saved: saved,
+                       selection: selection, message: center.selected == nil ? "" : center.deviceMessage,
                        showHistory: $showHistory) {
-            rows(connected, connected: true)
-            if !checking.isEmpty {
-                Text("确认连接中 · \(checking.count)").font(.caption)
-                    .foregroundStyle(warningColor).padding(.horizontal, 9).frame(height: 21)
-                rows(checking, connected: true)
-            }
+            rows(devices, connected: true)
         } peer: { peer in
             WirelessHistoryRow(center: center, peer: peer)
         } browser: {
             HistoryBrowser(center: center)
         } monitoring: {
             rows(live)
-        } records: {
-            rows(saved)
-        } tools: { EmptyView() }
+        } records: { monitor in
+            SavedPerformanceRow(center: center, monitor: monitor, title: monitor.sidebarTitle(labels),
+                                name: center.displayName(for: monitor.device),
+                                selected: selection == monitor.id)
+        } tools: {
+            HStack(spacing: 8) {
+                FindDevicesButton(scanning: center.refreshing, action: search)
+                    .disabled(center.refreshing || center.wirelessBusy)
+                ManualConnectionButton(center: center)
+            }.padding(.horizontal, 2)
+        }
         .alert(center.notice?.title ?? "", isPresented: Binding(
             get: { center.notice != nil }, set: { if !$0 { center.notice = nil } }
         ), presenting: center.notice) { _ in
@@ -50,122 +67,89 @@ struct DeviceSidebar: View {
             let name = center.displayName(for: monitor.device)
             if connected {
                 ConnectedDeviceRow(center: center, monitor: monitor, name: name)
-                    .id(monitor.id.uuidString)
                     .sidebarTransition()
             } else {
-                DeviceRow(center: center, monitor: monitor, name: name, selected: center.selection == monitor.id) {
+                DeviceRow(monitor: monitor, name: name, selected: center.selection == monitor.id) {
                     center.select(monitor)
                 }
-                .id(monitor.id.uuidString)
                 .sidebarTransition()
             }
         }
     }
 }
 
-private struct DeviceRow: View {
+extension Monitor {
+    fileprivate func sidebarTitle(_ labels: [DevicePlatform: [String: String]]) -> String {
+        if !recordedApp.isEmpty && recordedApp != recordedBundleID { return recordedApp }
+        return labels[selectedPlatform]?[recordedBundleID] ?? recordedBundleID
+    }
+
+    var sidebarStatus: SidebarExport {
+        switch recordStatus {
+        case .exporting: return .exporting
+        case .exported: return .exported
+        case .modified: return .modified
+        case .pending, .capturing: return .pending
+        }
+    }
+
+    fileprivate var sidebarIcon: some View {
+        ApplicationIcon(app: packages.first { $0.id == recordedBundleID }
+                        ?? InstalledApp(id: recordedBundleID, name: recordedApp), size: 21)
+    }
+}
+
+private struct SavedPerformanceRow: View {
     let center: DeviceCenter
+    @ObservedObject var monitor: Monitor
+    let title: String
+    let name: String
+    let selected: Bool
     @ViewState private var deletion: UUID?
 
+    var body: some View {
+        SidebarRecordRow(title: title, subtitle: name,
+                         duration: elapsedTimeText(monitor.recordingDuration), date: monitor.recordedAt,
+                         status: monitor.sidebarStatus, selected: selected,
+                         select: { center.select(monitor) }) {
+            RecordActions(format: "Excel", context: title + " · " + name,
+                          canExport: monitor.sampleCount > 0, export: { center.exportExcel(monitor) }) {
+                deletion = monitor.recordID
+            }.disabled(!monitor.canReset)
+        }
+        .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion))
+    }
+}
+
+private struct DeviceRow: View {
     @ObservedObject var monitor: Monitor
     let name: String
     let selected: Bool
     let action: () -> Void
-    @ViewState private var hovered = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            selector
-            if !monitor.running {
-                RecordActions(format: "Excel", context: monitor.recordedApp + " · " + name,
-                              canExport: monitor.sampleCount > 0, export: { center.exportExcel(monitor) }) {
-                    deletion = monitor.recordID
-                }
-                .disabled(!monitor.canReset)
-            }
-        }
-        .padding(.horizontal, 9).padding(.vertical, 7).frame(minHeight: 58)
-        .background(selected ? accent.opacity(0.11) : Color.primary.opacity(hovered ? 0.05 : 0),
-                    in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? accent.opacity(0.29) : .clear))
-        .motion(selected)
-        .motion(hovered, duration: 0.1)
-        .onHover { hovered = $0 }
-        .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion))
-    }
-
-    private var selector: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
-                    ApplicationIcon(app: monitor.packages.first { $0.id == monitor.recordedBundleID }
-                                    ?? InstalledApp(id: monitor.recordedBundleID, name: monitor.recordedApp),
-                                    size: 23)
-                    Text(monitor.recordedApp)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(selected ? accent : Color.primary)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    monitor.sidebarIcon
+                    Text(monitor.recordedApp).font(.system(size: 13, weight: .semibold))
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
-                    if monitor.connection == .checking {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(warningColor)
-                            .help("正在确认设备连接，采集尚未停止")
-                    }
-                    if monitor.running {
-                        Text(elapsedTimeText(monitor.recordingDuration)).transaction { $0.animation = nil }
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(accent).fixedSize()
-                    } else {
-                        statusLabel.fixedSize()
-                    }
+                    Text(elapsedTimeText(monitor.recordingDuration))
+                        .font(.caption.monospacedDigit()).foregroundStyle(accent).fixedSize()
                 }
-                HStack(alignment: .bottom, spacing: 6) {
-                    Text(name)
-                        .font(.system(size: 11)).foregroundStyle(muted)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text(name).foregroundStyle(muted).lineLimit(2)
                     Spacer(minLength: 0)
-                    if monitor.running { statusLabel.fixedSize() }
-                }
-                if !monitor.running {
-                    HStack(spacing: 6) {
-                        Text(monitor.recordedAt, format: .dateTime.month().day().hour().minute())
-                        Text("·")
-                        Text(elapsedTimeText(monitor.recordingDuration)).monospacedDigit()
+                    if monitor.connection == .checking {
+                        DeviceCheckIndicator()
                     }
-                    .font(.system(size: 11)).foregroundStyle(muted).lineLimit(1)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+                }.font(.caption)
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain).padding(.horizontal, 9).padding(.vertical, 7)
+        .sidebarHighlight(selected: selected)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .help("\(monitor.recordedApp) · \(name) · \(monitor.recordedAt.formatted())")
-    }
-
-    private var statusLabel: some View {
-        let status = monitor.recordStatus
-        return HStack(spacing: 4) {
-            switch status {
-            case .exporting:
-                ProgressView().controlSize(.mini).tint(cpuColor)
-            case .exported:
-                Image(systemName: "checkmark")
-            case .pending, .modified, .capturing:
-                Circle().frame(width: 5, height: 5)
-            }
-            Text(status.rawValue)
-        }
-        .font(.system(size: 10, weight: .medium))
-        .foregroundStyle(statusColor(status))
-    }
-
-    private func statusColor(_ status: Monitor.RecordStatus) -> Color {
-        switch status {
-        case .capturing, .exported: return accent
-        case .exporting: return cpuColor
-        case .pending, .modified: return warningColor
-        }
     }
 }
 
@@ -175,7 +159,7 @@ private struct HistoryBrowser: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            DeviceHistorySearch(peers: center.offlinePeers) { peer in
+            DeviceHistorySearch(peers: center.sidebarPeers) { peer in
                 WirelessHistoryRow(center: center, peer: peer)
                     .onAppear { visible.insert(peer.id) }
                     .onDisappear { visible.remove(peer.id) }
@@ -203,13 +187,9 @@ private struct WirelessHistoryRow: View {
     @ObservedObject var center: DeviceCenter
     let peer: WirelessPeer
     var body: some View {
-        let usb = peer.platform != .iPhone && center.devices.contains {
-            $0.platform == peer.platform && !$0.isWireless && $0.hardwareSerial == peer.serial
-        }
-        let last = center.availability[peer.id] ?? .unknown
-        let status: LinkAvailability = usb && last != .connecting && last != .failed ? .usbReady : last
+        let status = ConnectionHistory.status(peer, last: center.availability[peer.id], detached: false)
         HistoryCard(peer, status: status, blocked: center.wirelessBusy || center.refreshing,
-                    reconnect: { Task { await center.reconnect(peer) } }, forget: { center.forget(peer) })
+                    perform: { action in Task { await center.historyAction(peer, action: action) } }, forget: { center.forget(peer) })
     }
 }
 

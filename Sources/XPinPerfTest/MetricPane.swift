@@ -102,7 +102,7 @@ struct MetricPane: View {
                 Button { interaction.viewport = ChartViewport() } label: {
                     Image(systemName: "arrow.left.and.right").frame(width: 16)
                 }
-                .buttonStyle(.bordered).controlSize(.small)
+                .xpinToolButton().controlSize(.small)
                 .help("恢复全程视图").accessibilityLabel("恢复全程视图")
             }
             Spacer(minLength: 0)
@@ -110,7 +110,7 @@ struct MetricPane: View {
                 ProgressView().controlSize(.small)
                 Text("重新计算中").font(.caption).foregroundStyle(muted)
             } else if monitor.canUndoDeletion {
-                undoDeletion.buttonStyle(.bordered).controlSize(.small)
+                undoDeletion.xpinToolButton().controlSize(.small)
             }
             Toggle(isOn: $monitor.dualCell) {
                 Text(monitor.dualCell ? "双电芯 ×2" : "双电芯").font(.callout)
@@ -118,12 +118,9 @@ struct MetricPane: View {
             .toggleStyle(.switch).controlSize(.small)
             .tint(accent).fixedSize().disabled(monitor.editing || monitor.exporting)
             .help("仅在设备上报单电芯功率时开启。当前记录和后续样本的功率统一乘 2，关闭可还原。")
-            Picker("指标布局", selection: $metricColumns) {
-                Text("一行一列").tag(1)
-                Text("一行两列").tag(2)
+            XPinSegments("指标布局", selection: $metricColumns, options: [1, 2]) {
+                $0 == 1 ? "一行一列" : "一行两列"
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .frame(width: 180)
         }
     }
@@ -252,7 +249,7 @@ struct MetricPane: View {
                 } label: {
                     Label("清除选区", systemImage: "xmark").fixedSize()
                 }
-                .buttonStyle(.bordered)
+                .xpinToolButton()
                 .controlSize(.small)
                 .disabled(monitor.editing)
                 .help("取消高亮，恢复全程统计")

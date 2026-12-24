@@ -62,9 +62,7 @@ struct ChartHover: View {
         let top = max(0, min(size.height - height, cursorY - height / 2))
         return tooltip(time: time, value: value)
             .frame(width: width, height: height)
-            .background(canvas.opacity(0.97), in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(.primary.opacity(0.16)))
-            .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
+            .xpinTooltip()
             .offset(x: left, y: top)
             .frame(width: size.width, height: size.height, alignment: .topLeading)
     }

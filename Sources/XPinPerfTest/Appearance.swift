@@ -14,8 +14,26 @@ enum AppArtwork {
     static let light = NSImage(named: "SidebarIcon")
     static let dark = NSImage(named: "AppIcon-Dark")
 
+    // The Dock receives the raw replacement image without the sidebar's SwiftUI clip.
+    private static let darkDock = dark.map { dockIcon($0) }
+
+    static func dockIcon(_ artwork: NSImage) -> NSImage {
+        let size = NSSize(width: 1024, height: 1024)
+        return NSImage(size: size, flipped: false) { bounds in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            let tile = bounds.insetBy(dx: 100, dy: 100)
+            let shape = RoundedRectangle(cornerRadius: tile.width * 8 / 36, style: .continuous)
+            context.saveGState()
+            defer { context.restoreGState() }
+            context.addPath(shape.path(in: tile).cgPath)
+            context.clip()
+            artwork.draw(in: tile)
+            return true
+        }
+    }
+
     static func updateDock(_ scheme: ColorScheme) {
-        NSApp.applicationIconImage = scheme == .dark ? dark : nil
+        NSApp.applicationIconImage = scheme == .dark ? darkDock : nil
     }
 }
 

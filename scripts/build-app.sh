@@ -74,8 +74,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>XPinBrandColor</key><string>blue</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.10</string>
-    <key>CFBundleVersion</key><string>10</string>
+    <key>CFBundleShortVersionString</key><string>0.0.11</string>
+    <key>CFBundleVersion</key><string>11</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
@@ -98,4 +98,7 @@ codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 if [ -d "$dest" ]; then mv "$dest" "$work/previous.app"; fi
 mv "$app" "$dest"
+if [[ "$channel" == development ]]; then
+    xcrun swift "$core_dir/install-dev.swift" "$dest"
+fi
 printf '%s\n' "$PWD/$dest"

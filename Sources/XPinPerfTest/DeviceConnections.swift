@@ -36,11 +36,9 @@ struct ConnectedDeviceRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                     CaptureNotice(device.physicalID)
                     HStack(spacing: compact ? 3 : 5) {
-                        if !online {
-                            Image(systemName: "exclamationmark.triangle").foregroundStyle(warningColor)
-                        } else if monitor.running {
+                        if online && monitor.running {
                             Image(systemName: "waveform").foregroundStyle(accent).help("采集中")
-                        } else if monitor.hasRecording {
+                        } else if online && monitor.hasRecording {
                             Image(systemName: "chart.xyaxis.line").foregroundStyle(muted).help("有采集记录")
                         }
                         Text(device.platform.rawValue)
@@ -50,12 +48,16 @@ struct ConnectedDeviceRow: View {
                         if disconnecting {
                             Spacer(minLength: 2)
                             DisconnectProgress()
+                        } else if !online {
+                            Spacer(minLength: 2)
+                            DeviceCheckIndicator()
                         }
                     }
                     .font(.system(size: 11)).lineLimit(1).foregroundStyle(muted)
                     .frame(height: 24)
                     .minimumScaleFactor(0.9)
-                    .padding(.trailing, showsBadge ? RowActions.inset : 0)
+                    .padding(.trailing, showsBadge ? RowActions.inset :
+                             (!online && !disconnecting && device.disconnectsLocally ? RowActions.menu + RowActions.gap : 0))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -168,13 +170,13 @@ struct DisconnectPanel: View {
 
     private var detail: String {
         if device.platform == .iPhone {
-            return "只断开 XPinPerfTest 中的这条连接，保留配对和采集记录。点击「查找设备」可重新连接。"
+            return "只断开 XPinPerfTest 中的这条连接，保留配对和采集记录。"
         }
         if !device.isWireless {
-            return "只断开 XPinPerfTest 中的 USB 连接，保留采集记录。点击「查找设备」可重新连接。"
+            return "只断开 XPinPerfTest 中的 USB 连接，保留采集记录。"
         }
         if device.platform == .harmonyOS && device.hdcOwned != true {
-            return "只在 XPinPerfTest 中断开，保留共享 HDC 连接和采集记录。点击「查找设备」可重新连接。"
+            return "只在 XPinPerfTest 中断开，保留共享 HDC 连接和采集记录。"
         }
         if device.platform == .android && device.adbSessionID == nil {
             return "只在 XPinPerfTest 中移除，其他工具的共享 ADB 连接和采集记录会保留。"
@@ -216,6 +218,6 @@ struct DisconnectPanel: View {
         }
         .padding(18).frame(width: 318, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .background(panel.ignoresSafeArea())
+        .xpinPanelSurface()
     }
 }
