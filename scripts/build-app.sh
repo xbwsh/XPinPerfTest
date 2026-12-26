@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ! -f ../XPinCore/build-output.sh || ! -f ../XPinCore/Sources/XPinCore/DebugHostLauncher.swift ]]; then
-    echo "需要同级 XPinCore 新版源码（含 build-output.sh 和 DebugHostLauncher.swift），v0.0.6 不兼容。" >&2
+if [[ ! -f ../XPinCore/build-output.sh || ! -f ../XPinCore/Sources/XPinCore/DebugHostLauncher.swift ||
+      ! -f ../XPinCore/Sources/XPinCore/HarmonyClient.swift || ! -f ../XPinCore/Sources/XPinCore/HarmonyBattery.swift ]]; then
+    echo "需要同级 XPinCore v0.0.8 或兼容源码，须包含 HarmonyClient.swift 和 HarmonyBattery.swift。" >&2
     exit 1
 fi
 
@@ -79,8 +80,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>XPinBrandColor</key><string>blue</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.13</string>
-    <key>CFBundleVersion</key><string>13</string>
+    <key>CFBundleShortVersionString</key><string>0.0.14</string>
+    <key>CFBundleVersion</key><string>14</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>

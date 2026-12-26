@@ -303,7 +303,26 @@ final class Monitor: ObservableObject, Identifiable {
         }
     }
 
+    /// Replace a transport under the existing recording and deletion lease.
+    /// Keep old endpoint locks until the replacement has all its own locks.
+    func resumeHarmony(on target: TestDevice) throws {
+        guard running, connection == .checking, device.platform == .harmonyOS, device.isWireless,
+              target.platform == .harmonyOS, target.state == "device", target.isWireless,
+              let serial = device.hardwareSerial, target.hardwareSerial == serial else { throw CancellationError() }
+        let held = try DeviceLease.reading(target.physicalID, endpoint: ADB.hostPart(target.id))
+        transportLeases = held
+        connectionLeases = held
+        confirm(target, adb: nil)
+    }
+
     func confirm(_ newDevice: TestDevice, adb: ADB?) {
+        if running, selectedPlatform == .harmonyOS, device.isWireless,
+           device.id != newDevice.id || (connection == .checking && misses > 0) {
+            // In-flight frame and battery batches still belong to the old link.
+            linkRevision += 1
+            fpsRevision += 1
+            sessionMessage = ""
+        }
         if running, recovery != nil, connection == .checking || device.transportID != newDevice.transportID {
             linkRevision += 1
             fpsRevision += 1
@@ -747,6 +766,7 @@ final class Monitor: ObservableObject, Identifiable {
 
     private func startPolling(_ initial: any PollingSampler) {
         running = true
+        let startingRevision = linkRevision
         session = Task {
             if selectedPlatform == .harmonyOS, let hdc {
                 let version = await hdc.version(device: selectedDevice, package: targetPackage)
@@ -760,7 +780,7 @@ final class Monitor: ObservableObject, Identifiable {
                 guard !Task.isCancelled, let adb else { return }
                 sampler = Sampler(adb: adb, device: selectedDevice, package: targetPackage)
             }
-            var boundRevision = linkRevision
+            var boundRevision = selectedPlatform == .harmonyOS ? startingRevision : linkRevision
             var frameTask = (sampler as? Sampler).map { android in
                 Task { await android.pollFrames() }
             }
@@ -788,9 +808,10 @@ final class Monitor: ObservableObject, Identifiable {
                     boundRevision = linkRevision
                     frameTask = Task { await next.pollFrames() }
                 }
-                if pendingSamplerReset {
+                if pendingSamplerReset || (selectedPlatform == .harmonyOS && boundRevision != linkRevision) {
                     pendingSamplerReset = false
                     if sampler is HarmonySampler, let hdc {
+                        boundRevision = linkRevision
                         frameJobs.forEach { $0.cancel() }
                         frameJobs.removeAll()
                         sampler = HarmonySampler(hdc: hdc, device: device, package: targetPackage)
@@ -826,8 +847,8 @@ final class Monitor: ObservableObject, Identifiable {
                                   delivery: DeliveryInfo(source: harmony ? "HDC" : "ADB", latency: latency)), sampledAt: sampledAt)
                 }
                 if harmony {
-                    // The slowest lane has a 2.8 s budget. Bound outstanding work
-                    // even when the host is overloaded or shutting down.
+                    // The wireless lane has at most a 3.8 s budget. Keep the
+                    // work bounded without generating catch-up samples.
                     frameJobs.append(Task { await read() })
                     if frameJobs.count >= 4 { await frameJobs.removeFirst().value }
                 } else {

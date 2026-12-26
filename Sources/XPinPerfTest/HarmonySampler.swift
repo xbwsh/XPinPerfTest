@@ -1,4 +1,5 @@
 import Foundation
+import XPinCore
 
 /// Read only the selected application's RenderService buffers. A screen's
 /// VSYNC rate can be much higher than the number of new frames from the game.
@@ -42,6 +43,7 @@ actor HarmonySampler: PollingSampler {
         frameWindow.reset()
     }
 
+    private var shellTimeout: Double { device.isWireless ? HDC.wirelessReadTimeout : 2.5 }
     private var readingCounters = false
     // The first frame query also resolves the layer and warms up HDC.
     // Measure this link once before scheduling any extra battery work.
@@ -96,7 +98,7 @@ actor HarmonySampler: PollingSampler {
                 "echo XPIN_ZONE=$(date +%z 2>/dev/null)\n" + battery +
                 (pair ? "\nif sleep \(pause) 2>/dev/null; then echo XPIN_BATTERY_NEXT; \(battery); fi" : "")
             let started = ProcessInfo.processInfo.systemUptime
-            let output = try await checkedShell(command, timeout: 2.5)
+            let output = try await checkedShell(command, timeout: shellTimeout)
             let elapsed = ProcessInfo.processInfo.systemUptime - started
             if pair {
                 // Budget for HDC transport and serial validation as well as
@@ -108,7 +110,11 @@ actor HarmonySampler: PollingSampler {
                 singlePollTicks = max(singlePollTicks, 3)
             }
             let load = cpu ? CPUCounters.reading(output, baseline: &cpuBaseline) : Reading.disabled
-            return (load, Self.powerBatch(output, units: &batteryUnits))
+            let power = Self.powerBatch(output, units: &batteryUnits)
+            // A second poll only contributes to a discharge average. Avoid
+            // competing with the charging reader for an unused second dump.
+            if power.rawPower?.external == true { singlePollTicks = max(singlePollTicks, 1) }
+            return (load, power)
         } catch {
             singlePollTicks = 5
             cpuBaseline = nil
@@ -123,12 +129,12 @@ actor HarmonySampler: PollingSampler {
         }
         readingFrames = true
         defer { readingFrames = false }
-        let deadline = ProcessInfo.processInfo.systemUptime + 2.8
+        let deadline = ProcessInfo.processInfo.systemUptime + shellTimeout + 0.3
         do {
             guard HDC.validBundle(package) else { throw CommandError.failed("无效的 Harmony 应用包名") }
             var command = "echo XPIN_PID\npidof \(package)\nhidumper -s 10 -a surface\necho"
             if let source { command += "\necho XPIN_FRAMES\n" + source.lookup.command(for: source.surface) }
-            let output = try await checkedShell(command, timeout: 2.5)
+            let output = try await checkedShell(command, timeout: shellTimeout)
             let sections = ("\n" + output).components(separatedBy: "\nXPIN_FRAMES\n")
             return await frames(info: sections[0], data: sections.count == 2 ? sections[1] : nil,
                                 retry: true, deadline: deadline)
@@ -293,21 +299,11 @@ actor HarmonySampler: PollingSampler {
         let chunks = output.components(separatedBy: "XPIN_BATTERY_NEXT")
         let zone = output.split(whereSeparator: \.isNewline).first { $0.hasPrefix("XPIN_ZONE=") }
             .map { String($0.dropFirst("XPIN_ZONE=".count)).trimmingCharacters(in: .whitespaces) }
-        let parser = DateFormatter()
-        parser.locale = Locale(identifier: "en_US_POSIX")
-        parser.calendar = Calendar(identifier: .gregorian)
-        parser.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS Z"
-        parser.isLenient = false
         var results: [(reading: Reading, time: Double?)] = []
         for text in chunks.prefix(2) {
             let reading = power(text, units: &units)
-            var time: Double?
-            if let zone, zone.range(of: #"^[+-][0-9]{4}$"#, options: .regularExpression) != nil,
-               let line = text.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("Current time:") }) {
-                let stamp = line.dropFirst("Current time:".count).trimmingCharacters(in: .whitespaces)
-                time = parser.date(from: stamp + " " + zone)?.timeIntervalSince1970
-            }
-            results.append((reading, time))
+            let time = zone.flatMap { HarmonyBatteryObservation.deviceTime(in: text, zone: $0) }
+            results.append((reading, time?.timeIntervalSince1970))
         }
         guard let last = results.last else { return Reading(detail: "未获取电池信息") }
         // Do not mix power sources or units. A missing second response
@@ -339,28 +335,46 @@ actor HarmonySampler: PollingSampler {
 
     static func power(_ output: String, units: inout BatteryUnits) -> Reading {
         var fields: [String: Double] = [:]
+        var declared: Bool?
+        var seenCurrent = false
         for line in output.split(whereSeparator: \.isNewline) {
             if line == "XPIN_PID" { break }
             let pair = line.split(separator: ":", maxSplits: 1)
-            guard pair.count == 2, let number = Double(pair[1].trimmingCharacters(in: .whitespaces)),
-                  number.isFinite else { continue }
-            fields[pair[0].trimmingCharacters(in: .whitespaces)] = number
+            guard pair.count == 2 else { continue }
+            let key = pair[0].trimmingCharacters(in: .whitespaces)
+            var value = pair[1].trimmingCharacters(in: .whitespaces)
+            if key == "present" {
+                if value.lowercased() == "true" { value = "1" }
+                guard Double(value) == 1 else { return Reading(detail: "设备未检测到电池") }
+            }
+            if key == "nowCurrent" {
+                // Do not combine one report's unit with another report's value.
+                guard !seenCurrent else { return Reading(detail: "设备返回了多条瞬时电流，无法确认功率") }
+                seenCurrent = true
+                if let suffix = ["mA", "uA", "µA", "μA"].first(where: { value.hasSuffix($0) }) {
+                    declared = suffix != "mA"
+                    value = value.dropLast(suffix.count).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            if let number = Double(value), number.isFinite { fields[key] = number }
         }
-        guard fields["present"] != 0 else { return Reading(detail: "设备未检测到电池") }
         let status = fields["chargingStatus"]
         let plugged = fields["pluggedType"]
         let charging = status == 1
         let external = charging || status == 3 || (plugged ?? 0) > 0
         let discharging = plugged == 0 && (status == 0 || status == 2)
+        // BatteryService uses -1 for an unavailable integer. Never turn a
+        // sentinel into a near-zero reading, even with a known current unit.
         if let voltage = fields["voltage"], let current = fields["nowCurrent"], current != 0,
-           abs(current) <= 50_000_000, external || discharging {
+           current != -1, abs(current) <= 50_000_000, external || discharging {
             let volts = voltage >= 1_000_000 ? voltage / 1_000_000 : voltage / 1_000
             if (2...10).contains(volts) {
                 let raw = BatteryUnits.Raw(source: .service, current: current, volts: volts,
-                                           external: external, charging: charging, inferredStatus: false)
-                guard units.convert(current, from: .service) != nil, let scale = units.scale(for: .service)
-                else { return Reading(detail: "等待确认电流单位", rawPower: raw) }
-                return raw.resolved(microamps: scale.microamps)
+                                           external: external, charging: charging, inferredStatus: false,
+                                           declaredMicroamps: declared)
+                let standard = fields["present"] == 1 && (0...100).contains(fields["capacity"] ?? -1)
+                    && (output.contains("BatteryService") || fields["currentAverage"] != nil)
+                return units.harmonyPower(raw, standardService: standard, average: fields["currentAverage"])
             }
         }
         if external { return Reading(detail: charging ? "充电中" : "外接供电") }

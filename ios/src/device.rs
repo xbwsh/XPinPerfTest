@@ -545,12 +545,19 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a trusted iPhone advertised on Wi-Fi"]
     async fn paired_bonjour() {
-        let known = mux()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|d| d.udid)
-            .collect::<BTreeSet<_>>();
+        // A trusted Wi-Fi phone may advertise on Bonjour while absent from
+        // usbmuxd. Exercise the same known-device path as the application.
+        let known = if let Ok(id) = std::env::var("XPIN_TEST_IOS_UDID") {
+            assert!(!id.is_empty());
+            BTreeSet::from([id])
+        } else {
+            mux()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|d| d.udid)
+                .collect::<BTreeSet<_>>()
+        };
         assert!(!known.is_empty());
         let mut jobs = lan_jobs(known).await.unwrap();
         while let Some(result) = jobs.join_next().await {

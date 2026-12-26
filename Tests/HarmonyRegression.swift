@@ -68,7 +68,67 @@ extension Regression {
                     power(0, 0, 4_000_000, -1000).value == 4 &&
                     power(2, 0, 4_000, -2_000_000).value == 8 &&
                     power(0, 0, 1, -2000).value == nil, "HDC charge, voltage or current units")
+        try harmonyChargeUnits()
         print("PASS: HDC states and validation, RenderService PID matching, frame buffers, battery units")
+    }
+
+    static func harmonyChargeUnits() throws {
+        func dump(_ now: String, average: String = "6580") -> String {
+            """
+            --------BatteryService--------
+            Current time: 2026-12-26 15:14:05.114
+            capacity: 75
+            chargingStatus: 1
+            pluggedType: 1
+            voltage: 4500000
+            present: 1
+            nowCurrent: \(now)
+            currentAverage: \(average)
+            """
+        }
+        var units = BatteryUnits()
+        for value in [6_770, 6_001, 6_520, 7_140, 5_990, 8_050] {
+            let row = HarmonySampler.power(dump(String(value)), units: &units)
+            try require(row.currentScale?.microamps == false && row.value == nil &&
+                        row.batteryFlowWatts == Double(value) * 4.5 / 1000, "first fast-charge current pending or averaged")
+        }
+        var legacy = BatteryUnits()
+        let old = "chargingStatus: 1\npluggedType: 1\nvoltage: 4500\nnowCurrent: 7000"
+        let pending = HarmonySampler.power(old, units: &legacy)
+        try require(pending.currentScale == nil && pending.batteryFlowWatts == nil && pending.rawPower != nil,
+                    "ambiguous legacy current guessed without evidence")
+        let supported = HarmonySampler.power(old + "\ncurrentAverage: 5210", units: &legacy)
+        try require(supported.batteryFlowWatts == 31.5, "legacy mA corroboration")
+        var micro = BatteryUnits()
+        let tiny = HarmonySampler.power(dump("7000", average: "550000"), units: &micro)
+        let large = HarmonySampler.power(dump("7500000", average: "6550000"), units: &micro)
+        let later = HarmonySampler.power(dump("6500"), units: &micro)
+        try require(tiny.batteryFlowWatts == 0.0315 && large.batteryFlowWatts == 33.75 &&
+                    later.batteryFlowWatts == 0.02925, "legacy µA evidence lost")
+        let tagged = HarmonySampler.power(dump("7000 mA"), units: &micro)
+        try require(tagged.batteryFlowWatts == 31.5 &&
+                    tagged.rawPower?.resolved(microamps: true).batteryFlowWatts == 31.5, "explicit mA lost on unit revision")
+        for suffix in [" uA", "µA", "μA"] {
+            let explicit = HarmonySampler.power(dump("7000" + suffix), units: &micro)
+            try require(explicit.batteryFlowWatts == 0.0315 && explicit.value == nil, "explicit µA")
+        }
+        for text in [dump("6500 mA") + "\nnowCurrent: 600000",
+                     dump("6500").replacingOccurrences(of: "present: 1", with: "present: false")] {
+            var rejected = BatteryUnits()
+            let row = HarmonySampler.power(text, units: &rejected)
+            try require(row.rawPower == nil && row.batteryFlowWatts == nil && row.value == nil &&
+                        rejected.scale(for: .service) == nil, "ambiguous current or absent battery treated as measured")
+        }
+        let sentinel = HarmonySampler.power(dump("-1"), units: &units)
+        try require(sentinel.batteryFlowWatts == nil && sentinel.rawPower == nil,
+                    "missing current sentinel incorrectly converted using an existing unit")
+        for value in ["0", "-1", "", "NaN", "inf", "6569 W", "51500000"] {
+            var blank = BatteryUnits()
+            let row = HarmonySampler.power(dump(value), units: &blank)
+            try require(row.batteryFlowWatts == nil && row.value == nil && blank.scale(for: .service) == nil,
+                        "missing or invalid current replaced by an average")
+        }
+        print("PASS: Harmony fast-charge units, explicit units, prior µA evidence, unknowns and real current only")
     }
 
     static func harmonyFrameLookup(_ work: URL) async throws {
@@ -409,6 +469,85 @@ extension Regression {
                         "lost shared link or leaked a verified link for \(mode)")
         }
         print("PASS: Harmony USB to Wi-Fi, shared/owned sessions, retries, changed addresses, authorization and cancellation")
+    }
+
+    static func harmonyMove(_ work: URL) async throws {
+        let fm = FileManager.default
+        let old = "192.0.2.4:5555", moved = "192.0.2.44:38457"
+        for mode in ["repeat", "reported-port", "lost-ack", "late-route", "move", "reuse-and-move", "port-reset"] {
+            let dir = work.appendingPathComponent("hdc-recovery-" + mode)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            let path = dir.appendingPathComponent("hdc")
+            try fm.copyItem(at: work.appendingPathComponent("hdc"), to: path)
+            let hdc = HDC(executable: path)
+            let center = DeviceCenter(adb: nil, ios: nil, hdc: hdc, catalog: nil)
+            func mark(_ name: String) throws { try Data().write(to: dir.appendingPathComponent(name)) }
+            func exists(_ name: String) -> Bool { fm.fileExists(atPath: dir.appendingPathComponent(name).path) }
+            try mark(mode)
+            if mode == "port-reset" {
+                try mark("no-usb")
+                try mark("was-connected")
+                try mark("delayed-wireless")
+                let prior = TestDevice(id: "192.168.2.4:38457", state: "device", model: "test", transport: "Wi-Fi",
+                                       platform: .harmonyOS, hardwareSerial: String(repeating: "a", count: 64))
+                let key = try await hdc.reconnect(WirelessPeer(prior)!, known: [])
+                guard let phone = try await hdc.devices(only: key).first else { throw Failed("missing HDC target") }
+                try require(key == "192.168.2.4:5555" && phone.samePhone(as: prior), "known listener reset failed")
+                let sampler = HarmonySampler(hdc: hdc, device: phone, package: "com.example.game.hw")
+                let sample = await sampler.readings(layer: nil, revision: 0, metrics: [])
+                try require(sample.power.value == 4.4, "valid delayed wireless measurement was lost")
+            } else if mode.hasSuffix("move") {
+                try mark("no-usb")
+                try mark("wifi")
+                await center.connectHarmonyWireless(address: old)
+                guard let monitor = center.selected else { throw Failed("wireless monitor missing") }
+                monitor.package = "com.example.game.hw"
+                center.start(monitor)
+                for _ in 0..<75 where monitor.history.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+                let record = monitor.recordID, count = monitor.history.count
+                try require(count > 0 && monitor.running, "recording did not start before route change")
+                if mode == "move" {
+                    try fm.removeItem(at: dir.appendingPathComponent("wifi"))
+                    try mark("was-connected")
+                } else { try mark("replacement") }
+                try mark("moved")
+                try mark("warming")
+                await center.refreshDevices(userInitiated: false)
+                try require(monitor.running && monitor.connection == .online && center.selected === monitor &&
+                            monitor.device.id == moved && monitor.recordID == record &&
+                            center.remembered.first?.address == moved, "moved device did not retain its recording: \(mode)")
+                for _ in 0..<75 where monitor.history.count <= count { try await Task.sleep(for: .milliseconds(50)) }
+                try require(monitor.history.count > count && monitor.running, "sampler did not restart on new address")
+                monitor.stop()
+                await center.disconnect(monitor.device)
+                await center.refreshDevices(userInitiated: false)
+                try require(center.connected.isEmpty, "manual disconnect was reversed")
+            } else {
+                if mode == "lost-ack" { try mark("needs-port") }
+                await center.refreshDevices()
+                guard let usb = center.pendingDevices.first else { throw Failed("USB row missing") }
+                if mode == "late-route" { try mark("moved") }
+                try mark("warming")
+                let key = try await hdc.enableWireless(from: usb, allowPortRestart: mode == "lost-ack")
+                let expected = mode == "reported-port" ? "192.0.2.4:38457" : mode == "late-route" ? moved : old
+                let owned = await hdc.owns(key, identity: usb.hardwareSerial ?? "")
+                try require(key == expected && owned == ["lost-ack", "reported-port"].contains(mode),
+                            "incorrect HDC ownership or selected address for \(mode)")
+            }
+            await center.beginShutdown().value
+            let log = try String(contentsOf: dir.appendingPathComponent("hdc-calls"), encoding: .utf8)
+            let calls = log.split(separator: "\n")
+            try require(calls.filter { $0.contains("tmode") }.count == (mode == "lost-ack" ? 1 : 0),
+                        "unexpected HDC restart \(mode)")
+            if mode == "late-route" || mode.hasSuffix("move") {
+                try require(!log.contains("tconn") && exists("moved"), "shared route was redialled or removed")
+            } else if mode == "repeat" {
+                try require(exists("wifi") && !log.contains("-remove"), "other client's winning tconn was removed")
+            } else if mode == "reported-port" {
+                try require(!log.contains("192.0.2.4:5555") && !exists("nonstandard"), "nonstandard listener ignored")
+            }
+        }
+        print("PASS: Harmony live address changes, warmup, concurrent clients, custom ports and missing restart acknowledgement")
     }
 
     static func harmonyShutdown(_ work: URL) async throws {

@@ -88,11 +88,12 @@ struct Release {
         let plist = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
         guard let info = try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any],
             info["CFBundleShortVersionString"] as? String == version,
+            info["XPinBuildChannel"] as? String == "release",
             info["CFBundleIdentifier"] as? String == "local.xpinperftest.monitor",
             info["CFBundleName"] as? String == "XPinPerfTest",
             info["CFBundleExecutable"] as? String == "XPinPerfTest"
         else {
-            throw ReleaseError("更新包内的应用版本、名称或标识不符")
+            throw ReleaseError("更新包内的应用渠道、版本、名称或标识不符")
         }
         try run("/usr/bin/codesign", ["--verify", "--strict", "--deep", app.path])
         for path in [

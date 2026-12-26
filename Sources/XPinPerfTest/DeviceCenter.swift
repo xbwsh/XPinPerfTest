@@ -324,7 +324,10 @@ final class DeviceCenter: ObservableObject {
                 copy.paused = paused.contains(peer.id)
                 return copy
             }
-            if remembered != local { remembered = local }
+            if remembered != local {
+                invalidateMovedAddresses(local)
+                remembered = local
+            }
             removeForgottenRows()
             preferences?.set(true, forKey: "sharedHistoryImported")
         } catch {
@@ -333,6 +336,29 @@ final class DeviceCenter: ObservableObject {
             return false
         }
         return true
+    }
+
+    private func invalidateMovedAddresses(_ rows: [WirelessPeer]) {
+        for peer in rows where peer.platform == .harmonyOS &&
+            remembered.contains(where: { $0.id == peer.id && $0.address != peer.address }) {
+            availability[peer.id] = nil
+            probeSchedule[peer.id] = nil
+            listedPeers.remove(peer.id)
+        }
+    }
+
+    private func refreshHarmonyAddresses(_ rows: [TestDevice], baseline: [WirelessPeer]) {
+        if let sharedHistory {
+            do { try sharedHistory.refreshHarmony(from: rows, baseline: baseline) }
+            catch { NSLog("鸿蒙无线地址同步失败 %@", error.localizedDescription) }
+            syncHistory()
+        } else {
+            let updated = ConnectionHistory.refreshingHarmony(remembered, from: rows, baseline: baseline)
+            if updated != remembered {
+                invalidateMovedAddresses(updated)
+                remembered = updated
+            }
+        }
     }
 
     private var preferences: UserDefaults?
@@ -515,7 +541,7 @@ final class DeviceCenter: ObservableObject {
     }
 
     private func canReconnect(_ peer: WirelessPeer) -> Bool {
-        remembered.contains(peer) && !devices.contains { WirelessPeer($0)?.id == peer.id }
+        remembered.contains { $0.id == peer.id } && !devices.contains { WirelessPeer($0)?.id == peer.id }
     }
 
     func reconnect(_ peer: WirelessPeer) async {
@@ -531,7 +557,9 @@ final class DeviceCenter: ObservableObject {
                 device = try await adb.resolveWireless(serial: peer.serial, usb: usb, stored: peer.address)
             case .harmonyOS:
                 guard let hdc else { throw CommandError.failed(HDC.missingToolMessage) }
-                let key = try await hdc.reconnect(peer, known: devices)
+                syncHistory()
+                guard let current = remembered.first(where: { $0.id == peer.id }) else { throw CancellationError() }
+                let key = try await hdc.reconnect(current, known: devices)
                 guard let verified = try await hdc.devices(only: key).first(where: {
                     $0.isWireless && $0.state == "device" && $0.hardwareSerial == peer.serial
                 }) else {
@@ -656,6 +684,7 @@ final class DeviceCenter: ObservableObject {
         scanning = true
         defer { scanning = false }
         syncHistory()
+        let baseline = remembered
         let live = monitors.filter { $0.connection != .offline }
         let androidIDs = Set(live.filter { $0.selectedPlatform == .android }.map(\.selectedDevice))
         let harmonyIDs = Set(live.filter { $0.selectedPlatform == .harmonyOS }.map(\.selectedDevice))
@@ -664,18 +693,29 @@ final class DeviceCenter: ObservableObject {
         async let android = Self.androidScan(adb: adb, discovery: discovery, excludingUSB: [], inspect: background ? androidIDs : nil)
         async let apple = Self.iosScan(ios, known: appleIDs, excluding: skip)
         async let harmony = Self.harmonyScan(hdc, discovery: discovery, excluding: [], inspect: background ? harmonyIDs : nil, includeNames: !background)
-        let (a, i, h) = await (android, apple, harmony)
+        let (a, i, firstHarmony) = await (android, apple, harmony)
         guard !shuttingDown, !Task.isCancelled else { return }
+        var h = firstHarmony
+        if background, h.devices.contains(where: { $0.state == "device" && !harmonyIDs.contains($0.id) }),
+           live.contains(where: { monitor in
+               let old = monitor.device
+               return monitor.running && old.platform == .harmonyOS && old.isWireless && old.hardwareSerial != nil &&
+                   h.devices.contains { $0.id == old.id && $0.hardwareSerial != nil && $0.hardwareSerial != old.hardwareSerial }
+           }) {
+            // A different handset has taken the old key. Only a verified
+            // alternate, not an unrelated HDC listing, may keep this test alive.
+            h = await Self.harmonyScan(hdc, discovery: .existingOnly, excluding: [])
+            guard !shuttingDown, !Task.isCancelled else { return }
+        }
+        if !background, h.harmonyComplete { refreshHarmonyAddresses(h.devices, baseline: baseline) }
         reconcile(Scan(devices: a.devices + i.devices + h.devices, issues: a.issues + i.issues + h.issues,
                        androidComplete: a.androidComplete, harmonyComplete: h.harmonyComplete, usbComplete: i.usbComplete,
                        wifiComplete: i.wifiComplete), background: background, admitNew: false)
         guard background, running, !wirelessBusy, !refreshing else { return }
         if h.harmonyComplete, let hdc {
-            for monitor in monitoring where monitor.device.platform == .harmonyOS && monitor.device.isWireless && monitor.connection == .checking {
-                if monitor.running, !Task.isCancelled, let serial = monitor.device.hardwareSerial, [1, 3, 5].contains(monitor.misses),
-                   !h.devices.contains(where: { $0.id == monitor.selectedDevice && $0.state != "offline" }) {
-                    try? await hdc.connect(monitor.selectedDevice, expected: serial)
-                }
+            for monitor in monitoring where monitor.selectedPlatform == .harmonyOS && monitor.device.isWireless &&
+                monitor.connection == .checking && [1, 3, 5].contains(monitor.misses) {
+                await recoverHarmony(monitor, hdc: hdc, visible: h.devices)
             }
         }
         guard !Task.isCancelled, a.androidComplete, !wirelessBusy, !refreshing, let adb else { return }
@@ -690,6 +730,36 @@ final class DeviceCenter: ObservableObject {
         // with an unverified connect response or delay other devices serially.
         await withTaskGroup(of: Void.self) { group in
             for link in retries { group.addTask { await adb.retry(link) } }
+        }
+    }
+
+    private func recoverHarmony(_ monitor: Monitor, hdc: HDC, visible: [TestDevice]) async {
+        guard let original = WirelessPeer(monitor.device) else { return }
+        let record = monitor.recordID
+        func current() -> Bool {
+            !shuttingDown && !Task.isCancelled && !wirelessBusy && !refreshing && monitor.running &&
+                monitor.connection == .checking && monitor.recordID == record && monitor.selectedDevice == original.address
+        }
+        guard current() else { return }
+        syncHistory()
+        let latest = remembered.first { $0.id == original.id && !$0.address.isEmpty } ?? original
+        do {
+            let key = try await hdc.reconnect(latest, known: visible)
+            // The normal scan confirms a restored link at the same address.
+            // A different key would never match the old monitor, so rebind it here.
+            guard current(), key != original.address,
+                  let row = try await hdc.devices(only: key).first, row.hardwareSerial == original.serial,
+                  current(), !monitors.contains(where: { $0 !== monitor && $0.connection != .offline &&
+                    $0.selectedPlatform == .harmonyOS && $0.selectedDevice == key }) else { return }
+            let old = monitor.device
+            try monitor.resumeHarmony(on: row.withSavedName(in: remembered))
+            detached[.harmonyOS]?.remove(key)
+            pendingDevices.removeAll { $0.samePhone(as: row) }
+            missingLinks.remove(old)
+            checkingLinks.remove(old)
+            rememberConnections()
+        } catch {
+            // Leave the original session and leases in place for the next retry.
         }
     }
 
@@ -817,6 +887,18 @@ final class DeviceCenter: ObservableObject {
                 let old = existing.device
                 let changedIdentity = old.hardwareSerial != nil && device.hardwareSerial != nil
                     && old.hardwareSerial != device.hardwareSerial
+                if changedIdentity && existing.running && old.platform == .harmonyOS && old.isWireless,
+                   let serial = old.hardwareSerial,
+                   (visible.contains { $0.platform == .harmonyOS && $0.id != old.id && $0.state == "device" &&
+                      $0.hardwareSerial == serial } ||
+                    remembered.contains { $0.platform == .harmonyOS && $0.serial == serial &&
+                      !$0.address.isEmpty && $0.address != old.id }) {
+                    // Only wait for a possible new route. A confirmed replacement
+                    // without one must immediately stop the original recording.
+                    existing.missedScan(complete: scan.harmonyComplete, background: background)
+                    matched.insert(existing.id)
+                    continue
+                }
                 if existing.running, let link = existing.recovery, old.adbSessionID == device.adbSessionID,
                    old.transportID != device.transportID || existing.connection == .checking {
                     if link.accepts(device, session: device.adbSessionID, transport: device.transportID) {
@@ -1032,7 +1114,10 @@ final class DeviceCenter: ObservableObject {
         switch source.platform {
         case .harmonyOS:
             guard let hdc else { throw CommandError.failed(HDC.missingToolMessage) }
-            let key = try await hdc.enableWireless(from: source, existing: existing, allowPortRestart: allowPortRestart)
+            syncHistory()
+            let saved = remembered.first { $0.platform == .harmonyOS && $0.serial == source.hardwareSerial }
+            let key = try await hdc.enableWireless(from: source, existing: existing, saved: saved,
+                                                   allowPortRestart: allowPortRestart)
             return try await confirmHarmonyWireless(key, hardware: source.hardwareSerial)
         case .android:
             guard let adb else { throw CommandError.failed("找不到 ADB，请检查安装。") }

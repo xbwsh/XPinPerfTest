@@ -63,6 +63,7 @@ struct Regression {
             try await harmonyConnections(mock, ios, work)
             try await harmonyWireless(work)
             try await harmonyShutdown(work)
+            try await harmonyMove(work)
             try configurationLookup(work)
             try releases()
             try await rollback(work)

@@ -533,8 +533,12 @@ struct BatteryUnits {
         let external: Bool
         let charging: Bool
         let inferredStatus: Bool
+        // Explicitly labelled samples keep their own units across timeline
+        // revisions. Older recordings omit this optional field.
+        var declaredMicroamps: Bool? = nil
 
         func resolved(microamps: Bool) -> Reading {
+            let microamps = declaredMicroamps ?? microamps
             let flow = current * volts / (microamps ? 1_000_000 : 1_000)
             let charge = charging || (inferredStatus && flow > 0)
             let value = abs(flow)
@@ -555,6 +559,38 @@ struct BatteryUnits {
         return Scale(source: source, microamps: divisor == 1_000_000)
     }
     private var divisors: [Source: Double] = [:]
+
+    /// BatteryService.nowCurrent is specified in mA. Some older dumps expose
+    /// raw µA. Scope this evidence to this sampler, never to Android or a model.
+    mutating func harmonyPower(_ raw: Raw, standardService: Bool, average: Double?) -> Reading {
+        let magnitude = abs(raw.current)
+        let reference = abs(average ?? 0)
+        let microamps: Bool
+        if let declared = raw.declaredMicroamps {
+            microamps = declared
+        } else if magnitude >= 100_000 || (100_000...50_000_000).contains(reference) {
+            microamps = true
+        } else if let known = scale(for: .service) {
+            microamps = known.microamps
+        } else if (20...6_000).contains(magnitude) {
+            microamps = false
+        } else if magnitude <= 30_000 && (standardService ||
+            (raw.charging && (20...6_000).contains(reference) && (0.2...5).contains(magnitude / reference))) {
+            // A fast charge can exceed 6 A. The average can corroborate the
+            // unit of an older dump, but must never replace the live current.
+            microamps = false
+        } else {
+            return Reading(detail: "等待确认电流单位", rawPower: raw)
+        }
+        let result = raw.resolved(microamps: microamps)
+        guard result.value != nil || result.batteryFlowWatts != nil else {
+            // Keep the measured current for a later scale correction. It is
+            // not a wattage sample until a supported conversion succeeds.
+            return Reading(detail: "设备电池功率超出有效范围", rawPower: raw)
+        }
+        divisors[.service] = microamps ? 1_000_000 : 1_000
+        return result
+    }
 
     mutating func convert(_ raw: Double, from source: Source) -> Double? {
         guard raw.isFinite, abs(raw) <= 50_000_000 else { return nil }

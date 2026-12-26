@@ -6,7 +6,9 @@ let fm = FileManager.default
 let args = Array(CommandLine.arguments.dropFirst())
 let root = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
 precondition(fm.changeCurrentDirectoryPath(root.path))
-let wifi = "192.0.2.4:5555"
+let wifi = fm.fileExists(atPath: "port-reset") ? "192.168.2.4:5555" : "192.0.2.4:5555"
+let moved = "192.0.2.44:38457"
+let nonstandard = "192.0.2.4:38457"
 let game = "com.example.game.hw"
 let node = (337 << 32) + 11
 let period = 8_333_333
@@ -34,9 +36,19 @@ if args == ["list", "targets", "-v"] {
         print("\(wifi)\t\tTCP\tUnauthorized\tlocalhost\thdc")
     } else if flag("was-connected") && !flag("drop-offline") {
         print("\(wifi)\t\tTCP\tOffline\tlocalhost\thdc")
-    } else if flag("no-usb") {
+    } else if flag("no-usb") && !flag("moved") && !flag("nonstandard") {
         print("[Empty]\n\thdc")
     }
+    if flag("moved") { print("\(moved) TCP Connected localhost hdc") }
+    if flag("nonstandard") { print("\(nonstandard) TCP Connected localhost hdc") }
+} else if args == ["tconn", "192.168.2.4:38457"] && flag("port-reset") {
+    fail("[Fail]Connect failed")
+} else if args == ["tconn", nonstandard] && flag("reported-port") {
+    touch("nonstandard")
+    print("Connect OK")
+} else if args == ["tconn", nonstandard, "-remove"] {
+    try fm.removeItem(atPath: "nonstandard")
+    print("Remove OK")
 } else if args == ["tconn", wifi] {
     if flag("auth-failed") { fail("[Fail]Connect failed: Auth failed") }
     if flag("needs-port") && !flag("listening") { fail("[Fail]Connect failed") }
@@ -49,10 +61,12 @@ if args == ["list", "targets", "-v"] {
         Thread.sleep(forTimeInterval: 0.5)
     }
     touch("wifi")
+    if flag("repeat") { fail("[Fail]Target is connected, repeat operation") }
     print("Connect OK")
 } else if args == ["-t", "serial2", "tmode", "port", "5555"] {
     if flag("port-denied") || flag("no-usb") || flag("unauthorized") { fail() }
     touch("listening")
+    if flag("lost-ack") { fail() }
     print("Set device run mode successful.")
 } else if args == ["tconn", wifi, "-remove"] {
     if flag("hold-remove") {
@@ -71,12 +85,14 @@ if args == ["list", "targets", "-v"] {
     let command = args[3]
     if key == wifi {
         if !flag("wifi") { fail() }
+    } else if key == moved || key == nonstandard {
+        if !flag(key == moved ? "moved" : "nonstandard") { fail() }
     } else if key != "serial2" || flag("no-usb") || flag("unauthorized") {
         fail()
     }
     var id = String(repeating: key == wifi && flag("replacement") ? "d" : "a", count: 64)
     if flag("unidentified") || (flag("unidentified-wifi") && key == wifi) { id = "" }
-    if command.contains("param get") {
+    if command.contains("param get") && !command.contains("ifconfig wlan0") {
         print("const.product.name=华为 测试机 ")
         print("const.product.model=DEV-01")
         print("const.product.os.dist.name=HarmonyOS")
@@ -88,8 +104,10 @@ if args == ["list", "targets", "-v"] {
         if flag("usb-changed") { id = String(repeating: "b", count: 64) }
         print("udid of current device is :\n" + id)
         print("wlan0     Link encap:Ethernet")
+        if flag("reported-port") { print("XPIN_HDC_PORT=38457") }
         if !flag("no-ip") { print("          inet addr:192.0.2.4  Bcast:192.0.2.255  Mask:255.255.255.0") }
     } else if command == "bm get -u" {
+        if key != "serial2" && flag("warming") && !flag("warm") { touch("warm"); exit(0) }
         print("udid of current device is :\n" + id)
     } else if command == "bm dump -a -l" && !flag("legacy") {
         print(#"[{"bundleName":"com.example.game.hw","label":"示例游戏"},{"bundleName":"com.example.empty","label":""}]"#)
@@ -109,6 +127,7 @@ if args == ["list", "targets", "-v"] {
             "  AbilityRecord ID #3\n    bundle name [\(game)]\n    ability type [PAGE]\n    state #FOREGROUND  start time [123]"
         )
     } else if command.contains("3302") {
+        if flag("delayed-wireless") { Thread.sleep(forTimeInterval: 2.72) }
         if flag("slow-battery") { touch("battery-busy"); Thread.sleep(forTimeInterval: 1.4) }
         if flag("fail-battery") { fail() }
         let tick = (Int((try? String(contentsOfFile: "battery-tick", encoding: .utf8)) ?? "") ?? 0) + 1
