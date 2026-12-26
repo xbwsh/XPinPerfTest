@@ -28,7 +28,8 @@ struct ChartHover: View {
                             let x = size.width * plot.visible.fraction(at: sample?.seconds ?? time)
                             let value = sample?[keyPath: plot.metric].value.flatMap { $0.isFinite ? $0 : nil }
                             let reason = sample?.wirelessGap == true ? "断开" :
-                                (sample?.delivery?.frameOnly == true ? "仅帧" : "缺测")
+                                (sample?.delivery?.frameOnly == true ? "仅帧" :
+                                    (plot.metric == \Sample.power && sample?.waitingForPowerRefresh == true ? "未刷新" : "缺测"))
                             marker(x: x, value: value, size: size)
                                 .transition(.identity)
                             annotation(time: sample?.seconds ?? time, x: x, value: value, reason: reason,

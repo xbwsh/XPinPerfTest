@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::{
     sync::watch,
-    time::{sleep, timeout},
+    time::{MissedTickBehavior, interval, timeout},
 };
 
 fn number(v: &P) -> Option<f64> {
@@ -92,10 +92,20 @@ impl Power {
     }
 }
 
+fn polling_clock() -> tokio::time::Interval {
+    let mut ticks = interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    ticks
+}
+
 pub async fn track(provider: crate::Provider, output: watch::Sender<Power>) {
     let mut client = None;
     let mut sequence = 0u64;
+    // Poll on a one-second schedule. The battery's UpdateTime determines
+    // freshness. Skip missed ticks rather than issuing a burst after a stall.
+    let mut ticks = polling_clock();
     loop {
+        ticks.tick().await;
         let started = Instant::now();
         let result = timeout(Duration::from_secs(5), async {
             if client.is_none() {
@@ -108,24 +118,33 @@ pub async fn track(provider: crate::Provider, output: watch::Sender<Power>) {
                 .await
         })
         .await;
-        let (mut data, delay) = if let Ok(Ok(info)) = result {
-            (reading(info.as_ref()), 2)
+        let mut data = if let Ok(Ok(info)) = result {
+            reading(info.as_ref())
         } else {
             client = None;
-            (json!({"powerStatus":"电池诊断暂不可用"}), 4)
+            ticks.reset_after(Duration::from_secs(4));
+            json!({"powerStatus":"电池诊断暂不可用"})
         };
         sequence += 1;
         data["powerSequence"] = sequence.into();
         if output.send(Power(Some((started, data)))).is_err() {
             break;
         }
-        sleep(Duration::from_secs(delay)).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn power_schedule_is_one_second_and_skips_missed_polls() {
+        let mut clock = polling_clock();
+        assert_eq!(clock.missed_tick_behavior(), MissedTickBehavior::Skip);
+        let first = clock.tick().await;
+        let next = clock.tick().await;
+        assert_eq!(next.duration_since(first), Duration::from_secs(1));
+    }
+
     #[test]
     fn signed_current_external_power_and_stale_reset() {
         let mut info = Dictionary::new();

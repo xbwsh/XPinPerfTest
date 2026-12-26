@@ -12,6 +12,9 @@ struct Reading: Codable, Sendable {
     // Exact capture times are optional for legacy records and older devices.
     var batteryPolls: [BatteryPoll]?
     var appleBattery: AppleBattery?
+    // Optional for archives written before duplicate and invalid battery
+    // observations were distinguished explicitly.
+    var unchangedDischarge: Bool?
 
     func scaledPower(dualCell: Bool) -> Reading {
         var result = self

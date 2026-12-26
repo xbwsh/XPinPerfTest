@@ -11,23 +11,63 @@ struct ChartPoint: Identifiable, Sendable {
     var dashedBefore = false
 }
 
+extension Sample {
+    var waitingForPowerRefresh: Bool {
+        guard let stamp = powerUpdatedAt, stamp > 0, power.value == nil, power.batteryFlowWatts == nil,
+              wirelessGap != true, delivery?.disconnected != true, delivery?.frameOnly != true,
+              (delivery?.missing ?? 0) == 0 else { return false }
+        return power.unchangedDischarge ?? power.detail.hasPrefix("电池未刷新")
+    }
+}
+
 extension Array where Element == Sample {
+    /// A dashed line is a visual link between measured endpoints only. Every
+    /// intervening tick must explicitly confirm the same discharge snapshot.
+    /// Do not assume a fixed iPhone refresh period or connect arbitrary gaps.
+    private func continuousDischarge(from first: Int, through last: Int) -> Bool {
+        let start = self[first], end = self[last]
+        guard let t = start.powerUpdatedAt, t > 0, let next = end.powerUpdatedAt, next > t,
+              start.power.batteryFlowWatts == nil, end.power.batteryFlowWatts == nil,
+              start.wirelessGap != true, start.delivery?.frameOnly != true else { return false }
+        for i in (first + 1)...last {
+            let s = self[i], prior = self[i - 1]
+            guard !s.followsCut, s.wirelessGap != true, s.delivery?.disconnected != true,
+                  (s.delivery?.missing ?? 0) == 0, s.delivery?.frameOnly != true,
+                  s.id == prior.id + 1, s.seconds > prior.seconds,
+                  s.seconds - prior.seconds <= ChartPoint.maximumInterval,
+                  s.applicationPID == start.applicationPID, s.sameFrameSegment(as: start),
+                  s.fps.layer == start.fps.layer else { return false }
+            if i != last && (!s.waitingForPowerRefresh || s.powerUpdatedAt != t) { return false }
+        }
+        return true
+    }
+
     func chartPoints(for metric: KeyPath<Sample, Reading>, visible: ClosedRange<Double>? = nil) -> [ChartPoint] {
         // Include one neighboring sample on either side so a line crossing
         // the viewport can be clipped at the true chart boundary.
+        let isPower = metric == \Sample.power
         let slice: ArraySlice<Sample>
         if let visible {
             let window = samples(in: visible)
-            slice = self[Swift.max(0, window.startIndex - 1)..<Swift.min(count, window.endIndex + 1)]
+            var lo = Swift.max(0, window.startIndex - 1), hi = Swift.min(count, window.endIndex + 1)
+            // Zooming into the middle of a refresh cycle should still show
+            // the same clipped line between its two real observations.
+            if isPower {
+                while lo > 0 && lo < count && self[lo].waitingForPowerRefresh { lo -= 1 }
+                while hi < count && hi > 0 && self[hi - 1].waitingForPowerRefresh { hi += 1 }
+            }
+            slice = self[lo..<hi]
         } else {
             slice = self[...]
         }
         var segment = 0
         var previous: Sample?
-        var endpoint: Sample?
+        var endpointIndex: Int?
         var interrupted = false
         let followsFrames = metric != \Sample.cpu && metric != \Sample.power && metric != \Sample.temperature
-        let raw = slice.compactMap { sample -> ChartPoint? in
+        let raw = slice.indices.compactMap { index -> ChartPoint? in
+            let sample = self[index]
+            let endpoint = endpointIndex.map { self[$0] }
             if sample.wirelessGap == true || sample.delivery?.disconnected == true ||
                 (sample.delivery?.missing ?? 0) > 0 ||
                 (metric == \Sample.cpu && sample.cpuRequested == false) ||
@@ -44,19 +84,20 @@ extension Array where Element == Sample {
                 previous = nil
                 return nil
             }
-            // Use edited time. A cut alone does not mean a missing reading.
+            let stampedPower = isPower && (sample.powerUpdatedAt != nil || endpoint?.powerUpdatedAt != nil)
+            let linked = stampedPower && endpointIndex.map { continuousDischarge(from: $0, through: index) } == true
             let startsSegment = previous.map {
-                sample.seconds - $0.seconds > 1.5 || sample.delivery?.disconnected == true ||
+                (stampedPower && !linked) || sample.seconds - $0.seconds > 1.5 || sample.delivery?.disconnected == true ||
                     (sample.delivery?.missing ?? 0) > 0 ||
                     (followsFrames && !sample.sameFrameSegment(as: $0))
             } ?? true
             if startsSegment { segment += 1 }
-            let dashed = endpoint.map {
+            let dashed = stampedPower ? startsSegment && linked : endpoint.map {
                 startsSegment && !interrupted && !sample.followsCut && sample.seconds - $0.seconds <= 3.15 &&
                 sample.seconds - $0.seconds > 1.5 && sample.id - $0.id <= 3
             } ?? false
             previous = sample
-            endpoint = sample
+            endpointIndex = index
             interrupted = false
             return ChartPoint(id: sample.id, seconds: sample.seconds, value: value,
                               segment: segment, startsSegment: startsSegment, dashedBefore: dashed)

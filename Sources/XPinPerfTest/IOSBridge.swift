@@ -264,7 +264,9 @@ struct IOSPowerTracker {
         if duplicate {
             let age = Int(min(86400, max(0, elapsed - (lastSeen ?? elapsed))))
             let reason = stamp == nil ? "刷新时间未知" : "电池未刷新"
-            return Reading(detail: "\(reason) · 已等待 \(age) 秒")
+            let sameDischarge = stamp != nil && stamp == lastStamp && lastWatts != nil &&
+                event.deviceWatts != nil && event.batteryFlowWatts == nil
+            return Reading(detail: "\(reason) · 已等待 \(age) 秒", unchangedDischarge: sameDischarge)
         }
         let first = lastSeen == nil
         if let stamp { lastStamp = stamp }

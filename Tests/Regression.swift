@@ -335,6 +335,8 @@ struct Regression {
         let other = TestDevice(id: "B", state: "device", transport: "USB", hardwareSerial: "B", transportID: 3)
         let center = DeviceCenter(adb: adb, ios: nil, catalog: nil)
         let discovery = DeviceCenter(adb: adb, ios: nil, catalog: nil)
+        discovery.reconcile(.init(), admitNew: false)
+        try require(discovery.deviceMessage.isEmpty, "empty discovery generated a connection warning")
         let issue = "Android · ADB 服务未就绪，请检查设备连接诊断。"
         let phone = TestDevice(id: "phone", state: "device", transport: "USB", platform: .iPhone)
         discovery.reconcile(.init(issues: [issue], androidComplete: false), admitNew: false)
@@ -649,6 +651,7 @@ struct Regression {
         await harmony.connectHarmonyWireless(address: key)
         guard let link = harmony.devices.first(where: { $0.isWireless }) else { throw Failed("HDC link") }
         await harmony.disconnect(link)
+        try require(harmony.deviceMessage.isEmpty, "manual disconnect replaced the empty device description")
         guard let old = harmony.remembered.first(where: { $0.address == key }) else { throw Failed("missing Harmony history") }
         let replacement = dir.appendingPathComponent("replacement")
         try Data().write(to: replacement)

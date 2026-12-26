@@ -34,7 +34,7 @@ struct DeviceSidebar: View {
         }
         DeviceSections(connected: devices.count - checking, checking: checking, pending: center.sidebarPending.count,
                        peers: center.sidebarPeers, live: live.count, saved: saved,
-                       selection: selection, message: center.sidebarMessage,
+                       selection: selection, message: center.deviceMessage,
                        showHistory: $showHistory) {
             rows(devices, among: visible)
             ForEach(center.sidebarPending, id: \.self) { device in

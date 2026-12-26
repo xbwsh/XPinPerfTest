@@ -135,6 +135,7 @@ struct PowerCadence: Sendable {
             parts.append("最近有效快照 " + date.formatted(date: .omitted, time: .standard))
         }
         if stale > 0 { parts.append("未刷新 \(stale) 次") }
+        if lastUpdate != nil { parts.append("虚线连接相邻快照，中间不计入均值") }
         if external > 0 { parts.append("外接供电 \(external) 次") }
         return parts.joined(separator: " · ")
     }

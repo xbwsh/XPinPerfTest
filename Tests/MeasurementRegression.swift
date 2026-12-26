@@ -12,6 +12,52 @@ extension Regression {
                             appVersion: "", bundleID: "test.game", startedAt: Date(), samples: rows)
         }
 
+        // A real iPhone update period can extend beyond an entire zoomed
+        // viewport. A visual link must not add samples or change the mean.
+        var bridge = (0...20).map { sample($0) }
+        var tracker = IOSPowerTracker()
+        for i in bridge.indices {
+            let stamp = i < 20 ? 1000 : 1020
+            let watts = i < 20 ? 1 : 3
+            let json = #"{"deviceWatts":\#(watts),"powerUpdatedAt":\#(stamp),"powerSequence":\#(i + 1)}"#
+            let event = try JSONDecoder().decode(IOSBridge.Event.self, from: Data(json.utf8))
+            bridge[i].power = tracker.consume(event, elapsed: Double(i))
+            bridge[i].powerUpdatedAt = event.powerUpdatedAt
+            bridge[i].powerSequence = event.powerSequence
+        }
+        let points = bridge.chartPoints(for: \.power)
+        let cropped = bridge.chartPoints(for: \.power, visible: 7...13)
+        let measured = FrameStatistics(recording(bridge)).powerCadence
+        try require(points.map(\.id) == [0, 20] && points.last?.dashedBefore == true &&
+                    cropped.map(\.id) == [0, 20] && cropped.last?.dashedBefore == true &&
+                    bridge[8].waitingForPowerRefresh && bridge[8].power.value == nil &&
+                    measured.valid == 2 && measured.average == 2 && measured.refresh == 20,
+                    "normal iPhone refresh failed to link or affected actual watts")
+        let inside = FrameStatistics(recording(bridge), range: 7...13).powerCadence
+        try require(inside.valid == 0 && inside.average == nil &&
+                    Array(bridge.dropLast()).chartPoints(for: \.power).count == 1,
+                    "estimated an unfinished or selected battery snapshot")
+        var oldData = bridge
+        for i in 1..<20 { oldData[i].power.unchangedDischarge = nil }
+        try require(oldData.chartPoints(for: \.power).last?.dashedBefore == true, "old snapshot record not linked")
+        for fault in 0...10 {
+            var interrupted = bridge
+            switch fault {
+            case 0: interrupted[12].wirelessGap = true
+            case 1: interrupted[12].power = Reading(detail: "电池诊断暂不可用")
+            case 2: interrupted[12].power = Reading(detail: "充电中", batteryFlowWatts: 1.5)
+            case 3: interrupted[12].powerUpdatedAt = 999
+            case 4: interrupted[12].followsCut = true
+            case 5: interrupted[12].delivery = DeliveryInfo(source: "iOS", disconnected: true)
+            case 6: interrupted[12].delivery = DeliveryInfo(source: "iOS", missing: 1)
+            case 7: interrupted[12].applicationPID = 400
+            case 8: interrupted[20].powerUpdatedAt = 1000
+            case 9: interrupted[12].powerUpdatedAt = nil
+            default: interrupted.removeSubrange(10...13)
+            }
+            try require(interrupted.chartPoints(for: \.power).last?.dashedBefore == false,
+                        "bridged iPhone power discontinuity \(fault)")
+        }
         var rows = (0...20).map { sample($0, $0.isMultiple(of: 20) ? 4 : nil) }
         for i in rows.indices {
             rows[i].powerUpdatedAt = i < 20 ? 1000 : 1020

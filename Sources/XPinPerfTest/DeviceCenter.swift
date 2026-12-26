@@ -92,7 +92,6 @@ final class DeviceCenter: ObservableObject {
     @Published var notice: Notice?
     @Published private(set) var refreshing = false
     @Published private(set) var hasSearched = false
-    private let disconnectedHint = "设备已断开。\n点击「查找设备」刷新列表。"
     @Published private(set) var deviceMessage = ""
     @Published private var wirelessTarget: WirelessTarget?
     var wirelessBusy: Bool { wirelessTarget != nil }
@@ -371,11 +370,6 @@ final class DeviceCenter: ObservableObject {
 
     var offlinePeers: [WirelessPeer] {
         ConnectionHistory.offline(remembered, connected: devices)
-    }
-
-    var sidebarMessage: String {
-        if !sidebarPending.isEmpty && (deviceMessage.hasPrefix("未找到设备") || deviceMessage == disconnectedHint) { return "" }
-        return deviceMessage
     }
 
     var sidebarPeers: [WirelessPeer] {
@@ -891,10 +885,6 @@ final class DeviceCenter: ObservableObject {
         } else if visible.contains(where: { $0.state == "unauthorized" }) {
             messages.append("请解锁设备，允许 USB 调试或信任此电脑。")
         }
-        if messages.isEmpty && attached.isEmpty && pendingDevices.isEmpty {
-            messages.append(detached.values.contains(where: { !$0.isEmpty }) ? disconnectedHint :
-                            "未找到设备，请解锁手机并检查授权或 Wi-Fi。")
-        }
         deviceMessage = messages.joined(separator: "\n")
     }
 
@@ -1100,7 +1090,6 @@ final class DeviceCenter: ObservableObject {
                 detached[device.platform, default: []].insert(device.id)
                 monitor.disconnect()
                 prune()
-                if connected.isEmpty { deviceMessage = disconnectedHint }
                 return "已断开「\(displayName(for: device))」的 \(device.transport ?? "USB") 连接。"
             }
         } else if device.platform == .android {
@@ -1128,7 +1117,6 @@ final class DeviceCenter: ObservableObject {
             // Avoid a second probe of every phone while closing this one row.
             monitor.disconnect()
             prune()
-            if connected.isEmpty { deviceMessage = disconnectedHint }
             return "已断开「\(displayName(for: device))」的 Wi-Fi 连接。"
         }
     }
