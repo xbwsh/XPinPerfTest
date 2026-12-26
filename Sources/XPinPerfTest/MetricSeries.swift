@@ -8,6 +8,7 @@ struct ChartPoint: Identifiable, Sendable {
     let value: Double
     let segment: Int
     let startsSegment: Bool
+    var dashedBefore = false
 }
 
 extension Array where Element == Sample {
@@ -23,21 +24,42 @@ extension Array where Element == Sample {
         }
         var segment = 0
         var previous: Sample?
-        let followsFrames = metric == \Sample.fps || metric == \Sample.lowFPS
+        var endpoint: Sample?
+        var interrupted = false
+        let followsFrames = metric != \Sample.cpu && metric != \Sample.power && metric != \Sample.temperature
         let raw = slice.compactMap { sample -> ChartPoint? in
+            if sample.wirelessGap == true || sample.delivery?.disconnected == true ||
+                (sample.delivery?.missing ?? 0) > 0 ||
+                (metric == \Sample.cpu && sample.cpuRequested == false) ||
+                (metric == \Sample.temperature && sample.temperatureRequested == false) ||
+                (metric == \Sample.power && sample.power.value == nil &&
+                    (sample.power.batteryFlowWatts != nil || sample.powerUpdatedAt != nil ||
+                     sample.power.detail.contains("刷新时间未知"))) {
+                interrupted = true
+            }
+            if let last = endpoint, !sample.sameFrameSegment(as: last) || sample.fps.layer != last.fps.layer {
+                interrupted = true
+            }
             guard let value = sample[keyPath: metric].value, value.isFinite else {
                 previous = nil
                 return nil
             }
             // Use edited time. A cut alone does not mean a missing reading.
             let startsSegment = previous.map {
-                sample.seconds - $0.seconds > ChartPoint.maximumInterval ||
+                sample.seconds - $0.seconds > 1.5 || sample.delivery?.disconnected == true ||
+                    (sample.delivery?.missing ?? 0) > 0 ||
                     (followsFrames && !sample.sameFrameSegment(as: $0))
             } ?? true
             if startsSegment { segment += 1 }
+            let dashed = endpoint.map {
+                startsSegment && !interrupted && !sample.followsCut && sample.seconds - $0.seconds <= 3.15 &&
+                sample.seconds - $0.seconds > 1.5 && sample.id - $0.id <= 3
+            } ?? false
             previous = sample
+            endpoint = sample
+            interrupted = false
             return ChartPoint(id: sample.id, seconds: sample.seconds, value: value,
-                              segment: segment, startsSegment: startsSegment)
+                              segment: segment, startsSegment: startsSegment, dashedBefore: dashed)
         }
         // Preserve extrema and breaks in long recordings. Selection and export
         // continue to work on the full sample array.
@@ -126,6 +148,7 @@ struct MetricIndex: Sendable {
     private static let blockSize = 64
     private var blocks: [MetricSummaries] = []
     private(set) var all = MetricSummaries()
+    private(set) var powerCadence = PowerCadence()
 
     var frameAxis: MetricAxis { .frames(peak: max(all.fps.maximum ?? 0, all.lowFPS.maximum ?? 0)) }
     var powerAxis: MetricAxis { .power(peak: all.power.maximum ?? 0) }
@@ -133,6 +156,7 @@ struct MetricIndex: Sendable {
     mutating func append(_ sample: Sample) {
         if all.fps.total.isMultiple(of: Self.blockSize) { blocks.append(MetricSummaries()) }
         blocks[blocks.count - 1].append(sample)
+        powerCadence.add(sample)
         all.append(sample)
     }
 

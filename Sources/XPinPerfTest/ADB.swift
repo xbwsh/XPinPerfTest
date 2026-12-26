@@ -10,6 +10,7 @@ struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
     var platform: DevicePlatform = .android
     var hardwareSerial: String? = nil
     var modelCode: String? = nil
+    var appleName: String? = nil
     var osVersion: String? = nil
     var transportID: Int? = nil
     // Transport IDs are only unique within a particular ADB server.
@@ -70,7 +71,19 @@ struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
         return "iOS " + model[split.upperBound...]
     }
 
+    func withSavedName(in history: [WirelessPeer]) -> Self {
+        guard let saved = ConnectionHistory.savedName(self, in: history) else { return self }
+        var copy = self
+        if platform == .iPhone {
+            if appleName?.isEmpty != false { copy.appleName = saved }
+        } else if model == nil || model == modelCode || name == platform.rawValue {
+            copy.model = saved
+        }
+        return copy
+    }
+
     var name: String {
+        if platform == .iPhone, let appleName, !appleName.isEmpty { return appleName }
         let base = displayModel
         if platform == .iPhone, let split = base.range(of: " · iOS ", options: .backwards) {
             return String(base[..<split.lowerBound])
@@ -79,7 +92,7 @@ struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
     }
 
     var label: String {
-        let base = displayModel
+        let base = platform == .iPhone ? name + (iOSVersion.map { " · " + $0 } ?? "") : displayModel
         if let transport, !transport.isEmpty { return "\(base) · \(transport)" }
         return base
     }
@@ -90,6 +103,12 @@ struct InstalledApp: Identifiable, Decodable, Sendable {
     let name: String
     var version: String? = nil
     var icon: Data? = nil
+    var searchAliases: String? = nil
+
+    func matchesSearch(_ query: String) -> Bool {
+        query.isEmpty || name.localizedStandardContains(query) || id.localizedStandardContains(query)
+            || searchAliases?.localizedStandardContains(query) == true
+    }
 }
 
 struct ApplicationList: Sendable {
@@ -130,7 +149,7 @@ struct ADB: Sendable, AndroidLink {
         return copy
     }
 
-    private func selector(_ device: String) -> [String] {
+    func selector(_ device: String) -> [String] {
         pinnedTransport.map { ["-t", String($0)] } ?? ["-s", device]
     }
 
@@ -183,6 +202,7 @@ struct ADB: Sendable, AndroidLink {
 
     private func transports(discovery: DebugDiscovery = .explicit) async throws -> [TestDevice] {
         let output = try await run(["devices", "-l"], discovery: discovery)
+        lazy var usbNames = AndroidUSBNames()
         return output.split(separator: "\n").compactMap { line in
             guard !line.hasPrefix("List of devices"), !line.hasPrefix("*") else { return nil }
             let fields = line.split(whereSeparator: { $0.isWhitespace })
@@ -191,8 +211,10 @@ struct ADB: Sendable, AndroidLink {
             let model = fields.first { $0.hasPrefix("model:") }.map { String($0.dropFirst(6)) }
             let transportID = fields.first { $0.hasPrefix("transport_id:") }
                 .flatMap { Int($0.dropFirst("transport_id:".count)) }
-            return TestDevice(id: serial, state: String(fields[1]), model: model,
-                              transport: Self.isWirelessSerial(serial) ? "Wi-Fi" : "USB",
+            let wireless = Self.isWirelessSerial(serial)
+            let product = wireless ? nil : usbNames.product(for: serial)
+            return TestDevice(id: serial, state: String(fields[1]), model: product ?? model,
+                              transport: wireless ? "Wi-Fi" : "USB", modelCode: product == nil ? nil : model,
                               transportID: transportID, adbSessionID: sessionID)
         }
     }
@@ -201,13 +223,24 @@ struct ADB: Sendable, AndroidLink {
         await wireless.retry(link)
     }
 
-    func privateDevices() async -> [TestDevice] {
+    func privateDevices(inspect: Set<String>? = nil) async -> [TestDevice] {
         guard let id = await wireless.runningID else { return [] }
-        return (try? await devices(onlySession: id)) ?? []
+        return (try? await devices(onlySession: id, inspect: inspect)) ?? []
+    }
+
+    // Listing for the sidebar must neither inspect phones nor prune the sampling identity cache.
+    func listedTransports() async throws -> [TestDevice] {
+        var rows = try await scoped(to: nil).transports(discovery: .existingOnly)
+        if let id = await wireless.runningID {
+            let owned = try await scoped(to: id).transports(discovery: .existingOnly)
+            rows += owned.filter(\.isWireless)
+        }
+        return rows
     }
 
     func devices(verifyWireless: Bool = false, excludingUSB skipped: Set<String> = [],
-                 onlySession: UUID? = nil, onlyAddress: String? = nil, discovery: DebugDiscovery = .explicit) async throws -> [TestDevice] {
+                 onlySession: UUID? = nil, onlyAddress: String? = nil, discovery: DebugDiscovery = .explicit,
+                 inspect: Set<String>? = nil) async throws -> [TestDevice] {
         var result: [TestDevice] = []
         if onlySession == nil {
             result = try await scoped(to: nil).transports(discovery: discovery).filter { !skipped.contains($0.id) }
@@ -220,7 +253,7 @@ struct ADB: Sendable, AndroidLink {
         } else if onlySession == nil {
             await identityCache.prune(to: Set(result.filter { $0.state == "device" }.map(IdentityCache.Key.init)))
         }
-        let indices = result.indices.filter { result[$0].state == "device" }
+        let indices = result.indices.filter { result[$0].state == "device" && (inspect?.contains(result[$0].id) ?? true) }
         for start in stride(from: 0, to: indices.count, by: 4) {
             try Task.checkCancellation()
             await withTaskGroup(of: (Int, DeviceIdentity).self) { group in
@@ -238,7 +271,7 @@ struct ADB: Sendable, AndroidLink {
                 for await (index, identity) in group {
                     if let name = identity.name { result[index].model = name }
                     result[index].hardwareSerial = identity.serial
-                    result[index].modelCode = identity.modelCode
+                    if let code = identity.modelCode { result[index].modelCode = code }
                     result[index].osVersion = identity.osVersion
                 }
             }
@@ -318,7 +351,7 @@ struct ADB: Sendable, AndroidLink {
         guard !address.isEmpty else { throw CommandError.failed("请输入连接地址（IP:端口）") }
         do {
             // Share a pre-existing connection without taking ownership of it.
-            if let list = try? await scoped(to: nil).transports(),
+            if let list = try? await scoped(to: nil).transports(discovery: .existingOnly),
                list.contains(where: { $0.isWireless && $0.id == address && $0.state == "device" }) {
                 return "already connected to \(address)"
             }
@@ -390,10 +423,10 @@ struct ADB: Sendable, AndroidLink {
         for attempt in 0..<max(1, retries) {
             if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
             guard let output = try? await run(["mdns", "services"], timeout: 5) else { continue }
-            let existing = (try? await scoped(to: nil).transports()) ?? []
+            let existing = (try? await scoped(to: nil).transports(discovery: .existingOnly)) ?? []
             let shared = existing.filter { $0.isWireless && $0.state == "device" }.map(\.id)
             var batch: [String] = []
-            for address in Self.mdnsWirelessAddresses(output, excluding: excluding.union(shared)) {
+            for address in Self.mdnsWirelessAddresses(output, excluding: excluding.union(shared), requireTLS: true) {
                 guard host == Self.hostPart(address) else { continue }
                 do {
                     _ = try await connect(address: address)
@@ -410,6 +443,20 @@ struct ADB: Sendable, AndroidLink {
         // Offer recovery only for a phone the user explicitly paired.
         if let unreachable { throw unreachable }
         return []
+    }
+
+    // Never issue disconnect on the public ADB server. Only release the
+    // verified private transport, without affecting other ports or clients.
+    func releaseForgotten(_ row: TestDevice) async {
+        guard row.platform == .android, row.isWireless, let serial = row.hardwareSerial,
+              let session = row.adbSessionID, let transport = row.transportID,
+              let device = try? DeviceLease(row.physicalID, exclusive: true),
+              let endpoint = try? DeviceLease("wifi:" + Self.hostPart(row.id), exclusive: true) else { return }
+        defer { withExtendedLifetime((device, endpoint)) {} }
+        guard let list = try? await devices(verifyWireless: true, onlySession: session, onlyAddress: row.id),
+              list.contains(where: { $0.state == "device" && $0.adbSessionID == session &&
+                  $0.transportID == transport && $0.hardwareSerial == serial }) else { return }
+        _ = try? await scoped(to: session).run(["disconnect", row.id], timeout: 3)
     }
 
     func disconnect(_ device: TestDevice) async throws -> Set<String> {
@@ -546,7 +593,7 @@ struct ADB: Sendable, AndroidLink {
         try await run(selector(device) + ["shell", command], timeout: timeout)
     }
 
-    private func run(_ arguments: [String], timeout: Double = 6, input: URL? = nil,
+    func run(_ arguments: [String], timeout: Double = 6, input: URL? = nil,
                      discovery: DebugDiscovery = .explicit) async throws -> String {
         if let sessionID {
             return try await wireless.run(on: sessionID, arguments, timeout: timeout, input: input)

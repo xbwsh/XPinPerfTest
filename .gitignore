@@ -1,5 +1,7 @@
 .build/
 dist/
+/dist
+/dist.noindex/
 .DS_Store
 ios/target/
 .workbuddy/

@@ -7,6 +7,8 @@ struct MetricPane: View {
     let panelInset: CGFloat
     @AppStorage("metricColumns") private var metricColumns = 2
 
+    @ViewState private var analysis = false
+
     private struct LowKey: Equatable {
         let first: Int?
         let last: Int?
@@ -81,19 +83,78 @@ struct MetricPane: View {
         if monitor.canUndoDeletion { undoDeletion }
     }
 
+    private func option(_ metric: OptionalMetric) -> some View {
+        Toggle(metric.rawValue, isOn: Binding(
+            get: { monitor.optionalMetrics.contains(metric) },
+            set: { enabled in
+                if enabled { monitor.optionalMetrics.insert(metric) }
+                else { monitor.optionalMetrics.remove(metric) }
+            }))
+    }
+
+    private var metricMenu: some View {
+        Menu {
+            Section("默认指标") {
+                Text("帧率 · 1% Low · 整机功耗")
+            }
+            Section(monitor.isArchived ? "已采集指标" : "可选采集") {
+                option(.cpu).disabled(monitor.isArchived && monitor.metricIndex.all.cpu.count == 0)
+                if monitor.selectedPlatform == .android {
+                    option(.temperature).disabled(monitor.isArchived && !monitor.history.contains { $0.batteryCelsius != nil })
+                }
+            }
+            Section("由逐帧数据计算") {
+                ForEach(OptionalMetric.allCases.filter { $0 != .cpu && $0 != .temperature }, id: \.self) { metric in option(metric) }
+            }
+            Button("恢复默认三项") { monitor.optionalMetrics.removeAll() }
+                .disabled(monitor.optionalMetrics.isEmpty)
+        } label: {
+            Label(monitor.isArchived ? "显示指标" : "采集指标", systemImage: "slider.horizontal.3")
+        }
+        .fixedSize().controlSize(.small).disabled(monitor.editing)
+        .help("只更改当前设备。CPU 和温度从开启后开始记录，帧统计可以回算。")
+    }
+
     private var metricToolbar: some View {
-        HStack(spacing: 12) {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                metricHeader
+                Spacer(minLength: 0)
+                metricActions
+                layoutControls
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                metricHeader
+                HStack(spacing: 12) {
+                    metricActions
+                    Spacer(minLength: 0)
+                    layoutControls
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                metricHeader
+                metricActions
+                layoutControls
+            }
+        }
+        .sheet(isPresented: $analysis) {
+            FrameAnalysisPane(monitor: monitor, range: interaction.selection)
+        }
+    }
+
+    private var metricHeader: some View {
+        HStack(spacing: 8) {
             Text(monitor.running || monitor.history.isEmpty ? "实时指标" : "采集记录")
                 .font(.title3.bold()).fixedSize()
-            Rectangle().fill(hairline).frame(width: 1, height: 18)
+            metricMenu
             HStack(spacing: 7) {
                 ViewThatFits(in: .horizontal) {
                     Label("记录时长", systemImage: "timer").fixedSize()
-                    Image(systemName: "timer").accessibilityLabel("记录时长")
+                    Color.clear.frame(width: 0, height: 1)
                 }
                 .font(.callout.weight(.medium)).foregroundStyle(muted)
                 Text(verbatim: elapsedTimeText(monitor.recordingDuration))
-                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    .font(.system(size: 17, weight: .semibold, design: .rounded))
                     .monospacedDigit().foregroundStyle(accent).fixedSize()
             }
             .accessibilityElement(children: .combine)
@@ -105,13 +166,26 @@ struct MetricPane: View {
                 .xpinToolButton().controlSize(.small)
                 .help("恢复全程视图").accessibilityLabel("恢复全程视图")
             }
-            Spacer(minLength: 0)
+        }
+    }
+
+    private var metricActions: some View {
+        HStack(spacing: 8) {
+            Button { analysis = true } label: {
+                Label("流畅度", systemImage: "waveform.path").fixedSize()
+            }
+            .xpinToolButton().controlSize(.small)
             if monitor.editing {
                 ProgressView().controlSize(.small)
                 Text("重新计算中").font(.caption).foregroundStyle(muted)
             } else if monitor.canUndoDeletion {
                 undoDeletion.xpinToolButton().controlSize(.small)
             }
+        }.fixedSize()
+    }
+
+    private var layoutControls: some View {
+        HStack(spacing: 16) {
             Toggle(isOn: $monitor.dualCell) {
                 Text(monitor.dualCell ? "双电芯 ×2" : "双电芯").font(.callout)
             }
@@ -121,11 +195,27 @@ struct MetricPane: View {
             XPinSegments("指标布局", selection: $metricColumns, options: [1, 2]) {
                 $0 == 1 ? "一行一列" : "一行两列"
             }
-            .frame(width: 180)
-        }
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 156)
+        }.fixedSize()
     }
 
-    private enum Card { case fps, low, power, cpu }
+    private enum Card: Hashable { case fps, low, power, extra(OptionalMetric) }
+
+    private var cards: [Card] {
+        let defaults: [Card] = [.fps, .low, .power]
+        return defaults + OptionalMetric.allCases.filter { monitor.optionalMetrics.contains($0) }.map(Card.extra)
+    }
+
+    @ViewBuilder private func card(_ item: Card, height: CGFloat, stats: MetricSummaries?) -> some View {
+        switch item {
+        case .fps: fpsChart(height, stats?.fps)
+        case .low: lowFPSChart(height, stats?.lowFPS)
+        case .power: powerChart(height, stats?.power)
+        case .extra(.cpu): cpuChart(height, stats?.cpu)
+        case .extra(let metric): extraChart(height, metric)
+        }
+    }
 
     private func metricGrid(_ stats: MetricSummaries?) -> some View {
         GeometryReader { viewport in
@@ -133,20 +223,21 @@ struct MetricPane: View {
             // A small window scrolls the cards instead of shrinking the plots.
             let spacing: CGFloat = 10
             let columns = metricColumns == 1 ? 1 : 2
-            let rows = CGFloat(4 / columns)
+            let items = cards
+            let rowCount = (items.count + columns - 1) / columns
+            let rows = CGFloat(rowCount)
             let borderInset: CGFloat = 1
             let available = viewport.size.height - (rows - 1) * spacing - 2 * borderInset
             let cardHeight = max(columns == 1 ? 232 : 190, floor(available / rows))
-            let grid = Array(repeating: GridItem(.flexible(), spacing: spacing), count: columns)
 
             ScrollView(.vertical) {
-                LazyVGrid(columns: grid, spacing: spacing) {
-                    ForEach(columns == 1 ? [Card.fps, .low, .power, .cpu] : [.fps, .power, .low, .cpu], id: \.self) { card in
-                        switch card {
-                        case .fps: fpsChart(cardHeight, stats?.fps)
-                        case .low: lowFPSChart(cardHeight, stats?.lowFPS)
-                        case .power: powerChart(cardHeight, stats?.power)
-                        case .cpu: cpuChart(cardHeight, stats?.cpu)
+                LazyVStack(spacing: spacing) {
+                    ForEach(0..<rowCount, id: \.self) { row in
+                        HStack(spacing: spacing) {
+                            ForEach(Array(items.dropFirst(row * columns).prefix(columns)), id: \.self) { item in
+                                card(item, height: cardHeight, stats: stats)
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
                     }
                 }
@@ -161,6 +252,31 @@ struct MetricPane: View {
                 .padding(.vertical, borderInset)
             }
         }
+    }
+
+    private func extraChart(_ height: CGFloat, _ metric: OptionalMetric) -> some View {
+        let key: KeyPath<Sample, Reading>
+        let unit: String
+        switch metric {
+        case .temperature: key = \.temperature; unit = "°C"
+        case .frameTime: key = \.frameTime; unit = "ms"
+        default:
+            key = \Sample.[metric]
+            switch metric {
+            case .lowTail: unit = "fps"
+            case .stutter: unit = "%"
+            case .jank, .bigJank: unit = "次"
+            default: unit = "ms"
+            }
+        }
+        let stats = interaction.selection.map { MetricSummary(monitor.history.samples(in: $0), metric: key) }
+        let peak = monitor.history.lazy.compactMap { $0[keyPath: key].value }.max() ?? 60
+        return MetricChart(height: height, title: metric.rawValue,
+                    symbol: metric == .temperature ? "thermometer.medium" : "waveform.path",
+                    unit: unit, color: metric == .temperature ? .pink : .orange,
+                    samples: monitor.history, metric: key, reading: monitor.history.last?[keyPath: key],
+                    revision: monitor.sampleRevision, axis: metric == .stutter ? .cpu : .power(peak: max(1,peak)), stats: stats,
+                    selection: $interaction.selection, viewport: $interaction.viewport)
     }
 
     private func fpsChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
@@ -181,7 +297,8 @@ struct MetricPane: View {
         MetricChart(height: height, title: "整机功耗", symbol: "bolt.fill", unit: "W", color: powerColor,
                     samples: monitor.history, metric: \.power, reading: monitor.history.last?.power,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.powerAxis, stats: stats,
-                    selection: $interaction.selection, viewport: $interaction.viewport)
+                    selection: $interaction.selection, viewport: $interaction.viewport,
+                    powerCadence: monitor.metricIndex.powerCadence)
     }
 
     private func cpuChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
@@ -239,7 +356,9 @@ struct MetricPane: View {
                     selectionStat(window == nil ? "1% Low" : "区间 1% Low", text(window == nil ? monitor.history.cumulativeLow?.value : selectedLow), "fps", lowColor)
                         .help("框选后仅计算区间内的逐帧间隔，至少需要 100 个。未框选和 Excel 汇总使用最后统计段的累计结果。")
                     selectionStat("平均功耗", text(stats.power.average, format: "%.2f"), "W", powerColor)
-                    selectionStat("平均 CPU", text(stats.cpu.average), "%", cpuColor)
+                    if monitor.optionalMetrics.contains(.cpu) {
+                        selectionStat("平均 CPU", text(stats.cpu.average), "%", cpuColor)
+                    }
                 }
                 .frame(maxHeight: .infinity)
             }

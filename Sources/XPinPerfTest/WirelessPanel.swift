@@ -63,7 +63,7 @@ struct WirelessPanel: View {
                 Group {
                     if platform == .harmonyOS && !center.hasHDC {
                         Button(center.refreshing ? "正在检测…" : "重新检测 HDC") {
-                            Task { await center.refreshDevices(includeDetached: false) }
+                            Task { await center.refreshDevices() }
                         }
                         .buttonStyle(MonitorButtonStyle())
                         .frame(maxWidth: .infinity, minHeight: 78)

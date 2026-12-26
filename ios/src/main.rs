@@ -5,6 +5,7 @@ mod developer;
 mod device;
 mod dtx;
 mod frames;
+mod graphics;
 mod image;
 mod power;
 mod sample;
@@ -50,8 +51,11 @@ async fn run() -> Result<()> {
         ["apps", target] => {
             emit(&within(15, "读取 iPhone 应用列表", "请解锁手机后重试", device::apps(target)).await?)
         }
+        ["graphics-check", target] => {
+            emit(&within(19, "读取 Core Animation", "请检查图形诊断服务", graphics::check(target)).await?)
+        }
         ["sample", target, bundle, rest @ ..] => {
-            sample::run(target, bundle, rest.contains(&"--frame-batches")).await
+            sample::run(target, bundle, rest.contains(&"--frame-batches"), !rest.contains(&"--no-cpu")).await
         }
         _ => bail!("不支持的 iPhone 采集命令"),
     }

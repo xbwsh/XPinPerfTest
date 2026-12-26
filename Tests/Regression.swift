@@ -29,6 +29,11 @@ struct Regression {
                 _exit(73) // Skip all normal app cleanup.
             }
             try readings()
+            try deliveryChecks()
+            try await verificationChecks()
+            try measurementChecks()
+            try await metricOptions(work)
+            try await frameAnalytics(work)
             try correctedPower()
             try reviewRegressions(mock)
             try await poolChecks()
@@ -48,6 +53,7 @@ struct Regression {
             try threeRounds()
             try await connections(mock, ios, work)
             try await wirelessControls(mock, ios, work)
+            try recoverSharedLink(mock)
             try await recoverPrivateLink(mock, work)
             try await wirelessOwnership(mock, work)
             try await appleDisconnect(ios, work)
@@ -137,6 +143,67 @@ struct Regression {
         try require(timeline.visible.last?.lowFPS.value == isolated, "same Low after cutting slow prefix")
     }
 
+    static func metricOptions(_ work: URL) async throws {
+        let dir = work.appendingPathComponent("optional-metrics")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let binary = dir.appendingPathComponent("adb")
+        try FileManager.default.copyItem(at: work.appendingPathComponent("adb"), to: binary)
+        let adb = ADB(executable: binary)
+        let device = TestDevice(id: "serial2", state: "device", model: "test")
+        let monitor = Monitor(device: device, adb: adb, ios: nil)
+        let sampler = Sampler(adb: adb, device: device.id, package: "org.test.app")
+        func log() throws -> String { try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8) }
+        let initial = await sampler.readings(layer: nil, revision: 0, metrics: monitor.optionalMetrics)
+        let before = try log()
+        try require(monitor.optionalMetrics.isEmpty && !before.contains("/proc/stat") &&
+                    initial.cpu.value == nil && initial.power.temperatureC == nil && initial.power.value == 2,
+                    "default readings must exclude CPU and temperature")
+        monitor.optionalMetrics = [.cpu, .temperature]
+        let extra = await sampler.readings(layer: nil, revision: 0, metrics: monitor.optionalMetrics)
+        let after = try log()
+        try require(after.contains("/proc/stat") && extra.power.temperatureC == 32.8, "enable device metrics")
+        monitor.optionalMetrics = []
+        let off = await sampler.readings(layer: nil, revision: 0, metrics: monitor.optionalMetrics)
+        let last = try log()
+        try require(!last.dropFirst(after.count).contains("/proc/stat") && off.power.temperatureC == nil,
+                    "disabled sources still polled")
+        var timeline = RecordingTimeline()
+        let v = Reading(value: 60, detail: "")
+        timeline.append(Sample(id: 0,seconds: 0,fps: v,fpsRevision: 0,cpu: .disabled,
+                               frameIntervalsNS: Array(repeating: 10_000_000, count: 999) + [150_000_000]))
+        try require(timeline.visible[0].extraValues == nil, "optional chart data computed by default")
+        timeline.configure([.lowTail,.p95,.jank,.bigJank,.stutter])
+        let row = timeline.visible[0]
+        try require(row[.p95].value == 10 && row[.jank].value == 1 && row[.bigJank].value == 1 &&
+                    (row[.stutter].value ?? 0) > 1 && abs((row[.lowTail].value ?? 0) - 1000.0/150) < 0.001,
+                    "derived metric reconstruction")
+        timeline.configure([])
+        try require(timeline.visible[0].extraValues == nil && timeline.visible[0].lowFPS.value != nil,
+                    "restore defaults keeps baseline")
+        var disabled = timeline.originals[0]
+        disabled.cpuRequested = false
+        disabled.temperatureRequested = false
+        var enabled = Sample(id: 1, seconds: 1, fps: v, fpsRevision: 0, cpu: v)
+        enabled.cpuRequested = true
+        enabled.temperatureRequested = false
+        let snapshot = SampleRecording(platform: "Android", device: "", deviceModel: "", osVersion: "",
+            application: "", appVersion: "", bundleID: "", startedAt: Date(), samples: [disabled, enabled])
+        let q = FrameStatistics(snapshot).quality
+        try require(q[.cpu]?.total == 1 && q[.cpu]?.valid == 1 && q[.temperature] == nil,
+                    "disabled time must not count as a failed observation")
+        let pipe = Pipe()
+        let control = IOSSampleControl()
+        control.setCPU(true)
+        control.attach(input: pipe.fileHandleForWriting)
+        control.setCPU(false)
+        control.requestReset(42)
+        control.detach()
+        try pipe.fileHandleForWriting.close()
+        let commands = try pipe.fileHandleForReading.readToEnd() ?? Data()
+        try require(String(decoding: commands, as: UTF8.self) == "cpu on\ncpu off\nreset 42\n", "CPU control must preserve reset protocol")
+        print("PASS three default metrics, selective CPU and temperature, optional frame analysis")
+    }
+
     static func readings() throws {
         var window = FrameWindow()
         let first = (1...120).map { Int64($0) * 16_666_667 } + [2_300_000_040]
@@ -175,6 +242,38 @@ struct Regression {
         }
         try require(abs(watts(-10000) - watts(-10001)) < 0.00001 && watts(-10000) == 0.04, "µA boundary")
         try require(watts(-500000) == 2 && watts(-500000, 2) == -1, "charge state")
+        var oppo = BatteryUnits()
+        let dump = "voltage: 3\nXPIN_VOLTAGE=3875\nBattery current : 347\n"
+        let idle = Sampler.batteryReading(dump + "status: 3\nXPIN_CURRENT=238", units: &oppo)
+        try require(abs((idle.value ?? 0) - 0.92225) < 1e-8 && idle.currentScale?.microamps == false,
+                    "vendor sysfs incorrectly scaled")
+        let plugged = Sampler.batteryReading("voltage: 4\nXPIN_VOLTAGE=4100\nstatus: 2\nXPIN_CURRENT=-2000", units: &oppo)
+        try require(plugged.value == nil && plugged.batteryFlowWatts == 8.2, "OPPO charging flow")
+        let standard = Sampler.batteryReading(dump + "status: 3\nXPIN_CURRENT=238000", units: &oppo)
+        try require(abs((standard.value ?? 0) - 0.92225) < 1e-8, "OPPO standard microamp fallback")
+        var other = BatteryUnits()
+        let tiny = Sampler.batteryReading("status: 3\nvoltage: 3\nXPIN_VOLTAGE=3875\nXPIN_CURRENT=238", units: &other)
+        try require(abs((tiny.value ?? 0) - 0.00092225) < 1e-12, "unrelated device incorrectly treated as mA")
+        let zero = Sampler.batteryReading("voltage: 3\nXPIN_VOLTAGE=3875\nstatus: 3\nXPIN_CURRENT=0", units: &oppo)
+        try require(zero.value == nil, "OPPO missing current filled")
+        try require(BatteryUnits.volts(3.875) == 3.875 && BatteryUnits.volts(3875) == 3.875 &&
+                    BatteryUnits.volts(3875000) == 3.875 && BatteryUnits.volts(3) == nil, "voltage scales")
+        var inferred = BatteryUnits()
+        var evidence = RecordingTimeline()
+        for t in 0...16 {
+            let input = "status: 3\nXPIN_VOLTAGE=4000\nXPIN_CURRENT=900\ncharge counter: \(4_000_000 - t * 250)"
+            let power = Sampler.batteryReading(input, units: &inferred, timestamp: Double(t))
+            if t < 15 { try require(power.value == nil, "unconfirmed mV/mA readings") }
+            let empty = Reading(detail: "")
+            evidence.append(Sample(id: t, seconds: Double(t), fps: empty, fpsRevision: 0, cpu: empty, power: power))
+        }
+        try require(evidence.originals.count == 17 && evidence.originals.allSatisfy { $0.power.value == 3.6 },
+                    "charge-counter evidence must resolve only actual samples")
+        var mixed = BatteryUnits()
+        let cross = Sampler.batteryReading("voltage: 4000000\nstatus: 3\nXPIN_CURRENT=450\nBattery current : 450000", units: &mixed)
+        try require(cross.value == 1.8, "cross-source current units")
+        let invalid = Sampler.batteryReading("voltage: 0\nXPIN_VOLTAGE=99999999\nstatus: 3\nXPIN_CURRENT=450", units: &mixed)
+        try require(invalid.value == nil, "invalid voltages must stay missing")
         try require(units.convert(-2100, from: .service) == -2.1, "vendor mA")
         try require(units.convert(-10001, from: .service) == -10.001, "stable per-source unit")
         try require(units.convert(-500000, from: .service) == -0.5 &&
@@ -235,6 +334,18 @@ struct Regression {
                               hardwareSerial: "A", transportID: 2)
         let other = TestDevice(id: "B", state: "device", transport: "USB", hardwareSerial: "B", transportID: 3)
         let center = DeviceCenter(adb: adb, ios: nil, catalog: nil)
+        let discovery = DeviceCenter(adb: adb, ios: nil, catalog: nil)
+        let issue = "Android · ADB 服务未就绪，请检查设备连接诊断。"
+        let phone = TestDevice(id: "phone", state: "device", transport: "USB", platform: .iPhone)
+        discovery.reconcile(.init(issues: [issue], androidComplete: false), admitNew: false)
+        try require(discovery.deviceMessage == issue, "empty discovery hid ADB failure")
+        discovery.reconcile(.init(devices: [phone], issues: [issue], androidComplete: false), admitNew: false)
+        try require(discovery.deviceMessage == issue && discovery.pendingDevices == [phone], "pending phone hid ADB failure")
+        discovery.reconcile(.init(devices: [phone]), only: .iPhone, onlyAddress: phone.id)
+        try require(discovery.deviceMessage == issue, "unrelated connection cleared ADB failure")
+        discovery.reconcile(.init(devices: [usb,wifi,other]))
+        try require(discovery.deviceMessage.isEmpty, "successful scan retained stale ADB failure")
+        discovery.stopAll()
         center.reconcile(.init(devices: [usb,wifi,other]))
         let m = center.connected[0]
         m.package = "org.example.app"
@@ -350,6 +461,7 @@ struct Regression {
             if mode == "changed" { try mark("usb-changed") }
             if mode == "occupied" { try mark("wifi"); try mark("replacement") }
             await center.refreshDevices()
+            await center.connectFixtures()
             if mode == "shared" { try mark("wifi") }
             guard let peer = center.remembered.first(where: { $0.serial == id }) else { throw Failed("lost history") }
             if mode == "busy", let usb = center.connected.first {
@@ -382,7 +494,7 @@ struct Regression {
     }
 
     static func androidPortTests(_ work: URL) async throws {
-        for mode in ["open", "closed", "history", "shared"] {
+        for mode in ["open", "closed", "history", "shared", "pending-open", "pending-closed"] {
             let dir = work.appendingPathComponent("android-ports-" + mode)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let tool = dir.appendingPathComponent("adb")
@@ -391,8 +503,8 @@ struct Regression {
             func mark(_ name: String) throws { try Data().write(to: dir.appendingPathComponent(name)) }
             func calls() throws -> String { try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8) }
             try mark("usb")
-            if mode == "closed" { try mark("port-closed") }
-            if mode == "closed" || mode == "open" { try mark("default-port") }
+            if mode.hasSuffix("closed") { try mark("port-closed") }
+            if mode.hasSuffix("closed") || mode.hasSuffix("open") { try mark("default-port") }
             if mode == "shared" { try mark("shared-target") }
             if mode == "history" {
                 center.reconcile(.init(devices: [TestDevice(id:"192.168.2.99:44444", state:"device",
@@ -400,12 +512,30 @@ struct Regression {
             }
             center.linkProbe = { _ in false }
             await center.refreshDevices()
-            guard let usb = center.devices.first(where: { !$0.isWireless }) else { throw Failed("USB missing") }
+            if mode.hasPrefix("pending-") {
+                guard let row = center.pendingDevices.first(where: { !$0.isWireless }) else { throw Failed("USB row missing") }
+                let prompt = await center.switchPendingToWireless(row)
+                try require(try !calls().contains("tcpip"), "USB conversion restarted without consent")
+                if mode == "pending-closed" {
+                    guard let prompt else { throw Failed("missing restart confirmation") }
+                    try require(center.devices.isEmpty && center.pendingDevices.contains(row), "silent USB fallback")
+                    var wrong = prompt
+                    wrong.hardwareSerial = "changed"
+                    _ = await center.switchPendingToWireless(row, confirmed: wrong)
+                    try require(try !calls().contains("tcpip"), "stale confirmation accepted")
+                    _ = await center.switchPendingToWireless(row, confirmed: prompt)
+                }
+                try require(center.devices.count == 1 && center.devices.first?.isWireless == true &&
+                            !center.pendingDevices.contains(row), "USB monitor leaked after Wi-Fi conversion")
+            } else {
+                await center.connectFixtures()
+            }
             if mode == "history" {
                 try require(!center.offlinePeers.contains { $0.serial == "serial9" }, "USB duplicated in history")
                 await center.reconnect(center.remembered.first { $0.serial == "serial9" }!)
                 try require(try !calls().contains("connect 192.168.2.99"), "used stale address")
-            } else {
+            } else if !mode.hasPrefix("pending-") {
+                guard let usb = center.devices.first(where: { !$0.isWireless }) else { throw Failed("USB missing") }
                 let confirm = await center.enableWireless(from: usb)
                 try require(confirm == (mode == "closed"), "wrong restart prompt \(mode)")
                 try require(try !calls().contains("tcpip"), "unconfirmed port change")
@@ -415,7 +545,7 @@ struct Regression {
                 && center.selected?.device.isWireless == true, "Wi-Fi \(mode): \(center.wirelessMessage)")
             await center.beginShutdown().value
             let log = try calls()
-            try require(log.split(separator: "\n").filter { $0.contains("tcpip") }.count == (mode == "closed" ? 1 : 0),
+            try require(log.split(separator: "\n").filter { $0.contains("tcpip") }.count == (mode.hasSuffix("closed") ? 1 : 0),
                         "unnecessary restart")
             if mode == "shared" { try require(!log.contains("private-start"), "shared link replaced") }
         }
@@ -448,13 +578,22 @@ struct Regression {
         let mdns = "adb-serial91-a _adb-tls-connect._tcp 192.168.1.2:40500\nadb-serial9-b _adb-tls-connect._tcp 192.168.1.3:40501"
         try require(row.endpoint(services: mdns) == "192.168.1.3:40501" &&
                     !WirelessPeer.isLAN("8.8.8.8:5555") && !WirelessPeer.isLAN("127.0.0.1:5000"), "endpoint selection")
+        let classic = "adb-serial9-x _adb._tcp 192.168.2.99:44444"
+        try require(row.endpoint(services: classic) == "192.168.2.99:44444" &&
+                    row.endpoint(services: classic + "\n" + mdns) == "192.168.1.3:40501" &&
+                    row.endpoint(services: classic.replacingOccurrences(of: "44444", with: "5555")) == phone.id &&
+                    ADB.mdnsWirelessAddresses(classic) == ["192.168.2.99:44444"] &&
+                    ADB.mdnsWirelessAddresses(classic, requireTLS: true).isEmpty &&
+                    ADB.mdnsWirelessAddresses("adb-a-x _adb._tcp 8.8.8.8:5555").isEmpty, "classic adb rediscovery and TLS isolation")
         first.reconcile(.init(devices:[phone, phone]))
         try require(first.remembered.count == 1 && first.offlinePeers.isEmpty, "duplicate online history")
+        first.forget(row)
+        try require(first.remembered.contains(row), "forgot attached peer")
         let second = center()
         await second.discoverAtLaunch()
         let calls = dir.appendingPathComponent("calls")
-        let passive = try String(contentsOf: calls, encoding: .utf8)
-        try require(!passive.contains("connect ") && second.availability[row.id] == .reachable, "passive startup connected")
+        let passive = (try? String(contentsOf: calls, encoding: .utf8)) ?? ""
+        try require(!passive.contains("connect ") && second.availability[row.id] == nil && !second.hasSearched, "passive startup connected")
         second.linkProbe = { _ in false }
         await second.checkHistory(force: true)
         try require(second.availability[row.id] == .unavailable, "offline status")
@@ -476,13 +615,10 @@ struct Regression {
         await third.reconnect(row)
         guard let wifi = third.devices.first(where: { $0.id == phone.id }) else { throw Failed("opt-in reconnect") }
         try require(!third.running, "auto capture started")
-        let future = ProcessInfo.processInfo.systemUptime + 601
-        third.idleMinutes = 0
-        await third.releaseIdle(now: future)
-        try require(third.devices.contains(wifi), "disabled idle release")
-        third.idleMinutes = 10
-        await third.releaseIdle(now: future)
-        try require(!third.devices.contains(wifi), "owned idle link retained")
+        await third.refreshDevices(userInitiated: false)
+        try require(third.devices.contains(wifi), "maintenance detached a selected device")
+        await third.disconnect(wifi)
+        try require(!third.devices.contains(wifi), "explicit disconnect failed")
         await third.beginShutdown().value
         let fourth = center()
         await fourth.discoverAtLaunch()
@@ -531,9 +667,21 @@ struct Regression {
         apple.linkProbe = { _ in false }
         apple.loadHistory(prefs)
         await apple.discoverAtLaunch()
+        try require(apple.devices.isEmpty && !apple.hasSearched, "unexpected launch scan")
+        await apple.refreshDevices()
+        let discoveryArgs = try String(contentsOf: dir.appendingPathComponent("apple-args"), encoding: .utf8)
+        try require(discoveryArgs == "--list-only" && apple.connected.isEmpty, "discovery inspected iPhone")
+        let conversion = DeviceCenter(adb: nil, ios: IOSBridge(executable: bridgeURL), catalog: nil)
+        await conversion.refreshDevices()
+        guard let cable = conversion.pendingDevices.first(where: { !$0.isWireless }) else { throw Failed("missing Apple USB") }
+        _ = await conversion.switchPendingToWireless(cable)
+        try require(conversion.devices.map(\.id) == ["wifi:phone"] && !conversion.pendingDevices.contains(cable),
+                    "USB iPhone selected wrong transport or handset")
+        await conversion.beginShutdown().value
+        await apple.connectFixtures()
         guard let pairedPhone = apple.devices.first(where: { $0.id == "wifi:phone" }) else { throw Failed("iPhone discovery") }
         await apple.disconnect(pairedPhone)
-        await apple.refreshDevices(userInitiated: false, includeDetached: false)
+        await apple.refreshDevices(userInitiated: false)
         try require(!apple.offlinePeers.contains { $0.serial == "phone" }, "connected USB iPhone shown in history")
         guard let detached = apple.remembered.first(where: { $0.address == pairedPhone.id && $0.paused }) else { throw Failed("iPhone detach") }
         let reopened = DeviceCenter(adb: nil, ios: IOSBridge(executable: bridgeURL), catalog: nil)
@@ -1036,9 +1184,44 @@ struct Regression {
     static func connections(_ adb: ADB, _ ios: IOSBridge, _ work: URL) async throws {
         let center = DeviceCenter(adb: adb, ios: ios, catalog: nil)
         defer { center.stopAll() }
-        await center.refreshDevices(includeDetached: false)
+        await center.refreshDevices()
+        try require(center.connected.isEmpty && center.pendingDevices.count == 2, "search connected without consent")
+        await center.connectFixtures()
+        center.select(center.connected[0])
         try require(center.connected.count == 2 && !center.running, "two discovered devices")
         let android = center.connected[0], apple = center.connected[1]
+        try require(apple.device.name == "iPhone18promax" && apple.device.modelCode == "iPhone19,7" &&
+                    apple.device.label == "iPhone18promax · iOS 27.3 · USB", "Apple device name, model or OS mixed up")
+        let recovering = Monitor(device: apple.device, adb: nil, ios: ios, catalog: nil)
+        recovering.package = "com.example.recovery"
+        recovering.start()
+        for _ in 0..<40 where recovering.sessionMessage != "恢复通道" {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        for _ in 0..<10 { recovering.missedScan(complete: true, background: true) }
+        try require(recovering.running && recovering.sessionMessage == "恢复通道" && recovering.history.isEmpty,
+                    "recovery status became a fake sample or discovery interrupted recovery")
+        try Data().write(to: work.appendingPathComponent("resume-ios"))
+        for _ in 0..<40 where recovering.history.count < 2 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let recoveredRows = recovering.history
+        let selectedLow = await recovering.selectionLow(recoveredRows[...])
+        try require(recoveredRows.compactMap { $0.delivery?.disconnected } == [true, false],
+                    "only a real connection recovery should interrupt iOS charts and exports")
+        try require(recoveredRows.map(\.seconds) == [0, 4] && recoveredRows.last?.fps.value == nil &&
+                    selectedLow == recovering.summaryLowFPS?.value && (selectedLow ?? 1) < 0.5,
+                    "iPhone live trace lost a confirmed four-second stall, or filled missing FPS")
+        recovering.verifyFrames { _, _, _, _, _ in
+            try await Task.sleep(for: .seconds(3))
+            throw Failed("unexpected late check")
+        }
+        try require(recovering.verifyingFrames && !recovering.canVerifyFrames, "concurrent verification allowed")
+        recovering.stop()
+        await Task.yield()
+        try require(!recovering.verifyingFrames && recovering.frameVerification == nil &&
+                    recovering.verificationMessage.isEmpty && recovering.history.count == recoveredRows.count,
+                    "stopping must cancel verification without touching the timeline")
         try require(android.device.hardwareSerial == "serial2", "initial identity")
         await center.pairAndroidWireless(address: "192.0.2.3:40001", code: "123456")
         try require(!center.wirelessSuccess && center.selected === android, "pairing must not pick a bystander")
@@ -1062,6 +1245,13 @@ struct Regression {
         try require(!list.complete && list.apps.count == 1, "silent catalog failure")
 
         await apple.loadPackages(for: apple.selectedDevice)
+        apple.package = "com.apple.Preferences"
+        try require(apple.canStart && apple.activeApp?.name == "设置" &&
+                    apple.activeApp?.matchesSearch("Settings") == true, "iPhone Settings missing")
+        apple.package = "com.apple.mobileslideshow"
+        try require(apple.canStart && apple.activeApp?.name == "照片" && apple.activeApp?.version == "1.0" &&
+                    apple.activeApp?.matchesSearch("相册") == true && apple.activeApp?.matchesSearch("photos") == true,
+                    "iPhone Photos selection or search aliases missing")
         apple.package = "com.example.my-game"
         try require(apple.canStart && !apple.packages.isEmpty, "hyphenated bundle ID")
         android.package = "org.test.app"
@@ -1069,6 +1259,7 @@ struct Regression {
         try await Task.sleep(for: .milliseconds(80))
         center.start(android)
         center.select(apple)
+        apple.optionalMetrics.insert(.cpu)
         center.start(apple)
         try require(center.monitoring.count == 2 && center.selected === apple, "concurrent recording")
         let samePhone = TestDevice(id: "serial2", state: "device", model: "USB", transport: "USB")
@@ -1220,6 +1411,7 @@ struct Regression {
         try Data().write(to: dir.appendingPathComponent("apple-wifi"))
         let center = DeviceCenter(adb: nil, ios: IOSBridge(executable: script), catalog: nil)
         await center.refreshDevices()
+        await center.connectFixtures()
         guard center.connected.count == 3 else { throw Failed("missing iPhone fixtures") }
         let usb = center.connected[0], wifi = center.connected[1], other = center.connected[2]
         center.select(wifi)
@@ -1245,17 +1437,19 @@ struct Regression {
         try require(wifi.hasUnexportedChanges && wifi.history.count == 2, "iPhone detach lost samples")
         try require(usb.connection == .online, "iPhone Wi-Fi detach removed its USB")
         try require(other.running, "iPhone detach stopped another sampler \(other.sessionMessage)")
-        await center.refreshDevices(userInitiated: false, includeDetached: false)
+        await center.refreshDevices(userInitiated: false)
         let args = try String(contentsOf: dir.appendingPathComponent("apple-args"), encoding: .utf8)
-        try require(args.hasSuffix("--exclude wifi:phone") && args.contains("--known wifi:other") && center.connected.count == 2 &&
+        try require(args.hasSuffix("--exclude wifi:phone") && args.contains("--inspect wifi:other") && center.connected.count == 2 &&
                     center.connected.contains(where: { $0 === usb }), "iPhone reappeared on background scan")
         center.reconcile(.init(devices: [usb.device, wifi.device, other.device]), background: true)
         try require(center.connected.count == 2 && other.running, "late iPhone scan undid explicit disconnect")
         await center.refreshDevices()
+        try require(center.connected.count == 2 && center.pendingDevices.contains { $0.id == wifi.device.id }, "search undid disconnect")
+        await center.connectFixtures()
         try require(center.connected.count == 3 && center.records.first === wifi && wifi.history.count == 2 &&
                     center.connected.last?.hasRecording == false, "iPhone did not reconnect independently of its recording")
         await center.disconnect(usb.device)
-        await center.refreshDevices(userInitiated: false, includeDetached: false)
+        await center.refreshDevices(userInitiated: false)
         try require(usb.connection == .offline && center.connected.count == 2 && center.connected.allSatisfy { $0.device.isWireless },
                     "iPhone USB detach interfered with Wi-Fi")
         print("PASS: iPhone per-transport detach, capture locks, history, background suppression and manual rediscovery")
@@ -1274,7 +1468,8 @@ struct Regression {
             try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8).split(separator: "\n")
         }
         try flag("usb")
-        await center.refreshDevices(includeDetached: false)
+        await center.refreshDevices()
+        await center.connectFixtures()
         let usb = center.connected[0], other = center.connected[1]
         try require(usb.device.hardwareSerial == "serial9" && !usb.device.isWireless, "wrong USB fixture")
         await center.connectAndroidWireless(address: "192.0.2.7")
@@ -1342,7 +1537,11 @@ struct Regression {
         try require(!wifi.history.isEmpty, "no wireless sample after blocked actions")
         wifi.stop()
         try flag("extra-ports")
-        await center.refreshDevices(includeDetached: false)
+        await center.refreshDevices()
+        guard let bystander = center.pendingDevices.first(where: { $0.transportID == 11 }) else {
+            throw Failed("search hid another handset at the same IP")
+        }
+        await center.connectPending(bystander)
         center.select(other)
         center.start(other)
         // A bystander at the same host stops returning its serial on recheck.
@@ -1364,11 +1563,13 @@ struct Regression {
         other.stop()
         try flag("reused")
         await center.disconnectAndroidWireless(other.device)
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("变化") &&
+                    !center.devices.contains { $0.hardwareSerial == "replacement" }, "unexpected admission of replacement")
+        await center.refreshDevices()
+        await center.connectFixtures()
         guard let replacement = center.connected.first(where: { $0.device.hardwareSerial == "replacement" }) else {
             throw Failed("stale identity cache on a recycled transport")
         }
-        try require(!center.wirelessSuccess && center.wirelessMessage.contains("变化"),
-                    "same address, transport and model but different serial")
         try flag("changed")
         await center.disconnectAndroidWireless(replacement.device)
         let targeted = try calls().filter { $0.hasPrefix("disconnect") }
@@ -1377,6 +1578,25 @@ struct Regression {
                     "wrong transport disconnected after an address change")
         await center.beginShutdown().value
         print("PASS: USB/Wi-Fi recording locks, targeted disconnect, stale actions, confirmed ADB recovery")
+    }
+
+    static func recoverSharedLink(_ mock: ADB) throws {
+        let center = DeviceCenter(adb: mock, ios: nil, catalog: nil)
+        var phone = TestDevice(id: "192.0.2.89:5555", state: "device", model: "Shared", transport: "Wi-Fi",
+                               hardwareSerial: "fixture", transportID: 4)
+        center.reconcile(.init(devices: [phone]))
+        guard let monitor = center.connected.first else { throw Failed("shared device missing") }
+        monitor.package = "com.example.test"
+        center.start(monitor)
+        defer { monitor.stop() }
+        center.reconcile(.init(devices: []), background: true, admitNew: false)
+        phone.transportID = 5
+        center.reconcile(.init(devices: [phone]), background: true, admitNew: false)
+        try require(monitor.running && monitor.connection == .online && monitor.device.transportID == 5,
+                    "shared rebind stopped capture")
+        phone.hardwareSerial = "replacement"
+        center.reconcile(.init(devices: [phone]), background: true, admitNew: false)
+        try require(!monitor.running && monitor.connection == .offline, "shared replacement resumed")
     }
 
     static func recoverPrivateLink(_ mock: ADB, _ work: URL) async throws {
@@ -1443,7 +1663,7 @@ struct Regression {
                 try require(center.wirelessSuccess && center.selected?.device.adbSessionID == nil,
                             "shared transport unexpectedly claimed")
                 guard let shared = center.selected else { throw Failed("missing shared device") }
-                await center.releaseIdle(now: ProcessInfo.processInfo.systemUptime + 1000)
+                await center.refreshDevices(userInitiated: false)
                 try require(shared.connection == .online, "shared idle release")
                 await center.disconnect(shared.device)
                 try require(!center.connected.contains(where: { $0 === shared }), "shared local detach")
@@ -1468,11 +1688,11 @@ struct Regression {
                 center.select(privateLink)
                 privateLink.package = "org.test.app"
                 center.start(privateLink)
-                await center.releaseIdle(now: ProcessInfo.processInfo.systemUptime + 1000)
+                await center.refreshDevices(userInitiated: false)
                 try require(privateLink.running && privateLink.connection == .online, "released active link")
                 try mark("shared-target")
-                await center.refreshDevices(includeDetached: false)
-                try require(center.monitoring.first === privateLink && center.connected.count == 2 &&
+                await center.refreshDevices()
+                try require(center.monitoring.first === privateLink && center.connected.count == 1 &&
                             center.selected === privateLink, "parallel shared connection took over active handset")
             }
             let start = Date()
@@ -1587,5 +1807,10 @@ struct Regression {
             _ = try UpdateTransaction.validate(built)
         }
         print("PASS: real same-volume exchange, failed staging, launch rollback, backup preservation")
+    }
+}
+extension DeviceCenter {
+    func connectFixtures() async {
+        for row in pendingDevices { await connectPending(row) }
     }
 }

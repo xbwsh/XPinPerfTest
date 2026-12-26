@@ -44,6 +44,15 @@ struct MetricPlot: View, Equatable {
                 context.draw(label, at: CGPoint(x: gutter - 5, y: row), anchor: .trailing)
             }
             context.stroke(grid, with: .color(.primary.opacity(0.115)), lineWidth: 0.7)
+            if metric == \Sample.frameTime || metric == \Sample.fps {
+                var stalls = Path()
+                for sample in samples.samples(in: visible) where (sample.jankCount ?? 0) > 0 {
+                    let px = x(sample.seconds)
+                    stalls.move(to: CGPoint(x: px, y: 6))
+                    stalls.addLine(to: CGPoint(x: px, y: baseline))
+                }
+                context.stroke(stalls, with: .color(.red.opacity(0.65)), lineWidth: 1.2)
+            }
             var vertical = Path()
             for tick in ticks {
                 vertical.move(to: CGPoint(x: x(tick), y: 6))
@@ -51,12 +60,18 @@ struct MetricPlot: View, Equatable {
             }
             context.stroke(vertical, with: .color(.primary.opacity(0.085)), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
 
+            var bridges = Path()
             var line = Path()
             var area = Path()
             var markers = Path()
             var lastX: CGFloat?
             for (index, point) in points.enumerated() {
                 let location = CGPoint(x: x(point.seconds), y: y(point.value))
+                if point.dashedBefore && index > 0 {
+                    let before = points[index - 1]
+                    bridges.move(to: CGPoint(x: x(before.seconds), y: y(before.value)))
+                    bridges.addLine(to: location)
+                }
                 if point.startsSegment {
                     if let lastX { area.addLine(to: CGPoint(x: lastX, y: baseline)) }
                     area.move(to: CGPoint(x: location.x, y: baseline))
@@ -78,6 +93,7 @@ struct MetricPlot: View, Equatable {
             plot.clip(to: Path(CGRect(x: gutter, y: 0, width: width, height: baseline + 1)))
             let fill = Gradient(colors: [color.opacity(0.2), color.opacity(0.01)])
             plot.fill(area, with: .linearGradient(fill, startPoint: .zero, endPoint: CGPoint(x: 0, y: baseline)))
+            plot.stroke(bridges, with: .color(color.opacity(0.65)), style: StrokeStyle(lineWidth: 1.4, dash: [4, 4]))
             plot.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.7, lineJoin: .round))
             context.fill(markers, with: .color(color))
         }

@@ -15,6 +15,7 @@ struct MetricChart: View {
     @Binding var selection: ClosedRange<Double>?
     @Binding var viewport: ChartViewport
     var selectedLow: Double? = nil
+    var powerCadence: PowerCadence? = nil
 
     var body: some View {
         let duration = samples.recordingDuration
@@ -50,6 +51,11 @@ struct MetricChart: View {
                                 .font(.caption).foregroundStyle(color)
                                 .lineLimit(1).minimumScaleFactor(0.8)
                                 .help("选区共 \(stats.total) 条采样，\(title)有 \(stats.count) 条有效读数。缺测不参与统计。")
+                        } else if let cadence = powerCadence, cadence.total > 0 {
+                            Text(cadence.shortText)
+                                .font(.caption).foregroundStyle(color)
+                                .lineLimit(1).minimumScaleFactor(0.85).layoutPriority(-1)
+                                .help(cadence.explanation)
                         }
                     }
                     Text(detailText).font(.caption).foregroundStyle(muted)

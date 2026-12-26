@@ -15,7 +15,16 @@ const FRAME_TIMEOUT: f64 = 3.0;
 pub fn supported(version: &str) -> bool {
     // This callback and argument layout have been checked on iOS 27.3.x.
     // Select the process dynamically, never by an allowlist of applications.
-    version.split('.').take(2).eq(["27", "3"])
+    can_probe(version) && version.split('.').take(2).eq(["27", "3"])
+}
+
+// Version alone never authorizes a different CoreProfile layout. Permit a
+// bounded, in-session check, including future OS releases.
+fn can_probe(version: &str) -> bool {
+    let mut parts = version.split('.');
+    parts.next().is_some_and(|n| n.parse::<u32>().is_ok_and(|major| major >= 16))
+        && parts.next().is_some_and(|n| n.parse::<u32>().is_ok())
+        && parts.all(|n| n.parse::<u32>().is_ok())
 }
 
 pub fn config() -> Value {
@@ -60,17 +69,37 @@ impl Low {
 pub struct Frames {
     available: bool,
     failed: bool,
+    probe: bool,
+    verified: bool,
+    proof: Option<(f64, f64, usize)>,
     pid: Option<u64>,
     pending: VecDeque<(f64, f64)>,
     window: VecDeque<f64>,
     last_received: Option<f64>,
+    // Device-clock boundaries for consecutive foreground observations of the target.
+    last_active: Option<f64>,
+    continuous_from: Option<f64>,
     reset_floor: Option<f64>,
     rebaseline: bool,
     pub segment: u64,
+    trace_losses: u64,
+    repeated: u64,
     standalone: Option<Low>,
 }
 
 impl Frames {
+    pub fn for_device(version: &str, batches: bool, has_clock: bool, has_foreground: bool) -> Self {
+        let known = supported(version);
+        let probe = !known && has_clock && has_foreground && can_probe(version);
+        let mut frames = Self::new(known || probe, batches);
+        frames.probe = probe;
+        frames
+    }
+
+    pub fn can_start(&self) -> bool {
+        self.available
+    }
+
     pub fn new(available: bool, batches: bool) -> Self {
         Self {
             available,
@@ -93,9 +122,15 @@ impl Frames {
     }
 
     pub fn clear(&mut self) {
+        self.verified = false;
+        self.proof = None;
         self.pending.clear();
+        self.trace_losses = 0;
+        self.repeated = 0;
         self.window.clear();
         self.last_received = None;
+        self.last_active = None;
+        self.continuous_from = None;
         self.segment += 1;
         if let Some(low) = &mut self.standalone {
             *low = Low::default();
@@ -108,16 +143,109 @@ impl Frames {
     }
 
     fn push(&mut self, pid: u64, time: f64, received: f64) {
-        if self.pid != Some(pid)
+        if self.failed || self.pid != Some(pid)
             || !time.is_finite()
             || time <= 0.0
             || self.reset_floor.is_some_and(|floor| time <= floor)
-            || self.pending.back().is_some_and(|(t, _)| time <= *t)
-            || self.window.back().is_some_and(|t| time <= *t)
         {
             return;
         }
+        if self.pending.back().is_some_and(|(t, _)| time <= *t)
+            || self.window.back().is_some_and(|t| time <= *t)
+        {
+            self.repeated += 1;
+            return;
+        }
+        if self.probe && self.pending.len() >= 8192 {
+            self.fail();
+            return;
+        }
         self.pending.push_back((time, received));
+    }
+
+    pub fn observe_foreground(&mut self, end: Option<f64>, foreground: bool) {
+        if self.probe && (!foreground || !end.is_some_and(|t| t.is_finite() && t > 0.)
+            || matches!((self.last_active, end), (Some(a), Some(b)) if b <= a))
+        {
+            if self.last_active.is_some() || !self.pending.is_empty() {
+                self.clear();
+            }
+            return;
+        }
+        let current = end.filter(|_| foreground && self.pid.is_some());
+        if !matches!((self.last_active, current), (Some(a), Some(b)) if b > a && b - a <= 2.0) {
+            self.continuous_from = current;
+        }
+        self.last_active = current;
+    }
+
+    fn covers(&self, time: f64) -> bool {
+        self.continuous_from.is_some_and(|start| start <= time)
+            && self.last_active.is_some_and(|end| time <= end)
+    }
+
+    fn waiting(&self, normal: &'static str) -> &'static str {
+        // Xcode may acquire kperf without signalling an error to our tap.
+        // A static scene is also possible, so avoid attributing a cause.
+        if self.window.is_empty()
+            && self.proof.is_none()
+            && self.pending.is_empty()
+            && matches!((self.continuous_from, self.last_active), (Some(a), Some(b)) if b - a >= 5.)
+        {
+            return "前台应用持续无帧，请确认画面在动，并检查 Instruments 等追踪任务是否正在运行";
+        }
+        normal
+    }
+
+    // Feed only the selected PID's V2 presentation events. Require two
+    // different Sysmontap windows with advancing, clock-aligned events.
+    // Never replay warm-up frames into the first measurable window.
+    fn validate_window(&mut self) -> bool {
+        let Some(end) = self.last_active else { return false };
+        if self.pending.front().is_some_and(|(t, _)| *t < end - 12.)
+            || self.pending.back().is_some_and(|(t, _)| *t > end + 12.)
+        {
+            self.clear();
+            return false;
+        }
+        if self.verified {
+            let mut previous = self.window.back().copied();
+            for &(time, _) in self.pending.iter().take_while(|(t, _)| *t <= end) {
+                if previous.is_some_and(|p| time - p < 0.001) {
+                    self.clear();
+                    return false;
+                }
+                previous = Some(time);
+            }
+            return true;
+        }
+        let mut previous = None;
+        let mut count = 0usize;
+        while self.pending.front().is_some_and(|(t, _)| *t <= end) {
+            let (time, _) = self.pending.pop_front().unwrap();
+            if time < end - 1.5 {
+                continue;
+            }
+            if previous.is_some_and(|p| time - p < 0.001) {
+                self.proof = None;
+                return false;
+            }
+            previous = Some(time);
+            count += 1;
+        }
+        if let Some(last) = previous {
+            if let Some((window, stamp, seen)) = self.proof
+                && end > window && end - window <= 2.0
+                && last > stamp && ((last - stamp) - (end - window)).abs() < 0.5
+                && count >= 3 && seen >= 3 && count + seen >= 12
+            {
+                self.verified = true;
+            }
+            self.proof = Some((end, last, count));
+        } else {
+            self.proof = None;
+        }
+        false
     }
 
     pub fn sample(&mut self, now: f64, device_time: Option<f64>) -> Value {
@@ -129,6 +257,9 @@ impl Frames {
         }
         if self.pid.is_none() {
             return json!({"gameFPSStatus":"请在 iPhone 上打开所选应用"});
+        }
+        if self.probe && !self.validate_window() {
+            return json!({"gameFPSStatus": self.waiting("正在核对前台进程和 iOS 帧时间戳")});
         }
         if self.rebaseline {
             self.reset_floor = device_time.or_else(|| self.pending.back().map(|p| p.0));
@@ -147,15 +278,19 @@ impl Frames {
             .unwrap_or(f64::INFINITY);
         let mut fresh = false;
         let mut ns = vec![];
+        let mut ends = vec![];
+        let mut cuts = vec![];
         while self.pending.front().is_some_and(|(time, _)| *time <= end) {
             let (time, received) = self.pending.pop_front().unwrap();
             if let Some(last) = self.window.back() {
                 let dt = time - *last;
-                if dt > FRAME_TIMEOUT {
+                if dt > FRAME_TIMEOUT && !(self.covers(*last) && self.covers(time)) {
+                    cuts.push(ns.len());
                     self.window.clear();
                 } else if let Some(low) = &mut self.standalone {
                     low.add(dt);
                 } else {
+                    ends.push((time * 1e9).round_ties_even() as i64);
                     ns.push(((dt * 1e9).round_ties_even() as u64).max(1));
                 }
             }
@@ -169,16 +304,29 @@ impl Frames {
         if self
             .last_received
             .is_some_and(|last| now - last > FRAME_TIMEOUT)
+            && !self.window.back().is_some_and(|time| self.covers(*time))
         {
+            cuts.push(ns.len());
             self.window.clear();
             self.last_received = None;
         }
         let mut out = json!({});
+        if self.probe {
+            out["frameProbeVerified"] = true.into();
+        }
         if let Some(low) = &self.standalone {
             if let Some(value) = low.fps() {
                 out["gameLowFPS"] = value.into();
             }
         } else {
+            if ns.iter().any(|&dt| dt > 3_000_000_000) {
+                out["confirmedLongIntervals"] = true.into();
+            }
+            out["traceLosses"] = std::mem::take(&mut self.trace_losses).into();
+            out["frameRepeats"] = std::mem::take(&mut self.repeated).into();
+            out["batchVersion"] = 1.into();
+            out["frameEndsNS"] = ends.into();
+            out["frameCuts"] = cuts.into();
             out["gameIntervalsNS"] = ns.into();
         }
         if fresh && self.window.len() >= 2 {
@@ -188,7 +336,7 @@ impl Frames {
                 return out;
             }
         }
-        out["gameFPSStatus"] = "等待应用呈现帧".into();
+        out["gameFPSStatus"] = self.waiting("等待应用呈现帧").into();
         out
     }
 }
@@ -308,7 +456,11 @@ impl Trace {
             0x07000008 | 0x07000010 => {
                 self.threads.insert(tid, long(row, 8));
             }
-            0x07020008 => frames.clear(),
+            0x07020008 => {
+                let losses = frames.trace_losses;
+                frames.clear();
+                frames.trace_losses = losses + 1;
+            }
             _ => (),
         }
     }

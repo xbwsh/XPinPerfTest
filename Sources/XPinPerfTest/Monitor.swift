@@ -126,6 +126,11 @@ final class Monitor: ObservableObject, Identifiable {
         guard self.unloaded?.id == unloaded.id else { return }
         objectWillChange.send()
         timeline = result
+        timeline.configure(optionalMetrics)
+        if isArchived {
+            if result.metrics.all.cpu.count > 0 { optionalMetrics.insert(.cpu) }
+            if result.visible.contains(where: { $0.batteryCelsius != nil }) { optionalMetrics.insert(.temperature) }
+        }
         self.unloaded = nil
         sampleRevision &+= 1
     }
@@ -196,6 +201,7 @@ final class Monitor: ObservableObject, Identifiable {
         set {
             guard !editing, !exporting, newValue != dualCell else { return }
             objectWillChange.send()
+            invalidateVerification()
             timeline.setDualCell(newValue)
             checkpoint()
             sampleRevision &+= 1
@@ -225,6 +231,10 @@ final class Monitor: ObservableObject, Identifiable {
     @Published private(set) var selectedFPSLayer: String?
     @Published private(set) var refreshingLayers = false
     @Published private(set) var layerMessage = ""
+    @Published private(set) var verifyingFrames = false
+    @Published private(set) var verificationMessage = ""
+    @Published private(set) var frameVerification: FrameVerification?
+    private var verification: Task<Void, Never>?
 
     private let catalog: URL?
     private var adb: ADB?
@@ -235,7 +245,20 @@ final class Monitor: ObservableObject, Identifiable {
     var recovery: WirelessRecovery? {
         WirelessRecovery(device, session: device.adbSessionID, transport: device.transportID)
     }
+    private var cachedThrough: ContinuousClock.Instant?
+    private var awaitingCachedAndroid: Bool {
+        guard running, recovery != nil, let deadline = cachedThrough else { return false }
+        return ContinuousClock.now < deadline
+    }
+    // Keep identity and transport validation in WirelessRecovery. Only extend
+    // the cadence for a worker known to have acknowledged the last request.
+    func retryCachedLink(_ link: WirelessRecovery, visible: [TestDevice]) -> Bool {
+        guard link.session != nil, awaitingCachedAndroid, misses > 3, misses % 4 == 3 else { return false }
+        return !visible.contains { $0.id == link.address ||
+            ($0.platform == .android && $0.isWireless && $0.hardwareSerial == device.hardwareSerial) }
+    }
     private var lastHeartbeat: Date?
+    private var iosRecoveryDeadline: ContinuousClock.Instant?
     private var fpsRevision = 0
     private var layerRequest: UUID?
     private var layerRefreshInFlight = false
@@ -244,10 +267,13 @@ final class Monitor: ObservableObject, Identifiable {
     private var iosPackageTask: Task<[InstalledApp], Error>?
     private var foregroundRequest: UUID?
     private var recordingMetadata = RecordingMetadata()
-    private let pollInterval = 1.0
+    private var queue = DeliveryQueue()
+    private var flushTask: Task<Void, Never>?
+    var recorderArchive: URL? = Bundle.main.url(forResource: "catalog", withExtension: "zip")
     private var resetGeneration = 0
     private var pendingSamplerReset = false
     private var pendingIOSReset: Int?
+    private var iosPower = IOSPowerTracker()
     private var iosResetControl: IOSSampleControl?
     private var sampleBaseSeconds: Double?
 
@@ -258,16 +284,23 @@ final class Monitor: ObservableObject, Identifiable {
         self.ios = ios
         self.hdc = hdc
         self.catalog = catalog
-        protectSharedHarmony()
+        if adb != nil || hdc != nil { protectTransport() }
     }
 
-    // Preserve a link borrowed from another dashboard even between recordings.
-    private var borrowedLink: DeviceLease?
-    private func protectSharedHarmony() {
-        borrowedLink = nil
-        guard hdc != nil, device.platform == .harmonyOS, device.isWireless,
-              device.hdcOwned != true, let serial = device.hardwareSerial else { return }
-        borrowedLink = try? DeviceLease("hdc:" + serial)
+    // Protect active transports even between recordings.
+    var historyProtection: (id: String, lease: DeviceLease)?
+    private var transportLeases: [DeviceLease] = []
+    func releaseTransport() { transportLeases.removeAll() }
+
+    func protectTransport() {
+        guard device.isWireless, device.platform != .iPhone, device.hardwareSerial != nil else {
+            releaseTransport()
+            return
+        }
+        // Acquire before replacing so a refresh never opens a teardown window.
+        if let leases = try? DeviceLease.reading(device.physicalID, endpoint: ADB.hostPart(device.id)) {
+            transportLeases = leases
+        }
     }
 
     func confirm(_ newDevice: TestDevice, adb: ADB?) {
@@ -277,25 +310,30 @@ final class Monitor: ObservableObject, Identifiable {
             sessionMessage = ""
         }
         misses = 0
-        if connection != .online { connection = .online; protectSharedHarmony() }
+        if connection != .online { connection = .online }
+        if transportLeases.isEmpty { protectTransport() }
         if newDevice != device {
             device = newDevice
-            protectSharedHarmony()
+            protectTransport()
             self.adb = adb?.pinned(to: newDevice)
         }
     }
 
     func missedScan(complete: Bool, background: Bool) {
         guard connection != .offline else { return }
+        // Discovery can miss the device while the helper is rebuilding its
+        // verified tunnel. A status message is not a sample or a heartbeat.
+        if running, selectedPlatform == .iPhone, let deadline = iosRecoveryDeadline,
+           ContinuousClock.now < deadline { return }
         if running, selectedPlatform == .iPhone, let lastHeartbeat,
-           Date().timeIntervalSince(lastHeartbeat) < 8 {
-            return // A recent live sample is stronger evidence than Bonjour.
+           Date().timeIntervalSince(lastHeartbeat) < 15 {
+            return // Allow the helper’s 12 s sample timeout and cleanup before declaring loss.
         }
         // A failed discovery command is not a confirmed loss of a live transport.
         if !complete, recovery != nil { return }
         if complete { misses += 1 }
         let threshold = running ? (device.isWireless ? 6 : 2) : (background ? 2 : 1)
-        if !complete || misses < threshold {
+        if !complete || misses < threshold || awaitingCachedAndroid {
             if running, recovery != nil, connection != .checking {
                 linkRevision += 1
                 sessionMessage = "无线连接中断，正在确认设备身份…"
@@ -307,7 +345,7 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     func disconnect() {
-        borrowedLink = nil
+        releaseTransport()
         connection = .offline
         packages = packages.filter { $0.id == recordedBundleID }
         invalidateForeground()
@@ -319,6 +357,7 @@ final class Monitor: ObservableObject, Identifiable {
             stop()
             sessionMessage = "设备已断开，采集已停止。"
         }
+        historyProtection = nil
         checkpoint()
     }
 
@@ -341,7 +380,7 @@ final class Monitor: ObservableObject, Identifiable {
                         application: recordingMetadata.application,
                         appVersion: recordingMetadata.appVersion,
                         bundleID: recordingMetadata.bundleID,
-                        startedAt: recordedAt, samples: history, dualCell: dualCell, removedCount: removedCount)
+                        startedAt: recordedAt, samples: history, dualCell: dualCell, removedCount: removedCount, originals: timeline.originals)
     }
 
     var validPackage: Bool {
@@ -520,7 +559,7 @@ final class Monitor: ObservableObject, Identifiable {
         if let foregroundApp, let match = result.first(where: { $0.id == foregroundApp.id }) {
             self.foregroundApp = match
         }
-        if packages.isEmpty { packageMessage = "未找到第三方应用，可手动输入应用标识。" }
+        if packages.isEmpty { packageMessage = "未找到可选应用，可手动输入应用标识。" }
     }
 
     private func invalidateForeground() {
@@ -592,7 +631,23 @@ final class Monitor: ObservableObject, Identifiable {
         }
     }
 
+    // One dashboard owns its sampling choices. Changing another device never
+    // reconfigures a running session or an archived recording.
+    @Published var optionalMetrics: Set<OptionalMetric> = [] {
+        didSet {
+            timeline.configure(optionalMetrics)
+            sampleRevision &+= 1
+            if oldValue.contains(.cpu) != optionalMetrics.contains(.cpu) {
+                iosResetControl?.setCPU(optionalMetrics.contains(.cpu))
+            }
+        }
+    }
+
+    private(set) var capabilities = CaptureCapabilities()
     private func beginRecording() {
+        invalidateVerification()
+        flushDelivery(discard: true)
+        capabilities = CaptureCapabilities()
         let deviceName = device.name
         let app = packages.first { $0.id == targetPackage }
         let appName = app?.name ?? targetPackage
@@ -601,6 +656,9 @@ final class Monitor: ObservableObject, Identifiable {
                                               deviceModel: details.model, osVersion: details.os,
                                               application: appName, appVersion: app?.version ?? "",
                                               bundleID: targetPackage, startedAt: Date())
+        if selectedPlatform == .iPhone {
+            recordingMetadata.referenceDevice = AppleReference.fingerprint(device.id)
+        }
         timeline.clear()
         sampleRevision &+= 1
         lastExport = nil
@@ -615,9 +673,76 @@ final class Monitor: ObservableObject, Identifiable {
     private static func deviceDetails(_ device: TestDevice?) -> (model: String, os: String) {
         guard let device else { return ("", "") }
         if device.platform == .iPhone {
-            return (device.name, device.osVersion ?? device.iOSVersion ?? "")
+            return (device.modelCode ?? device.name, device.osVersion ?? device.iOSVersion ?? "")
         }
         return (device.modelCode ?? "", device.osVersion ?? "")
+    }
+
+    /// A real transport interruption is handled by the existing identity-checked
+    /// reconnect logic. Keep the same cursor across transport ID changes.
+    private func cachedAndroid(start: Double, archive: URL) async {
+        while !Task.isCancelled, let initial = adb {
+            let worker = AndroidRecorder(package: targetPackage, layer: selectedFPSLayer)
+            let generation = resetGeneration
+            let originalDevice = selectedDevice
+            let revision = fpsRevision
+            var endpoint = (initial, originalDevice)
+            do {
+                let before = ProcessInfo.processInfo.systemUptime
+                let origin = try await worker.start(initial, originalDevice, archive: archive, metrics: optionalMetrics)
+                guard !Task.isCancelled else { throw CancellationError() }
+                let ready = ProcessInfo.processInfo.systemUptime
+                let offset = (before + ready) / 2 - start
+                let anchor = Date().addingTimeInterval(offset - (ready - start))
+                var ring = DeviceRing(token: worker.token, origin: origin)
+                var cadence = CaptureSchedule()
+                var retry = CacheRetry()
+                cachedThrough = retry.deadline
+                while !Task.isCancelled, generation == resetGeneration, worker.layer == selectedFPSLayer {
+                    if connection == .online, let current = adb {
+                        endpoint = (current, selectedDevice)
+                        let link = linkRevision
+                        let sent = ProcessInfo.processInfo.systemUptime
+                        do {
+                            let text = try await worker.pull(current, selectedDevice, from: ring.next, metrics: optionalMetrics)
+                            guard !Task.isCancelled, generation == resetGeneration, worker.layer == selectedFPSLayer,
+                                  link == linkRevision, connection == .online else { continue }
+                            if text.hasPrefix("EXPIRED") { break }
+                            let rtt = ProcessInfo.processInfo.systemUptime - sent
+                            let rows = try text.hasPrefix("WAIT") ? [] : ring.decode(text, revision: revision, offset: offset, latency: rtt)
+                            guard retry.received(rows: rows.count) else { break }
+                            if !rows.isEmpty {
+                                cachedThrough = retry.deadline
+                                sessionMessage = "设备端内存缓存 · 最近 120 秒"
+                                for sample in rows {
+                                    append(sample, sampledAt: anchor.addingTimeInterval(sample.seconds - offset))
+                                }
+                            }
+                        } catch {
+                            if Task.isCancelled { break }
+                            sessionMessage = "取数延迟，正在等待设备补传…"
+                            // An unreachable link is not proof the phone stopped
+                            // recording. Only count malformed replies on a live link.
+                            guard link == linkRevision, connection == .online else { continue }
+                            guard retry.shouldWait(after: error) else { break }
+                        }
+                    }
+                    await cadence.wait()
+                }
+            } catch {
+                if !Task.isCancelled { sessionMessage = "设备缓存不可用，使用直接采集" }
+            }
+            let (transport, target) = endpoint
+            await Task.detached { await worker.stop(transport, target) }.value
+            guard !Task.isCancelled else { return }
+            cachedThrough = nil
+            if generation == resetGeneration && worker.layer == selectedFPSLayer {
+                fpsRevision += 1
+                sessionMessage = "设备缓存不可用，使用直接采集"
+                return
+            }
+            pendingSamplerReset = false
+        }
     }
 
     private func startPolling(_ initial: any PollingSampler) {
@@ -628,13 +753,23 @@ final class Monitor: ObservableObject, Identifiable {
                 guard !Task.isCancelled else { return }
                 if let version { recordingMetadata.appVersion = version }
             }
+            let start = ProcessInfo.processInfo.systemUptime
             var sampler = initial
+            if selectedPlatform == .android, device.isWireless, let recorderArchive {
+                await cachedAndroid(start: start, archive: recorderArchive)
+                guard !Task.isCancelled, let adb else { return }
+                sampler = Sampler(adb: adb, device: selectedDevice, package: targetPackage)
+            }
             var boundRevision = linkRevision
             var frameTask = (sampler as? Sampler).map { android in
                 Task { await android.pollFrames() }
             }
-            defer { frameTask?.cancel() }
-            let start = ProcessInfo.processInfo.systemUptime
+            var frameJobs: [Task<Void, Never>] = []
+            defer {
+                frameTask?.cancel()
+                frameJobs.forEach { $0.cancel() }
+            }
+            var cadence = CaptureSchedule()
             while !Task.isCancelled {
                 let generation = resetGeneration
                 if boundRevision != linkRevision, let adb, selectedPlatform == .android {
@@ -644,7 +779,7 @@ final class Monitor: ObservableObject, Identifiable {
                         append(Sample(id: history.count, seconds: ProcessInfo.processInfo.systemUptime - start,
                                       fps: missing, fpsRevision: fpsRevision, cpu: missing, lowFPS: missing,
                                       power: missing, wirelessGap: true), sampledAt: Date())
-                        try? await Task.sleep(for: .seconds(pollInterval))
+                        await cadence.wait()
                         continue
                     }
                     // Preserve the recording clock and leases but discard all old baselines.
@@ -655,33 +790,56 @@ final class Monitor: ObservableObject, Identifiable {
                 }
                 if pendingSamplerReset {
                     pendingSamplerReset = false
-                    await sampler.resetSamplingState()
+                    if sampler is HarmonySampler, let hdc {
+                        frameJobs.forEach { $0.cancel() }
+                        frameJobs.removeAll()
+                        sampler = HarmonySampler(hdc: hdc, device: device, package: targetPackage)
+                    } else {
+                        await sampler.resetSamplingState()
+                    }
                     guard !Task.isCancelled, generation == resetGeneration else { continue }
                 }
                 let tick = ProcessInfo.processInfo.systemUptime
                 let sampledAt = Date()
                 let layer = selectedFPSLayer
                 let revision = fpsRevision
-                let readings = await sampler.readings(layer: layer, revision: revision)
-                guard !Task.isCancelled else { return }
-                guard generation == resetGeneration, boundRevision == linkRevision else { continue }
-                let frameReadings = readings.frames
-                let fpsReading = revision == fpsRevision ? frameReadings.fps : Reading(detail: "正在切换 FPS 图层")
-                let waitingForSource = revision != fpsRevision || (selectedPlatform == .harmonyOS && fpsReading.value == nil)
-                let lowDetail = waitingForSource ? fpsReading.detail : "等待 100 个有效帧间隔"
-                append(Sample(id: history.count, seconds: tick - start, fps: fpsReading,
-                              fpsRevision: fpsRevision, cpu: readings.cpu,
-                              lowFPS: Reading(detail: lowDetail), power: readings.power,
-                              frameIntervalsNS: revision == fpsRevision ? frameReadings.intervals : [],
-                              continuousAndroidIntervals: frameTask == nil ? nil : true,
-                              frameSegment: frameReadings.segment), sampledAt: sampledAt)
-                let delay = pollInterval - (ProcessInfo.processInfo.systemUptime - tick)
-                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                let requested = optionalMetrics
+                let harmony = sampler is HarmonySampler
+                let prior = frameJobs.last
+                let read = { @MainActor [self, sampler, boundRevision] in
+                    let readings = await sampler.readings(layer: layer, revision: revision, metrics: requested)
+                    let latency = ProcessInfo.processInfo.systemUptime - tick
+                    // Commit in capture order even when one HDC lane finishes late.
+                    await prior?.value
+                    guard !Task.isCancelled, running, generation == resetGeneration,
+                          boundRevision == linkRevision else { return }
+                    let frames = readings.frames
+                    let fps = revision == fpsRevision ? frames.fps : Reading(detail: "正在切换 FPS 图层")
+                    let waiting = revision != fpsRevision || (harmony && fps.value == nil)
+                    append(Sample(id: history.count, seconds: tick - start, fps: fps,
+                                  fpsRevision: revision, cpu: optionalMetrics.contains(.cpu) ? readings.cpu : .disabled,
+                                  lowFPS: Reading(detail: waiting ? fps.detail : "等待 100 个有效帧间隔"),
+                                  power: readings.power,
+                                  frameIntervalsNS: revision == fpsRevision ? frames.intervals : [],
+                                  continuousAndroidIntervals: harmony ? nil : true,
+                                  frameSegment: frames.segment, batchInfo: revision == fpsRevision ? frames.info : nil,
+                                  delivery: DeliveryInfo(source: harmony ? "HDC" : "ADB", latency: latency)), sampledAt: sampledAt)
+                }
+                if harmony {
+                    // The slowest lane has a 2.8 s budget. Bound outstanding work
+                    // even when the host is overloaded or shutting down.
+                    frameJobs.append(Task { await read() })
+                    if frameJobs.count >= 4 { await frameJobs.removeFirst().value }
+                } else {
+                    await read()
+                }
+                await cadence.wait()
             }
         }
     }
 
     private func startIOS() {
+        iosPower = IOSPowerTracker()
         guard let ios else { return }
         let device = selectedDevice
         let bundle = targetPackage
@@ -691,7 +849,7 @@ final class Monitor: ObservableObject, Identifiable {
         running = true
         session = Task {
             do {
-                try await ios.sample(device: device, bundle: bundle, control: control) { event in
+                try await ios.sample(device: device, bundle: bundle, control: control, cpu: optionalMetrics.contains(.cpu)) { event in
                     await self.consume(event, control: control)
                 }
             } catch is CancellationError {
@@ -706,6 +864,12 @@ final class Monitor: ObservableObject, Identifiable {
 
     private func consume(_ event: IOSBridge.Event, control: IOSSampleControl) {
         guard !Task.isCancelled, running, iosResetControl === control else { return }
+        if event.isChannelRecovery {
+            // One attempt includes backoff, a 15 s open and a 12 s first row.
+            iosRecoveryDeadline = ContinuousClock.now.advanced(by: .seconds(32))
+            sessionMessage = event.status ?? "正在恢复 iPhone 采集…"
+            return
+        }
         if let resetID = event.resetID {
             guard resetID == pendingIOSReset else { return }
             pendingIOSReset = nil
@@ -715,18 +879,31 @@ final class Monitor: ObservableObject, Identifiable {
         guard pendingIOSReset == nil else { return }
         sessionMessage = event.status ?? ""
         guard let elapsed = event.elapsed, elapsed.isFinite else { return }
+        let resumed = iosRecoveryDeadline != nil
+        if iosRecoveryDeadline != nil {
+            iosRecoveryDeadline = nil
+            misses = 0
+            if connection == .checking { connection = .online }
+        }
         lastHeartbeat = Date()
-        let detail = event.powerStatus ?? "等待读取电池数据"
+        let battery = iosPower.consume(event, elapsed: ProcessInfo.processInfo.systemUptime)
         let sample = Sample(
             id: history.count, seconds: elapsed,
-            fps: Reading(value: event.gameFPS, detail: event.gameFPSStatus ?? "应用进程 · 实际呈现"),
+            fps: Reading(value: event.gameFPS, detail: event.gameFPSStatus ??
+                (event.frameProbeVerified == true ? "应用呈现 · 已核对帧格式和时钟" : "应用进程 · 实际呈现")),
             fpsRevision: event.gameSegment ?? 0,
-            cpu: Reading(value: event.cpu, detail: "整机 CPU · 所有核心平均"),
+            cpu: optionalMetrics.contains(.cpu) ? Reading(value: event.cpu, detail: "整机 CPU · 所有核心平均") : .disabled,
             lowFPS: Reading(value: event.gameLowFPS, detail: event.gameLowFPS == nil
                 ? event.gameFPSStatus ?? "等待 100 个有效帧间隔"
                 : "全程累计 · 最慢 1% 帧间隔"),
-            power: Reading(value: event.deviceWatts, detail: detail, batteryFlowWatts: event.batteryFlowWatts),
-            frameIntervalsNS: event.gameIntervalsNS
+            power: battery,
+            frameIntervalsNS: event.gameIntervalsNS,
+            continuousIOSIntervals: event.confirmedLongIntervals,
+            batchInfo: FrameBatchInfo.ios(event), powerSequence: event.powerSequence,
+            powerUpdatedAt: event.powerUpdatedAt,
+            applicationPID: event.pid, applicationExecutable: event.applicationExecutable,
+            delivery: DeliveryInfo(source: "iOS Instruments", buffered: event.deliveryDelay ?? 0,
+                                   recovered: (event.deliveryDelay ?? 0) > 1, disconnected: resumed)
         )
         let timestamp = event.sampledAt.map { Date(timeIntervalSince1970: $0) } ?? Date()
         append(sample, sampledAt: timestamp)
@@ -740,8 +917,38 @@ final class Monitor: ObservableObject, Identifiable {
         var raw = sample
         raw.seconds = max(0, sample.seconds - (sampleBaseSeconds ?? 0))
         raw.capturedAt = sampledAt
+        raw.receivedAt = Date()
+        raw.cpuRequested = sample.cpuRequested ?? (optionalMetrics.contains(.cpu) && sample.cpu.detail != Reading.disabled.detail)
+        raw.temperatureRequested = sample.temperatureRequested ?? (selectedPlatform == .android && optionalMetrics.contains(.temperature))
+        if raw.temperatureRequested != true { raw.power.temperatureC = nil }
+        raw.batteryCelsius = raw.power.temperatureC
+        commit(queue.offer(raw))
+        if !queue.waiting {
+            flushTask?.cancel()
+            flushTask = nil
+        } else if flushTask == nil {
+            flushTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                self?.flushDelivery()
+            }
+        }
+    }
+
+    private func flushDelivery(discard: Bool = false) {
+        flushTask?.cancel()
+        flushTask = nil
+        if !discard { commit(queue.release(force: true)) }
+        if discard || !running { queue = DeliveryQueue() }
+    }
+
+    private func commit(_ rows: [Sample]) {
+        guard !rows.isEmpty else { return }
         objectWillChange.send()
-        timeline.append(raw)
+        for var raw in rows {
+            if selectedPlatform != .iPhone { raw.powerSequence = UInt64(timeline.originals.count) }
+            raw.profile = capabilities.observe(raw, device: device)
+            for part in raw.splitFrames(after: timeline.originals.last) { timeline.append(part) }
+        }
         checkpoint()
         sampleRevision &+= 1
     }
@@ -758,6 +965,7 @@ final class Monitor: ObservableObject, Identifiable {
 
     private func edit(_ change: RecordingTimeline.Edit) async {
         guard !editing, !exporting else { return }
+        invalidateVerification()
         editing = true
         defer { editing = false }
         let original = timeline
@@ -767,6 +975,7 @@ final class Monitor: ObservableObject, Identifiable {
             return result
         }.value
         updated.catchUp(with: timeline)
+        updated.configure(optionalMetrics)
         timeline = updated
         editRevision &+= 1
         checkpoint()
@@ -784,7 +993,9 @@ final class Monitor: ObservableObject, Identifiable {
         record.draftPackage = recordedBundleID
         record.packages = packages.filter { $0.id == recordedBundleID }
         record.recordingMetadata = recordingMetadata
+        record.frameVerification = frameVerification
         record.timeline = timeline
+        record.optionalMetrics = optionalMetrics
         record.recordID = recordID
         recordID = UUID()
         record.sampleRevision = sampleRevision
@@ -802,6 +1013,9 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     private func clearRecording() {
+        invalidateVerification()
+        flushDelivery(discard: true)
+        capabilities = CaptureCapabilities()
         resetGeneration += 1
         timeline.clear()
         lastExport = nil
@@ -830,7 +1044,7 @@ final class Monitor: ObservableObject, Identifiable {
         await export { _ in url }
     }
 
-    func export(onFailure: ((String) -> Void)? = nil, chooseDestination: (SampleRecording) -> URL?) async {
+    func export(format: FrameExport = .legacy, onFailure: ((String) -> Void)? = nil, chooseDestination: (SampleRecording) -> URL?) async {
         guard !exporting, !editing, sampleCount > 0 else { return }
         exporting = true
         let archivedHeader = unloaded
@@ -849,11 +1063,10 @@ final class Monitor: ObservableObject, Identifiable {
             let state = timeline.exportState
             guard let url = chooseDestination(snapshot) else { return }
             try await Task.detached(priority: .userInitiated) {
-                let data = try SampleExcelExporter.workbookData(for: snapshot)
-                try data.write(to: url, options: .atomic)
+                try format.write(snapshot, to: url)
             }.value
             // Samples may have arrived while the workbook was being written.
-            lastExport = state
+            if format != .csv { lastExport = state }
             checkpoint()
             exportSuccessRevision &+= 1
             exportMessage = "已导出 \(snapshot.samples.count) 条记录 · \(url.lastPathComponent)"
@@ -863,8 +1076,110 @@ final class Monitor: ObservableObject, Identifiable {
         }
     }
 
+    var canVerifyFrames: Bool {
+        running && !isArchived && connection == .online && !editing && !verifyingFrames &&
+            !pendingSamplerReset && pendingIOSReset == nil && validPackage
+    }
+
+    var canImportInstruments: Bool {
+        selectedPlatform == .iPhone && !running && !verifyingFrames && !editing && !history.isEmpty
+    }
+
+    func importInstruments(_ urls: [URL]) {
+        guard canImportInstruments, !urls.isEmpty else { return }
+        guard urls.count <= 2 else {
+            verificationMessage = "每次可选择一份 Game Performance 和一份 Power Profiler 轨迹。"
+            return
+        }
+        let id = recordID, revision = sampleRevision
+        let snapshot = exportRecording, fingerprint = recordingMetadata.referenceDevice
+        verificationMessage = ""
+        verifyingFrames = true
+        verification = Task { [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.verifyingFrames = false
+                    self?.verification = nil
+                }
+            }
+            var errors: [String] = []
+            for url in urls {
+                do {
+                    let result = try await AppleReference.compare(url, fingerprint: fingerprint, recording: snapshot)
+                    try Task.checkCancellation()
+                    guard let self, self.recordID == id, self.sampleRevision == revision, !self.running else { return }
+                    var report = self.frameVerification ?? FrameVerification(scope: .partial, method: "Instruments",
+                        bundle: snapshot.bundleID, seconds: nil, appFPS: nil, referenceFPS: nil,
+                        note: "已导入独立录制的官方轨迹。", recordingPowerAtCheck: self.metricIndex.powerCadence.summary)
+                    var imports = report.instruments ?? []
+                    imports.removeAll { $0.kind == result.kind }
+                    imports.append(result)
+                    report.instruments = imports
+                    self.frameVerification = report
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    errors.append(String(error.localizedDescription.prefix(180)))
+                }
+            }
+            if !Task.isCancelled { self?.verificationMessage = errors.joined(separator: "\n") }
+        }
+    }
+
+    private func invalidateVerification() {
+        verification?.cancel()
+        verification = nil
+        verifyingFrames = false
+        frameVerification = nil
+        verificationMessage = ""
+    }
+
+    /// Opt-in and bounded. The capture runs off the UI actor and has no way
+    /// to write to the measurement timeline. A new recording never inherits it.
+    func verifyFrames(capture: @escaping @Sendable (TestDevice, String, ADB?, HDC?, IOSBridge?) async throws -> FrameTrace =
+                      { try await FrameTrace.capture($0, bundle: $1, adb: $2, hdc: $3, ios: $4) }) {
+        guard canVerifyFrames else { return }
+        let target = device, app = recordedBundleID, revision = fpsRevision
+        let link = linkRevision, id = recordID
+        invalidateVerification()
+        verifyingFrames = true
+        verification = Task { [weak self, adb, hdc, ios] in
+            defer {
+                if !Task.isCancelled {
+                    self?.verifyingFrames = false
+                    self?.verification = nil
+                }
+            }
+            do {
+                let trace = try await capture(target, app, adb, hdc, ios)
+                // Let the normal sampler flush its last complete window.
+                try await Task.sleep(for: .milliseconds(1400))
+                guard let snapshot = self?.exportRecording else { return }
+                let calculation = Task.detached(priority: .userInitiated) {
+                    try FrameVerification.compare(trace, recording: snapshot)
+                }
+                let result = try await withTaskCancellationHandler {
+                    try await calculation.value
+                } onCancel: { calculation.cancel() }
+                try Task.checkCancellation()
+                guard let self, self.running, self.connection == .online, self.recordID == id,
+                      self.recordedBundleID == app, self.fpsRevision == revision, self.linkRevision == link,
+                      self.device.id == target.id, self.device.hardwareSerial == target.hardwareSerial,
+                      self.device.transportID == target.transportID,
+                      self.device.adbSessionID == target.adbSessionID else {
+                    throw CommandError.failed("设备、应用或图层已变化，已放弃本次核验")
+                }
+                self.frameVerification = result
+            } catch {
+                if !Task.isCancelled { self?.verificationMessage = String(error.localizedDescription.prefix(180)) }
+            }
+        }
+    }
+
     func stop() {
+        if verifyingFrames { invalidateVerification() }
         session?.cancel()
+        cachedThrough = nil
+        flushDelivery()
         session = nil
         connectionLeases.removeAll()
         running = false
@@ -872,6 +1187,7 @@ final class Monitor: ObservableObject, Identifiable {
         sessionMessage = ""
         pendingSamplerReset = false
         pendingIOSReset = nil
+        iosRecoveryDeadline = nil
         iosResetControl = nil
     }
 }

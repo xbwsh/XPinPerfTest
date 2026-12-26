@@ -18,7 +18,7 @@ use sha2::{Digest, Sha384};
 const DVT: &str = "com.apple.instruments.dtservicehub";
 type Cryptex = CryptexdClient<IdeviceSocket>;
 
-pub async fn instruments(phone: &mut Phone) -> Result<Dtx> {
+pub async fn instruments(phone: &mut Phone, allow_prepare: bool) -> Result<Dtx> {
     let major = phone
         .version
         .split('.')
@@ -39,10 +39,10 @@ pub async fn instruments(phone: &mut Phone) -> Result<Dtx> {
         );
     }
     if major < 17 {
-        return legacy(phone, major).await;
+        return legacy(phone, major, allow_prepare).await;
     }
     let (mut handle, mut rsd) = tunnel(phone).await?;
-    if !rsd.services.contains_key(DVT) {
+    if !rsd.services.contains_key(DVT) && allow_prepare {
         preparing()?;
         let cryptex = major >= 27
             && rsd
@@ -185,11 +185,11 @@ async fn prepare_personalized(
     Ok(())
 }
 
-async fn legacy(phone: &mut Phone, major: u32) -> Result<Dtx> {
+async fn legacy(phone: &mut Phone, major: u32, allow_prepare: bool) -> Result<Dtx> {
     let mut mount = ImageMounter::connect(&*phone.provider).await?;
     match mount.lookup_image("Developer").await {
         Ok(_) => (),
-        Err(idevice::IdeviceError::NotFound) => {
+        Err(idevice::IdeviceError::NotFound) if allow_prepare => {
             preparing()?;
             let (img, sig) = image::legacy(&phone.version).await?;
             mount.mount_developer(&img, sig).await?;

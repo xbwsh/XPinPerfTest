@@ -35,8 +35,6 @@ struct SessionPane: View {
             try? await Task.sleep(for: .seconds(1.6))
             if !Task.isCancelled { exported = false }
         }
-        .onChange(of: monitor.targetPackage) { _ in center.touch(monitor) }
-        .onChange(of: showApplications) { _ in center.touch(monitor) }
         .task(id: monitor.layerTarget) { await monitor.watchLayers(for: monitor.layerTarget) }
         .alert("重置这台设备的记录？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
@@ -91,7 +89,11 @@ struct SessionPane: View {
             .foregroundStyle(monitor.running || !monitor.hasRecording ? Color.primary : XPin.danger)
             .buttonStyle(MonitorButtonStyle()).disabled(!monitor.canReset || monitor.exporting)
             .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion, edge: .bottom))
-            Button { center.exportExcel(monitor) } label: {
+            Menu {
+                ForEach(FrameExport.allCases, id: \.self) { format in
+                    Button(format.rawValue) { center.exportExcel(monitor, format: format) }
+                }
+            } label: {
                 HStack(spacing: 5) {
                     if monitor.exporting {
                         ProgressView().controlSize(.small)
@@ -103,7 +105,7 @@ struct SessionPane: View {
                 }
                 .frame(minWidth: 76)
                 .fadingLabel(monitor.exporting ? 2 : exported ? 1 : 0)
-            }
+            } primaryAction: { center.exportExcel(monitor) }
             .keyboardShortcut("e", modifiers: .command)
             .buttonStyle(MonitorButtonStyle(tint: accent))
             .disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
@@ -260,8 +262,7 @@ struct SessionPane: View {
         let query = applicationSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let foreground = monitor.foregroundApp
         let matching = monitor.packages.filter {
-            $0.id != foreground?.id &&
-                (query.isEmpty || $0.name.localizedStandardContains(query) || $0.id.localizedStandardContains(query))
+            $0.id != foreground?.id && $0.matchesSearch(query)
         }
         return VStack(alignment: .leading, spacing: 10) {
             if monitor.selectedPlatform != .iPhone {
@@ -546,20 +547,23 @@ struct DeleteRecordConfirmation: ViewModifier {
 }
 
 extension DeviceCenter {
-    func exportExcel(_ monitor: Monitor) {
+    func exportExcel(_ monitor: Monitor, format: FrameExport = .full) {
         let id = monitor.recordID
         Task {
             guard monitor.recordID == id, !shuttingDown else { return }
-            await monitor.export(onFailure: { reason in
+            await monitor.export(format: format, onFailure: { reason in
                 self.notice = Notice(title: "导出失败", message: reason)
             }) { preview in
                 let panel = NSSavePanel()
-                panel.title = "导出 Excel"
+                panel.title = format.rawValue
                 panel.prompt = "导出"
                 panel.canCreateDirectories = true
                 panel.nameFieldStringValue = SampleExcelExporter.suggestedFilename(for: preview)
                 panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-                if let type = UTType(filenameExtension: "xlsx") {
+                if format == .csv {
+                    panel.nameFieldStringValue = (panel.nameFieldStringValue as NSString).deletingPathExtension + ".csv"
+                }
+                if let type = UTType(filenameExtension: format == .csv ? "csv" : "xlsx") {
                     panel.allowedContentTypes = [type]
                 }
                 return panel.runModal() == .OK ? panel.url : nil

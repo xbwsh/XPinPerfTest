@@ -20,7 +20,8 @@ struct ConnectedDeviceRow: View {
 
     var body: some View {
         let device = monitor.device
-        let online = monitor.connection == .online
+        let missing = center.missingLinks.contains(device)
+        let online = monitor.connection == .online && !missing && !center.checkingLinks.contains(device)
         let disconnecting = center.isDisconnecting(device)
         let canSwitch = online && device.transport == "USB" && device.platform != .iPhone
         let unplug = online && selected && device.platform != .iPhone && device.isWireless &&
@@ -30,25 +31,19 @@ struct ConnectedDeviceRow: View {
         ZStack(alignment: .bottomTrailing) {
             Button { center.select(monitor) } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(name).font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(selected ? accent : Color.primary)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                    CaptureNotice(device.physicalID)
+                    DeviceCardTitle(name, selected: selected)
+                    LocalConnectionNotice(center.localLinks.label(device), device.physicalID)
                     HStack(spacing: compact ? 3 : 5) {
                         if online && monitor.running {
                             Image(systemName: "waveform").foregroundStyle(accent).help("采集中")
                         } else if online && monitor.hasRecording {
                             Image(systemName: "chart.xyaxis.line").foregroundStyle(muted).help("有采集记录")
                         }
-                        Text(device.platform.rawValue)
-                        if !compact { Text("·") }
-                        Image(systemName: device.isWireless ? "wifi" : "cable.connector")
-                        Text(device.transport ?? "USB")
+                        if missing { Text("离线") } else { DeviceLinkLabel(device) }
                         if disconnecting {
                             Spacer(minLength: 2)
                             DisconnectProgress()
-                        } else if !online {
+                        } else if !online && !missing {
                             Spacer(minLength: 2)
                             DeviceCheckIndicator()
                         }
@@ -66,7 +61,7 @@ struct ConnectedDeviceRow: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
             .help(center.displayLabel(for: device))
 
-            if !disconnecting && (online || (device.disconnectsLocally && monitor.connection == .checking)) {
+            if !disconnecting && (monitor.connection == .online || (device.disconnectsLocally && monitor.connection == .checking)) {
                 HStack(spacing: RowActions.gap) {
                     if canSwitch {
                         wifiButton(device)
@@ -181,7 +176,7 @@ struct DisconnectPanel: View {
         if device.platform == .android && device.adbSessionID == nil {
             return "只在 XPinPerfTest 中移除，其他工具的共享 ADB 连接和采集记录会保留。"
         }
-        return "将断开这台手机的 Wi-Fi 调试连接，保留 USB 连接和采集记录。"
+        return "断开本软件的 Wi-Fi 连接，保留其他应用正在使用的通道、USB 连接和采集记录。"
     }
 
     var body: some View {

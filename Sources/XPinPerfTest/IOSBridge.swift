@@ -5,11 +5,23 @@ final class IOSSampleControl: @unchecked Sendable {
     private let lock = NSLock()
     private var input: FileHandle?
     private var pendingReset: Int?
+    private var pendingCPU: Bool?
+
+    func setCPU(_ enabled: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let input else { pendingCPU = enabled; return }
+        try? input.write(contentsOf: Data((enabled ? "cpu on\n" : "cpu off\n").utf8))
+    }
 
     func attach(input: FileHandle) {
         lock.lock()
         defer { lock.unlock() }
         self.input = input
+        if let pendingCPU {
+            self.pendingCPU = nil
+            try? input.write(contentsOf: Data((pendingCPU ? "cpu on\n" : "cpu off\n").utf8))
+        }
         if let pendingReset {
             self.pendingReset = nil
             try? input.write(contentsOf: Data("reset \(pendingReset)\n".utf8))
@@ -38,17 +50,38 @@ struct IOSBridge: Sendable {
     let executable: URL
 
     struct Event: Decodable, Sendable {
+        let deliveryDelay: Double?
         let elapsed: Double?
         let cpu: Double?
         let gameFPS: Double?
+        let pid: Int?
+        let applicationExecutable: String?
+        let batteryCurrentMA: Double?
+        let batteryVoltageMV: Double?
+        let batteryCapacityMAH: Double?
         let gameFPSStatus: String?
+        let frameProbeVerified: Bool?
         let gameLowFPS: Double?
+        let traceLosses: Int?
+        let frameRepeats: Int?
+        let batchVersion: Int?
+        let frameEndsNS: [Int64]?
+        let frameCuts: [Int]?
+        let powerSequence: UInt64?
+        let powerUpdatedAt: UInt64?
         let gameIntervalsNS: [Int64]?
         let deviceWatts: Double?
         let batteryFlowWatts: Double?
         let powerStatus: String?
         let status: String?
         let error: String?
+        let recovering: Bool?
+        let lookupPending: Bool?
+        var isChannelRecovery: Bool {
+            // Older helpers marked a slow PID query as recovery too.
+            recovering == true && lookupPending != true && status != "iPhone 进程查询响应较慢，正在等待…"
+        }
+        let confirmedLongIntervals: Bool?
         let resetID: Int?
         let gameSegment: Int?
         let sampledAt: Double?
@@ -70,16 +103,27 @@ struct IOSBridge: Sendable {
         let wifiComplete: Bool
     }
 
-    func devices(knownUDIDs: [String] = [], excluding skipped: [String] = []) async throws -> DeviceList {
+    func devices(knownUDIDs: [String] = [], excluding skipped: [String] = [], inspect: [String]? = nil) async throws -> DeviceList {
         var arguments = ["devices"]
+        if let inspect { arguments += ["--list-only"] + inspect.flatMap { ["--inspect", $0] } }
         for id in Set(knownUDIDs).sorted() where !id.isEmpty { arguments += ["--known", id] }
         for id in skipped { arguments += ["--exclude", id] }
         return try await list(arguments, timeout: 12)
     }
 
     func reconnect(_ peer: WirelessPeer) async throws -> TestDevice {
-        let result: DeviceList = try await list(["devices", "--only", peer.address], timeout: 12)
-        guard let match = result.devices.first(where: { WirelessPeer($0)?.id == peer.id }) else {
+        guard peer.platform == .iPhone, peer.address == "wifi:" + peer.serial else {
+            throw CommandError.failed("请重新查找目标 iPhone。")
+        }
+        return try await wirelessDevice(serial: peer.serial)
+    }
+
+    func wirelessDevice(serial: String) async throws -> TestDevice {
+        let address = "wifi:" + serial
+        let result: DeviceList = try await list(["devices", "--only", address], timeout: 12)
+        guard let match = result.devices.first(where: {
+            $0.platform == .iPhone && $0.isWireless && $0.state == "device" && $0.id == address
+        }) else {
             throw CommandError.failed("未发现目标 iPhone，请唤醒手机并检查同一 Wi-Fi 和信任状态。")
         }
         return match
@@ -87,7 +131,23 @@ struct IOSBridge: Sendable {
 
     func apps(device: String) async throws -> [InstalledApp] {
         let items: [InstalledApp] = try await list(["apps", device], timeout: 18)
-        return items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return items.map { app -> InstalledApp in
+            // Keep the device's own localized name searchable even when it
+            // reports an English executable name on a Chinese phone.
+            let title: String
+            let aliases: String
+            switch app.id.lowercased() {
+            case "com.apple.preferences":
+                (title, aliases) = ("设置", "设置 设定 設定 Settings Preferences")
+            case "com.apple.mobileslideshow":
+                (title, aliases) = ("照片", "照片 相册 相簿 相片 Photos MobileSlideShow")
+            default: return app
+            }
+            let useTitle = app.name == app.id || ["settings", "preferences", "photos", "mobileslideshow"]
+                .contains(app.name.lowercased())
+            return InstalledApp(id: app.id, name: useTitle ? title : app.name, version: app.version,
+                                icon: app.icon, searchAliases: aliases + " " + app.name)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private func list<T: Decodable>(_ arguments: [String], timeout: Double) async throws -> T {
@@ -100,14 +160,14 @@ struct IOSBridge: Sendable {
         }
     }
 
-    func sample(device: String, bundle: String, control: IOSSampleControl? = nil,
+    func sample(device: String, bundle: String, control: IOSSampleControl? = nil, cpu: Bool = false,
                 consume: @Sendable (Event) async -> Void) async throws {
         try Task.checkCancellation()
         let process = Process()
         let output = Pipe()
         let input = Pipe()
         process.executableURL = executable
-        process.arguments = ["sample", device, bundle, "--frame-batches"]
+        process.arguments = ["sample", device, bundle, "--frame-batches"] + (cpu ? [] : ["--no-cpu"])
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         process.standardInput = input
@@ -176,5 +236,48 @@ struct IOSBridge: Sendable {
             try? await Task.sleep(for: .seconds(2))
             if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
         }
+    }
+}
+
+
+/// The relay can return the same battery snapshot across many successful
+/// polls. Only an advancing device timestamp proves another measurement.
+struct IOSPowerTracker {
+    private var lastStamp: UInt64?
+    private var lastWatts: Double?
+    private var lastFlow: Double?
+    private var lastSeen: Double?
+
+    mutating func consume(_ event: IOSBridge.Event, elapsed: Double) -> Reading {
+        let detail = event.powerStatus ?? "等待读取电池数据"
+        guard event.deviceWatts != nil || event.batteryFlowWatts != nil else {
+            return Reading(detail: detail)
+        }
+        let stamp = event.powerUpdatedAt.flatMap { $0 > 0 ? $0 : nil }
+        let duplicate: Bool
+        if let stamp {
+            duplicate = lastStamp.map { stamp <= $0 } ?? false
+        } else {
+            // Legacy helper or device: count only observable changes.
+            duplicate = lastSeen != nil && lastWatts == event.deviceWatts && lastFlow == event.batteryFlowWatts
+        }
+        if duplicate {
+            let age = Int(min(86400, max(0, elapsed - (lastSeen ?? elapsed))))
+            let reason = stamp == nil ? "刷新时间未知" : "电池未刷新"
+            return Reading(detail: "\(reason) · 已等待 \(age) 秒")
+        }
+        let first = lastSeen == nil
+        if let stamp { lastStamp = stamp }
+        lastSeen = elapsed
+        lastWatts = event.deviceWatts
+        lastFlow = event.batteryFlowWatts
+        let source = stamp == nil ? "刷新时间未知" : (first ? "首次快照" : "设备已刷新")
+        var result = Reading(value: event.deviceWatts, detail: detail + " · " + source,
+                             batteryFlowWatts: event.batteryFlowWatts)
+        if event.deviceWatts != nil, let current = event.batteryCurrentMA,
+           let voltage = event.batteryVoltageMV, current.isFinite, voltage.isFinite, voltage > 0 {
+            result.appleBattery = AppleBattery(currentMA: current, voltageMV: voltage, capacityMAH: event.batteryCapacityMAH)
+        }
+        return result
     }
 }

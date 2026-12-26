@@ -108,19 +108,28 @@ if args == ["list", "targets", "-v"] {
         print(
             "  AbilityRecord ID #3\n    bundle name [\(game)]\n    ability type [PAGE]\n    state #FOREGROUND  start time [123]"
         )
-    } else if command.contains("/proc/stat") || command.contains("fps UnityPlayerSurface")
+    } else if command.contains("3302") {
+        if flag("slow-battery") { touch("battery-busy"); Thread.sleep(forTimeInterval: 1.4) }
+        if flag("fail-battery") { fail() }
+        let tick = (Int((try? String(contentsOfFile: "battery-tick", encoding: .utf8)) ?? "") ?? 0) + 1
+        try String(tick).write(toFile: "battery-tick", atomically: true, encoding: .utf8)
+        if command.contains("/proc/stat") { print("cpu  \(30*tick) 0 \(10*tick) \(60*tick) 0 0 0 0 0 0") }
+        print("chargingStatus: 0\npluggedType: 0\nvoltage: 4000000\npresent: 1\nnowCurrent: -1100")
+        if command.contains("bm get -u") { print("udid of current device is :\n" + id) }
+    } else if command.contains("XPIN_PID") || command.contains("fps UnityPlayerSurface")
         || command.contains("fps -id ")
     {
         var tick = Int((try? String(contentsOfFile: "tick", encoding: .utf8)) ?? "") ?? 0
-        if command.contains("/proc/stat") {
+        if command.contains("XPIN_PID") {
             if !command.contains("pidof \(game)") { fail() }
-            tick += 1
+            if flag("slow-frames") { touch("frames-busy"); Thread.sleep(forTimeInterval: 1.4) }
+            if flag("fail-frames") { fail() }
+            let transient = flag("transient") && command.contains("XPIN_FRAMES")
+            if !flag("transient") || transient { tick += 1 }
             try String(tick).write(toFile: "tick", atomically: true, encoding: .utf8)
-            print("cpu  \(30*tick) 0 \(10*tick) \(60*tick) 0 0 0 0 0 0")
-            print("chargingStatus: 0\npluggedType: 0\nvoltage: 4000000\npresent: 1\nnowCurrent: -1100")
             print("XPIN_PID\n337")
             print(" surface [OtherWindow] NodeId[4294967297] LayerId[4294967297]:")
-            if !flag("background") {
+            if !flag("background") && !transient {
                 print(" surface [UnityPlayerSurface] NodeId[\(node)] LayerId[\(node)]:")
                 if flag("other-unity") {
                     print(" surface [UnityPlayerSurface] NodeId[8589934593] LayerId[8589934593]:")
@@ -132,6 +141,7 @@ if args == ["list", "targets", "-v"] {
             if command.contains("bm get -u") { print("udid of current device is :\n" + id) }
             if command.contains("XPIN_FRAMES") { print("XPIN_FRAMES") }
         }
+        if !command.contains("XPIN_PID") && command.contains("bm get -u") { print("udid of current device is :\n" + id) }
         let byName = command.contains("fps UnityPlayerSurface")
         if command.contains("fps -id ") || byName {
             if byName && flag("hidden-unity") {

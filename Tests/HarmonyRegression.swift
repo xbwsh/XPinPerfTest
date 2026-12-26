@@ -1,4 +1,5 @@
 import Foundation
+import XPinCore
 
 extension Regression {
     static func harmonyReadings() throws {
@@ -84,21 +85,27 @@ extension Regression {
         }
         func calls() throws -> [String] {
             try String(contentsOf: dir.appendingPathComponent("hdc-calls"), encoding: .utf8)
-                .split(separator: "\n").map(String.init)
+                .split(separator: "\n").map(String.init).filter { !$0.contains("3302") }
         }
-        func tick() async -> FrameReadings { await sampler.readings(layer: nil, revision: 0).frames }
+        func tick() async -> FrameReadings { await sampler.readings(layer: nil, revision: 0, metrics: []).frames }
 
         // A single visible layer can still be ambiguous in RenderService.
         try flag("hidden-unity", true)
         let baseline = await tick()
         let live = await tick()
         let log = try calls()
+        try require(!log.contains(where: { $0.contains("/proc/stat") }), "default HDC queried CPU")
         let node = (UInt64(337) << 32) + 11
         try require(baseline.fps.value == nil && live.intervals.count == 120 &&
                     abs((live.fps.value ?? 0) - 120) < 0.001 && log.count == 3 &&
                     log[1].contains("fps -id \(node)") && log[2].contains("fps -id \(node)") &&
                     !log.contains(where: { $0.contains("fps UnityPlayerSurface") }),
                     "did not prefer or cache the game's exact RenderService node")
+        try flag("transient", true)
+        let transientRecovery = await tick()
+        try flag("transient", false)
+        try require(transientRecovery.intervals.count == 120 && transientRecovery.segment == live.segment,
+                    "transient missing layer dropped an overlapping frame batch")
         try flag("other-unity", true)
         let duplicate = await tick()
         try require(duplicate.intervals.count == 120 && duplicate.segment == live.segment,
@@ -135,6 +142,25 @@ extension Regression {
         try require(recovered.segment == legacy.segment && recovered.intervals.count == 120 &&
                     (try calls()).last?.contains("fps -id \(node)") == true,
                     "cached name conflict did not recover by ID")
+        try flag("fail-battery", true)
+        let framesOnly = await sampler.readings(layer: nil, revision: 0, metrics: [])
+        try require(framesOnly.power.value == nil && framesOnly.frames.intervals.count == 120, "battery failure erased frames")
+        try flag("fail-battery", false)
+        try flag("fail-frames", true)
+        let powerOnly = await sampler.readings(layer: nil, revision: 0, metrics: [])
+        try require(powerOnly.power.value == 4.4 && powerOnly.frames.fps.value == nil, "frame failure erased battery")
+        try flag("fail-frames", false)
+        try flag("slow-frames", true)
+        async let slow = sampler.readings(layer: nil, revision: 0, metrics: [])
+        for _ in 0..<60 where !fm.fileExists(atPath: dir.appendingPathComponent("frames-busy").path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        let next = await sampler.readings(layer: nil, revision: 0, metrics: [])
+        try require(next.power.value == 4.4 && next.frames.intervals.isEmpty && next.frames.fps.detail.contains("未完成"),
+                    "slow frame call starved the next counter sample or duplicated a frame batch")
+        _ = await slow
+        try flag("slow-frames", false)
         print("PASS: Harmony ID lookup, same-name collisions, cached polling, layer replacement and legacy fallback")
     }
 
@@ -174,7 +200,8 @@ extension Regression {
             defer { check.stopAll() }
             try mark("wifi")
             try mark("unidentified-wifi")
-            await check.refreshDevices(includeDetached: false)
+            await check.refreshDevices()
+            await check.connectFixtures()
             guard let usb = check.connected.first(where: { !$0.device.isWireless }),
                   let wifi = check.connected.first(where: { $0.device.isWireless }) else { throw Failed("identity fixtures") }
             usb.package = game
@@ -185,15 +212,18 @@ extension Regression {
             check.start(wifi)
             try require(check.selected === usb && usb.running && !wifi.canStart && !wifi.running, "unverified transport")
             try clear("unidentified-wifi")
-            await check.refreshDevices(includeDetached: false)
+            await check.refreshDevices()
             try require(check.otherRecording(on: wifi) === usb && !wifi.running, "verified transport lock")
             try clear("wifi")
         }
         try mark("unauthorized")
-        await center.refreshDevices(includeDetached: false)
-        try require(center.connected.count == 2 && center.deviceMessage.contains("HDC"), "HDC authorization warning")
+        await center.refreshDevices()
+        try require(center.connected.isEmpty && center.deviceMessage.contains("HDC"), "unexpected auto-connect or missing authorization warning")
+        await center.connectFixtures()
+        try require(center.connected.count == 2, "HDC authorization warning")
         try clear("unauthorized")
-        await center.refreshDevices(includeDetached: false)
+        await center.refreshDevices()
+        await center.connectFixtures()
         guard let usb = center.connected.first(where: { $0.selectedPlatform == .harmonyOS }),
               let android = center.connected.first(where: { $0.selectedPlatform == .android }),
               let apple = center.connected.first(where: { $0.selectedPlatform == .iPhone }) else {
@@ -215,6 +245,7 @@ extension Regression {
         usb.package = game
         apple.package = "com.example.my-game"
         android.package = "org.test.app"
+        wifi.optionalMetrics.insert(.cpu)
         center.start(wifi)
         center.select(usb)
         center.start(usb)
@@ -234,13 +265,21 @@ extension Regression {
                     wifi.history.last?.fps.layer == "UnityPlayerSurface" && wifi.history.last?.cpu.value == 40 &&
                     abs((wifi.history.last?.lowFPS.value ?? 0) - 120) < 0.001 && wifi.history.last?.power.value == 4.4,
                     "HDC live samples")
+        try require(!apple.history.isEmpty && apple.history.allSatisfy { $0.cpu.value == nil } &&
+                    android.optionalMetrics.isEmpty, "per-device optional CPU isolation")
         try mark("failure")
-        await center.refreshDevices(includeDetached: false)
+        await center.refreshDevices()
         try require(wifi.connection == .checking && wifi.running && android.connection == .online &&
                     apple.connection == .online, "HDC failure invalidated other platforms")
         try clear("failure")
-        await center.refreshDevices(includeDetached: false)
+        await center.refreshDevices()
         try require(wifi.connection == .online && wifi.running, "HDC query recovery")
+        try clear("wifi")
+        await center.refreshDevices(userInitiated: false)
+        try require(wifi.running && wifi.connection == .checking && fm.fileExists(atPath: work.appendingPathComponent("wifi").path),
+                    "owned HDC link did not retry during recording")
+        await center.refreshDevices(userInitiated: false)
+        try require(wifi.running && wifi.connection == .online && wifi.device.hdcOwned == true, "verified HDC recovery")
         wifi.stop()
         await wifi.export(to: work.appendingPathComponent("harmony.xlsx"))
         try require(!wifi.hasUnexportedChanges && wifi.exportRecording.platform == "Harmony" &&
@@ -292,7 +331,7 @@ extension Regression {
 
     static func harmonyWireless(_ work: URL) async throws {
         let fm = FileManager.default
-        for mode in ["direct", "existing", "needs-port", "port-denied", "no-ip", "wifi-unauthorized",
+        for mode in ["pending-usb", "direct", "existing", "needs-port", "port-denied", "no-ip", "wifi-unauthorized",
                      "auth-failed", "usb-changed", "replacement", "occupied", "unidentified-wifi", "pending"] {
             let dir = work.appendingPathComponent("hdc-usb-" + mode)
             try fm.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -308,8 +347,21 @@ extension Regression {
             if mode == "port-denied" { try mark("needs-port") }
             if mode == "direct" { try mark("was-connected") }
             if mode == "pending" { try mark("delayed") }
-            await center.refreshDevices(includeDetached: false)
+            await center.refreshDevices()
+            if mode == "pending-usb" {
+                guard let row = center.pendingDevices.first else { throw Failed("missing HDC USB row") }
+                try require(row.name == "华为 测试机" && row.modelCode == "DEV-01" &&
+                            row.hardwareSerial == String(repeating: "a", count: 64) && center.connected.isEmpty &&
+                            center.remembered.isEmpty, "HDC discovery must identify without attaching or saving")
+                _ = await center.switchPendingToWireless(row)
+                try require(center.devices.map(\.id) == ["192.0.2.4:5555"] && center.pendingDevices.isEmpty,
+                            "pending HDC did not switch directly to Wi-Fi")
+                await center.beginShutdown().value
+                continue
+            }
+            await center.connectFixtures()
             guard let usb = center.connected.first, !usb.device.isWireless else { throw Failed("USB source missing") }
+            center.select(usb)
             let action = Task {
                 if await center.enableWireless(from: usb.device) {
                     precondition(!exists("listening"), "HDC restarted before confirmation")
@@ -330,7 +382,7 @@ extension Regression {
                                 "Harmony identity/owner mismatch in \(mode)")
                     if mode == "existing" {
                         await center.disconnect(selected.device)
-                        await center.refreshDevices(userInitiated: false, includeDetached: false)
+                        await center.refreshDevices(userInitiated: false)
                         try require(exists("wifi") && center.connected.count == 1 && center.connected.first === usb,
                                     "shared HDC was removed or immediately returned")
                         await center.enableWireless(from: usb.device)
@@ -362,7 +414,7 @@ extension Regression {
     static func harmonyShutdown(_ work: URL) async throws {
         let fm = FileManager.default
         let key = "192.0.2.4:5555"
-        for mode in ["existing", "replacement", "pending", "reassigned", "drop-offline"] {
+        for mode in ["existing", "replacement", "pending", "reassigned", "drop-offline", "shared-exit", "shared-detach", "idle-loss"] {
             let dir = work.appendingPathComponent("hdc-" + mode)
             try fm.createDirectory(at: dir, withIntermediateDirectories: false)
             let path = dir.appendingPathComponent("hdc")
@@ -373,6 +425,8 @@ extension Regression {
             try mark("no-usb")
             if mode == "existing" { try mark("wifi") }
             if mode == "pending" { try mark("delayed") }
+            var otherClient: DeviceLease?
+            defer { withExtendedLifetime(otherClient) {} }
             let connection = Task { await center.connectHarmonyWireless(address: key) }
             if mode == "pending" {
                 let marker = dir.appendingPathComponent("opening")
@@ -384,6 +438,23 @@ extension Regression {
                 await connection.value
                 try require(center.wirelessSuccess && center.selected?.device.hdcOwned == (mode != "existing"),
                             "wrong HDC ownership")
+                if mode.hasPrefix("shared-"), let wifi = center.selected {
+                    otherClient = try DeviceLease(wifi.device.physicalID)
+                    if mode == "shared-detach" {
+                        await center.disconnect(wifi.device)
+                        await center.refreshDevices(userInitiated: false)
+                        try require(center.connected.isEmpty, "manually detached HDC link reattached")
+                    }
+                }
+                if mode == "idle-loss", let wifi = center.selected {
+                    try fm.removeItem(at: dir.appendingPathComponent("wifi"))
+                    await center.refreshDevices(userInitiated: false)
+                    try require(wifi.connection == .checking && !fm.fileExists(atPath: dir.appendingPathComponent("wifi").path),
+                                "idle miss discarded the selection or initiated a connection")
+                    try mark("wifi")
+                    await center.refreshDevices(userInitiated: false)
+                    try require(wifi.connection == .online && center.selected === wifi, "transient loss replaced selection")
+                }
                 if mode == "drop-offline", let wifi = center.selected {
                     try mark(mode)
                     await center.disconnect(wifi.device)
@@ -397,15 +468,14 @@ extension Regression {
                     for _ in 0..<75 where source.history.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
                     let original = source.device.hardwareSerial
                     try mark("unidentified")
-                    await center.refreshDevices(includeDetached: false)
+                    await center.refreshDevices()
                     try require(source.connection == .checking && original != nil && source.device.hardwareSerial == original,
                                 "temporary HDC identity failure erased prior identity")
                     try mark("replacement")
                     try fm.removeItem(at: dir.appendingPathComponent("unidentified"))
-                    await center.refreshDevices(includeDetached: false)
+                    await center.refreshDevices()
                     try require(!source.running && center.records.first === source && source.hasUnexportedChanges &&
-                                center.connected.first?.device.hardwareSerial != original &&
-                                center.connected.first?.hasRecording == false, "another handset took over an HDC recording")
+                                center.connected.isEmpty && center.pendingDevices.count == 1, "another handset took over an HDC recording")
                 }
             }
             await center.beginShutdown().value

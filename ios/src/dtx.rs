@@ -234,6 +234,15 @@ impl Dtx {
     pub async fn stop(&mut self, channel: u32) {
         let _ = self.send(channel, "stop", &[], false).await;
     }
+
+    pub async fn graphics(&mut self, channel: u32, enabled: bool) -> Result<()> {
+        if enabled {
+            self.send(channel, "startSamplingAtTimeInterval:", &[json!(0.0)], true).await?;
+        } else {
+            self.send(channel, "stopSampling", &[], false).await?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -314,14 +323,21 @@ mod tests {
             let frame = packet(FRAMES.wrapping_neg(), 0, &[1, 2, 3, 4], Some(10));
             let system = packet(SYSMON.wrapping_neg(), 0, b"sample", None);
             let pid = packet(CONTROL, 1, &archive::encode(&json!(9)).unwrap(), None);
-            server
-                .write_all(&[frame, system, pid].concat())
-                .await
-                .unwrap();
+            // Split a reply across the soft deadline, mid-header. Restarting
+            // the read instead of resuming it would corrupt the packet.
+            server.write_all(&[frame, system].concat()).await.unwrap();
+            server.write_all(&pid[..11]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            server.write_all(&pid[11..]).await.unwrap();
         };
         let args = [json!("org.example.game")];
         let (result, ()) = tokio::join!(
-            dt.call(CONTROL, "processIdentifierForBundleIdentifier:", &args),
+            async {
+                let query = dt.call(CONTROL, "processIdentifierForBundleIdentifier:", &args);
+                tokio::pin!(query);
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(5), &mut query).await.is_err());
+                query.await
+            },
             operation
         );
         assert_eq!(result.unwrap(), 9);

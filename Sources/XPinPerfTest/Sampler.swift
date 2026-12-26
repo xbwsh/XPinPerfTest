@@ -7,7 +7,11 @@ struct Reading: Codable, Sendable {
     var batteryFlowWatts: Double? = nil
     var currentScale: BatteryUnits.Scale? = nil
 
+    var temperatureC: Double?
     var rawPower: BatteryUnits.Raw?
+    // Exact capture times are optional for legacy records and older devices.
+    var batteryPolls: [BatteryPoll]?
+    var appleBattery: AppleBattery?
 
     func scaledPower(dualCell: Bool) -> Reading {
         var result = self
@@ -25,7 +29,7 @@ struct Reading: Codable, Sendable {
 struct Sample: Identifiable, Codable, Sendable {
     var id: Int
     var seconds: Double
-    let fps: Reading
+    var fps: Reading
     let fpsRevision: Int
     let cpu: Reading
     var lowFPS = Reading(detail: "等待应用呈现帧")
@@ -34,9 +38,37 @@ struct Sample: Identifiable, Codable, Sendable {
     // Keep the capture clock independent from the editable display timeline.
     var frameIntervalsNS: [Int64]? = nil
     var continuousAndroidIntervals: Bool? = nil
+    var continuousIOSIntervals: Bool? = nil
+
+    func acceptsInterval(_ ns: Int64) -> Bool {
+        ns > 0 && (ns <= 3_000_000_000 || continuousAndroidIntervals == true || continuousIOSIntervals == true)
+    }
     var frameSegment = 0
     var capturedAt: Date? = nil
     var followsCut = false
+    var extraValues: [String: Double]?
+    subscript(metric: OptionalMetric) -> Reading {
+        let value = extraValues?[metric.rawValue]
+        return Reading(value: value, detail: metric == .lowTail
+            ? (value == nil ? "等待 1,000 个有效帧间隔" : "全程累计 · 最慢 0.1% 帧间隔")
+            : "当前采样周期 · 应用呈现帧")
+    }
+    var peakMS: Double?
+    var jankCount: Int?
+    var frameTime: Reading { Reading(value: peakMS, detail: "各采样点最大帧间隔 · 红线标记卡顿") }
+    var temperature: Reading { Reading(value: batteryCelsius, detail: batteryCelsius == nil ? "当前设备未提供已验证温度" : "电池温度") }
+    var batchInfo: FrameBatchInfo?
+    // nil identifies older recordings that predate per-metric choices.
+    var cpuRequested: Bool?
+    var temperatureRequested: Bool?
+    var profile: String?
+    var receivedAt: Date?
+    var powerSequence: UInt64?
+    var powerUpdatedAt: UInt64?
+    var applicationPID: Int?
+    var applicationExecutable: String?
+    var batteryCelsius: Double?
+    var delivery: DeliveryInfo?
     var wirelessGap: Bool? = nil
 
     func sameFrameSegment(as previous: Sample) -> Bool {
@@ -44,9 +76,20 @@ struct Sample: Identifiable, Codable, Sendable {
     }
 }
 
+enum OptionalMetric: String, CaseIterable, Sendable {
+    case cpu = "整机 CPU", temperature = "电池温度"
+    case frameTime = "帧时间峰值", lowTail = "0.1% Low"
+    case jank = "Jank", bigJank = "BigJank", stutter = "卡顿率"
+    case p95 = "P95 帧时间", p99 = "P99 帧时间", p999 = "P99.9 帧时间"
+}
+
+extension Reading {
+    static let disabled = Reading(detail: "未开启采集")
+}
+
 protocol PollingSampler: Actor {
     func resetSamplingState()
-    func readings(layer: String?, revision: Int) async -> (frames: FrameReadings, cpu: Reading, power: Reading)
+    func readings(layer: String?, revision: Int, metrics: Set<OptionalMetric>) async -> (frames: FrameReadings, cpu: Reading, power: Reading)
 }
 
 actor Sampler: PollingSampler {
@@ -67,15 +110,16 @@ actor Sampler: PollingSampler {
         self.package = package
     }
 
-    func readings(layer: String?, revision: Int) async -> (frames: FrameReadings, cpu: Reading, power: Reading) {
+    func readings(layer: String?, revision: Int, metrics: Set<OptionalMetric>) async -> (frames: FrameReadings, cpu: Reading, power: Reading) {
         if frameRevision != revision || manualLayer != layer {
             frameRevision = revision
             manualLayer = layer
             resetFrames()
         }
         let frames = batch.take()
-        async let cpu = self.cpu()
-        async let power = self.power()
+        if !metrics.contains(.cpu) { cpuBaseline = nil }
+        async let cpu: Reading = metrics.contains(.cpu) ? self.cpu() : .disabled
+        async let power = self.power(temperature: metrics.contains(.temperature))
         return await (frames, cpu, power)
     }
 
@@ -136,15 +180,19 @@ actor Sampler: PollingSampler {
         return (layer, times)
     }
 
+    static func ownsLayer(_ name: String, package: String) -> Bool {
+        guard !package.isEmpty, let match = name.range(of: package) else { return false }
+        let before = match.lowerBound == name.startIndex ? nil : name[name.index(before: match.lowerBound)]
+        let after = match.upperBound == name.endIndex ? nil : name[match.upperBound]
+        let isPackageCharacter: (Character) -> Bool = { $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }
+        return (before.map { !isPackageCharacter($0) } ?? true)
+            && (after.map { !isPackageCharacter($0) } ?? true)
+    }
+
     static func layers(adb: ADB, device: String, package: String) async throws -> [String] {
         let output = try await adb.shell(device, "dumpsys SurfaceFlinger --list", timeout: 8)
-        let names = output.split(separator: "\n").map(Self.layerName).filter { name in
-            guard let match = name.range(of: package) else { return false }
-            let before = match.lowerBound == name.startIndex ? nil : name[name.index(before: match.lowerBound)]
-            let after = match.upperBound == name.endIndex ? nil : name[match.upperBound]
-            let isPackageCharacter: (Character) -> Bool = { $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }
-            return (before.map { !isPackageCharacter($0) } ?? true)
-                && (after.map { !isPackageCharacter($0) } ?? true)
+        let names = output.split(separator: "\n").map(Self.layerName).filter {
+            ownsLayer($0, package: package)
         }
         var seen: Set<String> = []
         return names.reversed().filter { seen.insert($0).inserted }.sorted {
@@ -212,23 +260,50 @@ actor Sampler: PollingSampler {
         }
     }
 
-    func power() async -> Reading {
+    func power(temperature: Bool) async -> Reading {
         do {
             let output = try await adb.shell(device, """
+                read -r uptime rest < /proc/uptime 2>/dev/null && echo "XPIN_BOOT=$uptime"
                 dumpsys battery 2>/dev/null
                 cur=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)
                 echo "XPIN_CURRENT=$cur"
-                [ -n "$cur" ] || echo "XPIN_CURRENT_NOW=$(dumpsys battery get -f current_now 2>/dev/null)"
+                [ -n "$cur" ] || echo "XPIN_CURRENT_NOW=$(dumpsys battery get current_now 2>/dev/null)"
                 echo "XPIN_VOLTAGE=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)"
                 echo "XPIN_CURRENT_AVG=$(dumpsys battery get current_average 2>/dev/null)"
                 """, timeout: 8)
-            return Self.batteryReading(output, units: &batteryUnits)
+            var value = Self.parsePower(output, temperature: temperature, units: &batteryUnits)
+            if let line = output.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("XPIN_BOOT=") }),
+               let t = Double(line.dropFirst("XPIN_BOOT=".count)) {
+                value.tagAndroidPower(at: t)
+            }
+            return value
         } catch {
             return Reading(detail: error.localizedDescription)
         }
     }
 
-    static func batteryReading(_ output: String, units: inout BatteryUnits) -> Reading {
+    static func parsePower(_ output: String, temperature: Bool, units: inout BatteryUnits,
+                           timestamp: Double = ProcessInfo.processInfo.systemUptime) -> Reading {
+        var result = Self.batteryReading(output, units: &units, timestamp: timestamp)
+        guard temperature else { return result }
+        for line in output.components(separatedBy: .newlines) {
+            let fields = line.components(separatedBy: ":").map { $0.trimmingCharacters(in: .whitespaces) }
+            if fields.count == 2, fields[0] == "temperature", let raw = Double(fields[1]), (-400...1000).contains(raw) {
+                result.temperatureC = raw / 10
+            }
+        }
+        return result
+    }
+
+    static func batteryReading(_ output: String, units: inout BatteryUnits,
+                               timestamp: Double = ProcessInfo.processInfo.systemUptime) -> Reading {
+        if output.contains("XPIN_BATTERY_ERROR=") {
+            return Reading(detail: output.contains("XPIN_BATTERY_ERROR=timeout")
+                ? "电池读取超时" : "电池读取失败")
+        }
+        if output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return Reading(detail: "设备未返回电池数据")
+        }
         var fields: [String: String] = [:]
         var sysCurrent: Double?
         var sysVoltage: Double?
@@ -259,15 +334,10 @@ actor Sampler: PollingSampler {
             fields[key]?.lowercased() == "true"
         }
 
-        var volts: Double?
-        if let voltage = number("voltage"), (2_500...12_000).contains(voltage) {
-            volts = voltage / 1_000
-        } else if let raw = sysVoltage {
-            // Some vendors put a meaningless placeholder (e.g. 4) in dumpsys voltage.
-            let converted = raw > 100_000 ? raw / 1_000_000 : raw / 1_000
-            if (2.5...12.0).contains(converted) { volts = converted }
-        }
-
+        let reported = number("voltage")
+        // Whole volts in dumpsys can be a truncated mV value. Prefer
+        // the precise hardware node and ignore out-of-range sentinels.
+        let volts = BatteryUnits.volts(sysVoltage) ?? BatteryUnits.volts(reported)
         let status = fields["status"].flatMap(Int.init)
         let external = flag("ac powered") || flag("usb powered") || flag("wireless powered")
             || status == 4 || status == 5
@@ -276,57 +346,32 @@ actor Sampler: PollingSampler {
             (.service, batteryCurrent), (.average, batteryAverage),
             (.dump, number("current now") ?? number("current_now")),
         ]
+        guard let volts else { return Reading(detail: "设备未返回有效电压") }
         var pending: BatteryUnits.Raw?
-        var amperes: Double?
-        var scale: BatteryUnits.Scale?
         for (source, value) in sources {
-            guard let raw = value, raw.isFinite, raw != 0 else { continue }
-            if let volts, source != .sysfs, abs(raw) <= 50_000_000 {
-                let reading = BatteryUnits.Raw(source: source, current: raw, volts: volts, external: external,
-                                               charging: status == 2, inferredStatus: status == nil || status == 1)
-                if units.convert(raw, from: source) != nil, let scale = units.scale(for: source) {
-                    return reading.resolved(microamps: scale.microamps)
-                }
+            guard let raw = value, raw.isFinite, raw != 0, abs(raw) <= 50_000_000 else { continue }
+            let reading = BatteryUnits.Raw(source: source, current: raw, volts: volts, external: external,
+                                           charging: status == 2, inferredStatus: status == nil || status == 1)
+            let microamps: Bool?
+            if source == .sysfs {
+                microamps = units.sysfsScale(raw, voltage: sysVoltage, reported: reported,
+                    reference: number("battery current") ?? batteryCurrent ?? number("current now"),
+                    counter: status == 3 && !external ? number("charge counter") : nil, time: timestamp)
+            } else {
+                _ = units.convert(raw, from: source)
+                microamps = units.scale(for: source)?.microamps
+            }
+            guard let microamps else {
                 if pending == nil { pending = reading }
                 continue
             }
-            amperes = units.convert(raw, from: source)
-            if amperes != nil { scale = units.scale(for: source); break }
+            let result = reading.resolved(microamps: microamps)
+            if result.value != nil || result.batteryFlowWatts != nil { return result }
+            // Keep the original reading if the provisional scale exceeded the power limit.
+            if pending == nil { pending = reading }
         }
-
-        let flow = volts.flatMap { voltage in amperes.map { voltage * $0 } }
-        let undeterminedStatus = status == nil || status == 1
-        let charging = status == 2 || (undeterminedStatus && (flow ?? 0) > 0)
-        let watts = flow.map { abs($0) }.flatMap { $0.isFinite && $0 <= (external || charging ? 150 : 40) ? $0 : nil }
-
-        if let pending, amperes == nil {
-            return Reading(detail: "等待确认电流单位", rawPower: pending)
-        }
-        return powerReading(charging: charging, external: external, watts: watts,
-                            missing: volts == nil && amperes == nil, scale: scale)
-    }
-
-    private static func powerReading(charging: Bool, external: Bool, watts: Double?,
-                                     missing: Bool, scale: BatteryUnits.Scale?) -> Reading {
-        if charging {
-            if let watts {
-                return Reading(detail: "充电中 · 电池净功率", batteryFlowWatts: watts, currentScale: scale)
-            }
-            return Reading(detail: "充电中", currentScale: scale)
-        }
-        if external {
-            if let watts {
-                return Reading(detail: "外接供电 · 电池净功率", batteryFlowWatts: watts, currentScale: scale)
-            }
-            return Reading(detail: "外接供电", currentScale: scale)
-        }
-        if let watts {
-            return Reading(value: watts, detail: "电池放电 · 整机估算", currentScale: scale)
-        }
-        if missing {
-            return Reading(detail: "设备未返回电池数据")
-        }
-        return Reading(detail: "无法确定有效电池电流或单位", currentScale: scale)
+        if let pending { return Reading(detail: "等待确认电流单位", rawPower: pending) }
+        return Reading(detail: external ? "外接供电" : "设备未返回有效电流")
     }
 
 }
@@ -345,6 +390,7 @@ struct AndroidFrameBatch {
     private var intervals: [Int64] = []
     private var segment = 0
     private var gap = false
+    private var info = FrameBatchInfo(source: "SurfaceFlinger")
     private var status = Reading(detail: "正在建立采样基线")
 
     mutating func reset() {
@@ -367,43 +413,110 @@ struct AndroidFrameBatch {
             return
         }
         status = Reading(value: 0, detail: "SurfaceFlinger · 无新画面帧", layer: source)
+        info.repeated += times.prefix(while: { $0 <= previous }).count
         guard latest > previous else { return }
         let fresh = times.drop(while: { $0 < previous })
         if fresh.first != previous {
             gap = true
+            info.breakAt(intervals.count)
             status = Reading(detail: "SurfaceFlinger · 帧窗口不连续", layer: source)
         }
         // Even a very long interval is real evidence when both endpoints
         // are adjacent in this window. Never trim by duration or target FPS.
-        for (a, b) in zip(fresh, fresh.dropFirst()) { intervals.append(b - a) }
+        for (a, b) in zip(fresh, fresh.dropFirst()) {
+            intervals.append(b - a)
+            info.ends.append(b)
+        }
     }
 
     mutating func take() -> FrameReadings {
         defer {
             intervals = []
             gap = false
+            info = FrameBatchInfo(source: "SurfaceFlinger")
             status = Reading(detail: "等待新的 SurfaceFlinger 数据", layer: layer)
         }
         guard !intervals.isEmpty else {
-            return FrameReadings(fps: status, intervals: [], segment: segment)
+            return FrameReadings(fps: status, intervals: [], segment: segment, info: info)
         }
         let span = intervals.reduce(0.0) { $0 + Double($1) }
         let fps = Reading(value: Double(intervals.count) * 1e9 / span,
                           detail: gap ? "SurfaceFlinger · 帧窗口不连续，仅统计可用帧" : "SurfaceFlinger · 画面呈现速率",
                           layer: layer)
-        return FrameReadings(fps: fps, intervals: intervals, segment: segment)
+        return FrameReadings(fps: fps, intervals: intervals, segment: segment, info: info)
     }
 }
 
 struct FrameReadings: Sendable {
-    let fps: Reading
+    var fps: Reading
     let intervals: [Int64]
     let segment: Int
+    var info: FrameBatchInfo?
 }
 
 /// Keep a separate scale per source for the lifetime of one sampler.
 /// Linux power_supply exports µA. Some vendor BatteryService fields use mA.
 struct BatteryUnits {
+    static func volts(_ raw: Double?) -> Double? {
+        guard let raw, raw.isFinite else { return nil }
+        switch raw {
+        case 2_500_000...12_000_000: return raw / 1_000_000
+        case 2_500...12_000: return raw / 1_000
+        case 2.5...12 where raw != raw.rounded(): return raw
+        default: return nil
+        }
+    }
+
+    private var sysfsMicroamps: Bool?
+    private var baseline: (time: Double, charge: Double, sum: Double, count: Int)?
+    // Units are per recording and per source. A small reading alone can
+    // be either mA or a genuine idle current in µA.
+    mutating func sysfsScale(_ raw: Double, voltage: Double?, reported: Double?,
+                             reference: Double?, counter: Double?, time: Double) -> Bool? {
+        let current = abs(raw)
+        if current >= 100_000 { sysfsMicroamps = true }
+        if let sysfsMicroamps { return sysfsMicroamps }
+        let millivolts = voltage.map { (2500...12000).contains($0) } ?? false
+        let truncated = reported.map { $0 == floor((voltage ?? 0) / 1000) } ?? false
+        if let reference, reference.isFinite, current <= 20_000 {
+            let ratio = abs(reference) / current
+            // A second source in µA, or a vendor mA field paired with
+            // a whole-volt service reading and an mV hardware node.
+            if (250...4000).contains(ratio) && abs(reference) >= 100_000 ||
+                (millivolts && truncated && (20...20_000).contains(abs(reference)) &&
+                 (0.125...8).contains(ratio)) {
+                sysfsMicroamps = false
+                return false
+            }
+        }
+        // A discharging charge counter is in µAh. Use it solely to
+        // choose a divisor, never as a substitute for instantaneous current.
+        guard let counter, counter.isFinite, counter > 0, time.isFinite else {
+            baseline = nil
+            return true
+        }
+        if var window = baseline, time > window.time, time - window.time <= 60, counter <= window.charge {
+            window.sum += current
+            window.count += 1
+            baseline = window
+            let elapsed = time - window.time
+            let drop = window.charge - counter
+            if elapsed >= 15, drop >= 1000, Double(window.count) >= elapsed * 0.7 {
+                let meanMA = drop * 3.6 / elapsed
+                let ratio = meanMA / (window.sum / Double(window.count))
+                if (0.2...5).contains(ratio), current <= 20_000 { sysfsMicroamps = false }
+                if (0.0002...0.005).contains(ratio) { sysfsMicroamps = true }
+                baseline = nil
+            }
+        } else {
+            baseline = (time, counter, current, 1)
+        }
+        // Ambiguous mV nodes with a live counter can be resolved later.
+        if let sysfsMicroamps { return sysfsMicroamps }
+        if millivolts && (20...20_000).contains(current) { return nil }
+        return true
+    }
+
     enum Source: String, Codable, Sendable { case sysfs, vendor, service, average, dump }
     struct Scale: Codable, Sendable {
         let source: Source
@@ -498,12 +611,14 @@ struct SlowFrames: Sendable {
         }
     }
 
+    private let divisor: Int
+    init(tail: Int = 100) { divisor = tail }
     private var slow = MinHeap()
     private var other = MinHeap() // Negative durations put the longest at the root.
     private var sum: Int64 = 0
 
     mutating func add(_ nanoseconds: Int64) {
-        let target = (slow.count + other.count) / 100 + 1
+        let target = (slow.count + other.count) / divisor + 1
         if let cutoff = slow.first, nanoseconds > cutoff {
             let displaced = slow.removeFirst()
             sum += nanoseconds - displaced
@@ -520,7 +635,7 @@ struct SlowFrames: Sendable {
     }
 
     var lowFPS: Double? {
-        guard slow.count + other.count >= 100, sum > 0 else { return nil }
+        guard slow.count + other.count >= divisor, sum > 0 else { return nil }
         return Double(slow.count) * 1_000_000_000 / Double(sum)
     }
 }
@@ -529,6 +644,7 @@ struct FrameWindow {
     private var lastTime: Int64?
     private var layer: String?
     private(set) var segment = 0
+    private(set) var info = FrameBatchInfo(source: "RenderService")
     private(set) var lostOverlap = false
 
     mutating func reset() {
@@ -540,6 +656,7 @@ struct FrameWindow {
 
     mutating func add(_ times: [Int64], layer newLayer: String) -> [Int64] {
         lostOverlap = false
+        info = FrameBatchInfo(source: "RenderService")
         guard let latest = times.last, let earliest = times.first else { return [] }
         defer { lastTime = latest }
         guard layer == newLayer, let previous = lastTime, latest >= previous else {
@@ -550,12 +667,17 @@ struct FrameWindow {
         }
         // Never invent an interval across a rolled-over buffer.
         lostOverlap = previous < earliest
+        info.repeated = times.prefix(while: { $0 <= previous }).count
+        if lostOverlap { info.breakAt(0) }
         var prior: Int64? = lostOverlap ? nil : previous
         var durations: [Int64] = []
         durations.reserveCapacity(times.count)
         for time in times where time > previous {
             if let prior, time > prior, time - prior <= 3_000_000_000 {
                 durations.append(time - prior)
+                info.ends.append(time)
+            } else if prior != nil {
+                info.breakAt(durations.count)
             }
             prior = time
         }

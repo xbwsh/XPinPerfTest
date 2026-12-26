@@ -23,6 +23,33 @@ pub fn flag(v: &P) -> Option<bool> {
 }
 
 fn reading(info: Option<&Dictionary>) -> Value {
+    let mut data = measurement(info);
+    if let Some(d) = info
+        && data.get("deviceWatts").is_some()
+    {
+        // Keep the original units. A full-charge estimate in mAh cannot be
+        // used as the battery's energy capacity in Wh.
+        for (field, key) in [("InstantAmperage", "batteryCurrentMA"), ("Voltage", "batteryVoltageMV")] {
+            if let Some(n) = d.get(field).and_then(number) {
+                data[key] = n.into();
+            }
+        }
+        let full = d.get("FullChargeCapacity").or_else(|| {
+            d.get("BatteryData")?.as_dictionary()?.get("FullChargeCapacity")
+        });
+        if let Some(n) = full.and_then(number).filter(|n| (500.0..=50_000.0).contains(n)) {
+            data["batteryCapacityMAH"] = n.into();
+        }
+    }
+    if let Some(stamp) = info.and_then(|d| d.get("UpdateTime")).and_then(number)
+        .filter(|v| *v > 0. && *v < 9_007_199_254_740_992. && v.fract() == 0.)
+    {
+        data["powerUpdatedAt"] = (stamp as u64).into();
+    }
+    data
+}
+
+fn measurement(info: Option<&Dictionary>) -> Value {
     let Some(info) = info else {
         return json!({"powerStatus":"设备未返回电池数据"});
     };
@@ -56,7 +83,7 @@ impl Power {
     pub fn sample(&self, now: Instant, since: Instant) -> Value {
         match &self.0 {
             Some((start, value))
-                if *start >= since && now.duration_since(*start) <= Duration::from_secs(6) =>
+                if *start >= since && *start <= now && now.duration_since(*start) <= Duration::from_secs(6) =>
             {
                 value.clone()
             }
@@ -67,6 +94,7 @@ impl Power {
 
 pub async fn track(provider: crate::Provider, output: watch::Sender<Power>) {
     let mut client = None;
+    let mut sequence = 0u64;
     loop {
         let started = Instant::now();
         let result = timeout(Duration::from_secs(5), async {
@@ -80,12 +108,14 @@ pub async fn track(provider: crate::Provider, output: watch::Sender<Power>) {
                 .await
         })
         .await;
-        let (data, delay) = if let Ok(Ok(info)) = result {
+        let (mut data, delay) = if let Ok(Ok(info)) = result {
             (reading(info.as_ref()), 2)
         } else {
             client = None;
             (json!({"powerStatus":"电池诊断暂不可用"}), 4)
         };
+        sequence += 1;
+        data["powerSequence"] = sequence.into();
         if output.send(Power(Some((started, data)))).is_err() {
             break;
         }
@@ -105,8 +135,21 @@ mod tests {
         info.insert("ExternalConnected".into(), false.into());
         let v = reading(Some(&info));
         assert_eq!(v["deviceWatts"], 6.15);
+        assert_eq!(v["batteryCurrentMA"], -1500.0);
+        assert_eq!(v["batteryVoltageMV"], 4100.0);
+        assert!(v["batteryCapacityMAH"].is_null());
+        let mut extra = Dictionary::new();
+        extra.insert("FullChargeCapacity".into(), 4167i64.into());
+        info.insert("BatteryData".into(), extra.into());
+        assert_eq!(reading(Some(&info))["batteryCapacityMAH"], 4167.0);
+        assert!(v["powerUpdatedAt"].is_null());
+        info.insert("UpdateTime".into(), 1798190369i64.into());
+        assert_eq!(reading(Some(&info))["powerUpdatedAt"], 1798190369);
+        info.insert("UpdateTime".into(), (-1i64).into());
+        assert!(reading(Some(&info))["powerUpdatedAt"].is_null());
         info.insert("ExternalConnected".into(), true.into());
         assert_eq!(reading(Some(&info))["batteryFlowWatts"], -6.15);
+        assert!(reading(Some(&info))["batteryCurrentMA"].is_null());
         assert!(reading(Some(&info))["deviceWatts"].is_null());
         info.insert("IsCharging".into(), true.into());
         assert_eq!(reading(Some(&info))["powerStatus"], "充电中 · 电池净放电");

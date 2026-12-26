@@ -34,6 +34,7 @@ impl Encoder {
         let value = match v {
             Value::Null => return Ok(P::Uid(Uid::new(0))),
             Value::Bool(b) => P::Boolean(*b),
+            Value::Number(n) if n.is_f64() => P::Real(n.as_f64().context("DTX real")?),
             Value::Number(n) => n.as_i64().context("DTX integer")?.into(),
             Value::String(s) => P::String(s.clone()),
             Value::Array(items) => {

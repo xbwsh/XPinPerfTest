@@ -15,7 +15,8 @@ struct DeviceSidebar: View {
 
     var body: some View {
         let devices = center.sidebarMonitors
-        let checking = devices.filter { $0.connection == .checking }.count
+        let visible = devices.map(\.device) + center.sidebarPending
+        let checking = devices.filter { $0.connection == .checking || center.checkingLinks.contains($0.device) || center.missingLinks.contains($0.device) }.count
         let selection = center.selection
         let live = center.monitoring
         let records = center.records
@@ -31,17 +32,21 @@ struct DeviceSidebar: View {
                           devices: [center.displayName(for: monitor.device)], status: monitor.sidebarStatus,
                           keywords: [monitor.sidebarTitle(labels), monitor.recordedBundleID])
         }
-        DeviceSections(connected: devices.count - checking, checking: checking,
+        DeviceSections(connected: devices.count - checking, checking: checking, pending: center.sidebarPending.count,
                        peers: center.sidebarPeers, live: live.count, saved: saved,
-                       selection: selection, message: center.selected == nil ? "" : center.deviceMessage,
+                       selection: selection, message: center.sidebarMessage,
                        showHistory: $showHistory) {
-            rows(devices, connected: true)
+            rows(devices, among: visible)
+            ForEach(center.sidebarPending, id: \.self) { device in
+                PerformancePendingCard(center: center, device: device, visible: visible)
+                    .disabled(center.refreshing || center.wirelessBusy).sidebarTransition()
+            }
         } peer: { peer in
             WirelessHistoryRow(center: center, peer: peer)
         } browser: {
             HistoryBrowser(center: center)
         } monitoring: {
-            rows(live)
+            rows(live, among: visible, monitoring: true)
         } records: { monitor in
             SavedPerformanceRow(center: center, monitor: monitor, title: monitor.sidebarTitle(labels),
                                 name: center.displayName(for: monitor.device),
@@ -62,10 +67,10 @@ struct DeviceSidebar: View {
         }
     }
 
-    private func rows(_ monitors: [Monitor], connected: Bool = false) -> some View {
+    private func rows(_ monitors: [Monitor], among visible: [TestDevice], monitoring: Bool = false) -> some View {
         ForEach(monitors) { monitor in
-            let name = center.displayName(for: monitor.device)
-            if connected {
+            let name = monitor.device.cardName(among: visible)
+            if !monitoring {
                 ConnectedDeviceRow(center: center, monitor: monitor, name: name)
                     .sidebarTransition()
             } else {
@@ -74,6 +79,53 @@ struct DeviceSidebar: View {
                 }
                 .sidebarTransition()
             }
+        }
+    }
+}
+
+private struct PerformancePendingCard: View {
+    @ObservedObject var center: DeviceCenter
+    let device: TestDevice
+    let visible: [TestDevice]
+    @ViewState private var restartTarget: TestDevice?
+
+    var body: some View {
+        PendingDeviceCard(device, among: visible, requiresWiFi: true, otherStatus: center.localLinks.label(device), connect: {
+            Task {
+                if let peer = center.localLinks.candidate(device, in: center.sharedCandidates) {
+                    await center.reconnect(peer)
+                } else if device.isWireless { await center.connectPending(device) }
+                else { restartTarget = await center.switchPendingToWireless(device) }
+            }
+        }) {
+            if let usb = center.pendingDevices.first(where: {
+                !$0.isWireless && ($0 == device || $0.samePhone(as: device))
+            }) {
+                Menu {
+                    Button { Task { await center.connectPending(usb) } } label: {
+                        Label("有线连接", systemImage: "cable.connector")
+                    }
+                } label: {
+                    LinkMenuIcon(presented: false)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("更多连接方式 · \(device.cardName(among: visible))")
+                .help("有线连接")
+            }
+            if let id = ConnectionHistory.sidebarIdentity(device),
+               let peer = center.remembered.first(where: { $0.id == id }) ?? WirelessPeer.verified(device) {
+                ForgetDeviceButton(peer, blocked: center.wirelessBusy || center.refreshing) { center.forget(peer) }
+            }
+        }
+        .alert("开启 5555 端口并重启手机调试服务？", isPresented: Binding(
+            get: { restartTarget != nil }, set: { if !$0 { restartTarget = nil } }
+        ), presenting: restartTarget) { target in
+            Button("取消", role: .cancel) {}
+            Button("开启并重启", role: .destructive) {
+                Task { _ = await center.switchPendingToWireless(device, confirmed: target) }
+            }
+        } message: { target in
+            Text("「\(target.name)」未接受无线连接。继续会短暂中断这台设备的 USB 调试，可能影响其他采集工具。取消后可在「…」中选择「有线连接」。")
         }
     }
 }
@@ -164,13 +216,6 @@ private struct HistoryBrowser: View {
                     .onAppear { visible.insert(peer.id) }
                     .onDisappear { visible.remove(peer.id) }
             }
-            Divider()
-            Picker("空闲释放", selection: $center.idleMinutes) {
-                Text("不自动释放").tag(0)
-                ForEach([5, 10, 15, 30, 60], id: \.self) { Text("\($0) 分钟").tag($0) }
-            }
-            Text("仅释放本软件建立且已核实的无线连接。采集期间暂停释放和历史端口检测。")
-                .font(.caption).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
         }
         .padding(16).frame(width: 360, height: 460)
         .task(id: visible) {
@@ -187,8 +232,8 @@ private struct WirelessHistoryRow: View {
     @ObservedObject var center: DeviceCenter
     let peer: WirelessPeer
     var body: some View {
-        let status = ConnectionHistory.status(peer, last: center.availability[peer.id], detached: false)
-        HistoryCard(peer, status: status, blocked: center.wirelessBusy || center.refreshing,
+        let status = center.availabilityFor(peer)
+        HistoryCard(peer, status: status, usbStatus: center.localLinks.usbLabel(peer), blocked: center.wirelessBusy || center.refreshing,
                     perform: { action in Task { await center.historyAction(peer, action: action) } }, forget: { center.forget(peer) })
     }
 }
@@ -214,7 +259,7 @@ struct ConnectionGuide: View {
             }.frame(height: 120)
             Text(center.refreshing ? "正在查找设备" : "连接设备，开始监控")
                 .font(.system(size: 25, weight: .semibold))
-            Text("连接手机后查找设备，选择应用即可开始采集。")
+            Text("点击「转无线」或「无线连接」。如需有线测试，点「…」选择「有线连接」。")
                 .font(.system(size: 14)).foregroundStyle(muted).padding(.top, 10)
             HStack(spacing: 12) {
                 Button(action: search) {
@@ -237,12 +282,6 @@ struct ConnectionGuide: View {
             .background(panel, in: RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(hairline))
             .padding(.top, 44)
-            if !center.deviceMessage.isEmpty {
-                Text(center.deviceMessage)
-                    .font(.callout).foregroundStyle(warningColor).textSelection(.enabled)
-                    .multilineTextAlignment(.center).frame(maxWidth: 500)
-                    .padding(.top, 18)
-            }
         }
         .padding(.horizontal, 24)
         .padding(.bottom, 50)

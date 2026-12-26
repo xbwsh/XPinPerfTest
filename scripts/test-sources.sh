@@ -1,0 +1,2 @@
+# Shared by the standalone and cross-application regression suites.
+sources=(Sources/XPinPerfTest/{ADB,AppleReference,AppSettings,ChartScale,ChartTimeLabel,DeviceCenter,RecordingStore,RecordingTimeline,Export,CaptureDelivery,AndroidRecorder,FrameTrace,PowerCadence,PerfettoFrames,SmartPerf,MeasurementVerification,FrameVerification,FrameStatistics,FrameExport,FPSLayer,HDC,HarmonySampler,IOSBridge,MetricSeries,Monitor,Sampler,Subprocess,Updater,UpdateTransaction,WirelessHistory,WirelessADBServer}.swift)

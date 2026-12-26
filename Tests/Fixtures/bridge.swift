@@ -12,7 +12,8 @@ func emit(_ value: Any) throws {
 switch args.first {
 case "devices":
     let usb = [
-        "id": "phone", "platform": "iPhone", "transport": "USB", "state": "device", "model": "iPhone17,2 · iOS 27.3"
+        "id": "phone", "platform": "iPhone", "transport": "USB", "state": "device", "model": "iPhone19,7 · iOS 27.3",
+        "appleName": "iPhone18promax", "modelCode": "iPhone19,7"
     ]
     let wifi = FileManager.default.fileExists(atPath: root.appendingPathComponent("apple-wifi").path)
     var items = [usb]
@@ -28,9 +29,25 @@ case "devices":
     if args.contains("--only") { items = items.filter { $0["id"] == args.last } }
     try emit(["devices": items.filter { !excluded.contains($0["id"]!) }, "usbComplete": true, "wifiComplete": wifi])
 case "apps":
-    try emit([["id": "com.example.my-game", "name": "A&B 游戏"]])
+    try emit([["id": "com.example.my-game", "name": "A&B 游戏"],
+              ["id": "com.apple.Preferences", "name": "Settings"],
+              ["id": "com.apple.mobileslideshow", "name": "Photos", "version": "1.0"]])
 case "sample":
     precondition(args.contains("--frame-batches"))
+    if args.contains("com.example.recovery") {
+        try emit(["recovering": true, "status": "恢复通道"])
+        let resume = root.appendingPathComponent("resume-ios")
+        for _ in 0..<500 where !FileManager.default.fileExists(atPath: resume.path) {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        try emit(["elapsed": 7, "gameSegment": 2, "gameFPS": 60,
+                  "gameIntervalsNS": Array(repeating: 16_666_667, count: 100)])
+        try emit(["lookupPending": true, "status": "慢查询"])
+        try emit(["recovering": true, "status": "iPhone 进程查询响应较慢，正在等待…"])
+        try emit(["elapsed": 11, "gameSegment": 2, "confirmedLongIntervals": true, "gameIntervalsNS": [4_000_000_000]])
+        while readLine() != nil {}
+        exit(0)
+    }
     try emit(["status": "准备镜像"])
     Thread.sleep(forTimeInterval: 0.12)
     try emit([

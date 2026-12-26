@@ -117,6 +117,7 @@ case "$1" in
                 echo "XPIN_SERIAL=serial9"
                 printf '1: wlan0: <UP>\n    inet 192.0.2.3/24\n'
                 ;;
+            *'dumpsys battery'*) printf 'voltage: 4000\ntemperature: 328\nstatus: 3\nXPIN_CURRENT=-500000\n' ;;
             *getprop*)
                 case "$2" in
                     10|12|19) echo "XPIN_SERIAL=serial9" ;;
@@ -139,7 +140,6 @@ case "$1" in
                 echo 16666667
                 awk 'BEGIN {for(i=1; i<=125; i++) printf "0 %d 0\n", i*16666667}'
                 ;;
-            *'dumpsys battery'*) printf 'voltage: 4000\nstatus: 3\nXPIN_CURRENT=-500000\n' ;;
             *'/proc/stat'*) echo 'cpu 20 4 10 100 2' ;;
         esac
         ;;

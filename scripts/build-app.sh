@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ! -f ../XPinCore/build-output.sh || ! -f ../XPinCore/Sources/XPinCore/DebugHostLauncher.swift ]]; then
+    echo "需要同级 XPinCore 新版源码（含 build-output.sh 和 DebugHostLauncher.swift），v0.0.6 不兼容。" >&2
+    exit 1
+fi
 
 case "${1:-}" in
     --dev|--sync-dev) channel=development ;;
@@ -8,7 +12,8 @@ case "${1:-}" in
     *) echo "用法：$0 [--dev|--sync-dev]" >&2; exit 1 ;;
 esac
 ./scripts/build-app-catalog.sh
-mkdir -p dist
+source ../XPinCore/build-output.sh
+xpin_prepare_dist
 work=$(mktemp -d "$PWD/dist/.xpin-build.XXXXXXXX")
 dest="dist/XPinPerfTest.app"
 cleanup_build() {
@@ -74,14 +79,15 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>XPinBrandColor</key><string>blue</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.12</string>
-    <key>CFBundleVersion</key><string>12</string>
+    <key>CFBundleShortVersionString</key><string>0.0.13</string>
+    <key>CFBundleVersion</key><string>13</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>XPinPerfTest 需要访问本地网络，通过 Wi-Fi 发现并连接手机，并通过 Bonjour 检测其他 XPin 应用的采集状态。</string>
     <key>NSBonjourServices</key>
     <array>
+        <string>_adb._tcp</string>
         <string>_adb-tls-connect._tcp</string>
         <string>_adb-tls-pairing._tcp</string>
         <string>_adb._tcp</string>
@@ -103,6 +109,8 @@ if [[ "${1:-}" == --sync-dev ]]; then
 fi
 if [ -d "$dest" ]; then mv "$dest" "$work/previous.app"; fi
 mv "$app" "$dest"
+xpin_check_registration "${dest##*/}" "$work/registry" \
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 if [[ "$channel" == development ]]; then
     xcrun swift "$core_dir/install-dev.swift" "$dest"
 fi

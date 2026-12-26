@@ -158,6 +158,36 @@ impl SystemLoad {
     }
 }
 
+// Sysmontap sends differential rows. A missing PID in one row does not
+// establish an exit. Only a completed bundle lookup may change frame ownership.
+struct ProcessCheck {
+    next: Instant,
+}
+
+impl ProcessCheck {
+    fn due(&mut self, received: Instant, present: bool) -> bool {
+        if present {
+            self.next = received + Duration::from_secs(2);
+        }
+        !present && received >= self.next
+    }
+}
+
+// Keep the recording clock across fresh tunnels, never frame or power state.
+#[derive(Default)]
+struct Continuity {
+    last: Option<(Instant, f64)>,
+    segment: u64,
+}
+
+impl Continuity {
+    fn resume_at(&self, received: Instant) -> f64 {
+        self.last.map_or(0., |(then, elapsed)| {
+            elapsed + received.saturating_duration_since(then).as_secs_f64()
+        })
+    }
+}
+
 struct Stream {
     app: App,
     clock: SamplingClock,
@@ -166,9 +196,33 @@ struct Stream {
     trace: Option<Trace>,
     pid: Option<u64>,
     pid_at: usize,
-    lookup_at: Instant,
+    foreground_at: Option<usize>,
+    lookup: ProcessCheck,
+    offset: f64,
     origin: Instant,
     battery_since: Instant,
+}
+
+// Keep each system-counter prefix attached to its process row. Do not
+// reorder an incomplete or untimed group, or carry a CPU value to a new PID.
+fn ordered_rows(rows: &[Value]) -> Vec<&Value> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for (i, row) in rows.iter().enumerate() {
+        if !row["Processes"].is_object() { continue; }
+        let Some(t) = row["EndMachAbsTime"].as_u64().filter(|v| *v > 0) else {
+            return rows.iter().collect();
+        };
+        groups.push((t, &rows[start..=i]));
+        start = i + 1;
+    }
+    groups.sort_by_key(|(time, _)| *time);
+    groups.dedup_by_key(|(time, _)| *time);
+    groups.into_iter().flat_map(|(_, g)| g.iter()).chain(&rows[start..]).collect()
+}
+
+fn confirmed_foreground(process: Option<&Value>, field: Option<usize>) -> bool {
+    process.zip(field).is_some_and(|(entry, index)| entry[index].as_bool() == Some(true))
 }
 
 fn tap_failed(notice: &Value) -> bool {
@@ -182,9 +236,10 @@ impl Stream {
         phone: &mut crate::device::Phone,
         bundle: &str,
         batches: bool,
+        initial: bool,
     ) -> Result<(Self, Dtx)> {
         let app = App::lookup(p, bundle).await?;
-        let mut dt = crate::developer::instruments(phone).await?;
+        let mut dt = crate::developer::instruments(phone, initial).await?;
         dt.open(CONTROL, "processcontrol").await?;
         dt.open(INFO, "deviceinfo").await?;
         // Unsupported device clocks still allow arrival-order sampling.
@@ -202,7 +257,7 @@ impl Stream {
         let attrs: Vec<&str> = attrs
             .iter()
             .filter_map(Value::as_str)
-            .filter(|s| matches!(*s, "pid" | "cpuUsage" | "machSyscalls" | "unixSyscalls"))
+            .filter(|s| matches!(*s, "pid" | "isForeground" | "cpuUsage" | "machSyscalls" | "unixSyscalls"))
             .collect();
         let pid_at = attrs
             .iter()
@@ -216,11 +271,13 @@ impl Stream {
             "cpuUsage":true,"physFootprint":true,"sampleInterval":1000000000}),
         )
         .await?;
-        let supported = frames::supported(&phone.version);
-        let mut frames = Frames::new(supported, batches);
+        let foreground_at = attrs.iter().position(|key| *key == "isForeground");
+        let mut frames = Frames::for_device(
+            &phone.version, batches, tick.is_some(), foreground_at.is_some(),
+        );
         frames.select(pid);
         let mut trace = None;
-        if supported {
+        if frames.can_start() {
             if dt.open(FRAMES, "coreprofilesessiontap").await.is_ok()
                 && dt.start(FRAMES, frames::config()).await.is_ok()
             {
@@ -237,9 +294,11 @@ impl Stream {
                 trace,
                 pid,
                 pid_at,
+                foreground_at,
                 origin,
                 battery_since: origin,
-                lookup_at: origin + Duration::from_secs(2),
+                lookup: ProcessCheck { next: origin + Duration::from_secs(2) },
+                offset: 0.,
                 load: SystemLoad::default(),
                 clock: SamplingClock { tick, ..Default::default() },
             },
@@ -251,7 +310,9 @@ impl Stream {
         &mut self,
         dt: &mut Dtx,
         power: &watch::Receiver<Power>,
+        cpu_enabled: &watch::Receiver<bool>,
         resets: &mut watch::Receiver<u64>,
+        timeline: &mut Continuity,
     ) -> Result<()> {
         loop {
             let msg = dt.next().await?;
@@ -291,54 +352,91 @@ impl Stream {
                 continue;
             };
             let mut sampled = false;
-            for row in rows {
+            for row in ordered_rows(rows) {
                 let Some(processes) = row.get("Processes").and_then(Value::as_object) else {
-                    self.load.update(row);
+                    if *cpu_enabled.borrow() {
+                        self.load.update(row);
+                    } else {
+                        self.load = SystemLoad::default();
+                    }
                     continue;
                 };
+                if let (Some((last, _)), Some(end)) = (self.clock.anchor, row["EndMachAbsTime"].as_u64())
+                    && end > 0 && end <= last {
+                    self.load.cpu = None;
+                    continue;
+                }
                 sampled = true;
                 let cpu = self.load.cpu.take();
-                let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
+                let wall = SystemTime::now().duration_since(UNIX_EPOCH)?
+                    .saturating_sub(received.elapsed()).as_secs_f64();
                 if resets.has_changed().unwrap_or(false) {
                     let id = *resets.borrow_and_update();
                     let (_, end) = self.clock.sample(received, row["EndMachAbsTime"].as_u64());
                     self.frames.reset_at(end);
                     self.battery_since = received;
+                    self.offset = 0.;
+                    timeline.last = None;
                     self.clock = SamplingClock { tick: self.clock.tick, ..Default::default() };
                     // Discard the interval straddling the reset before acknowledging.
                     emit(&json!({"resetID":id}))?;
                     continue;
                 }
-                if received >= self.lookup_at {
-                    self.pid = crate::within(
-                        5, "查询 iPhone 应用进程", "请将目标应用保持在前台后重试", self.app.pid(dt),
-                    ).await?;
-                    self.frames.select(self.pid);
-                    self.lookup_at = Instant::now() + Duration::from_secs(2);
+                let process = self.pid.and_then(|pid| processes.values()
+                    .find(|entry| entry[self.pid_at].as_u64() == Some(pid)));
+                let present = process.is_some();
+                // A live PID alone cannot distinguish a stall from a suspended app.
+                let foreground = confirmed_foreground(process, self.foreground_at);
+                if self.clock.last.is_none() {
+                    self.offset = timeline.resume_at(received);
                 }
                 let (elapsed, end) = self.clock.sample(received, row["EndMachAbsTime"].as_u64());
+                self.frames.observe_foreground(end, foreground);
                 let end = self.clock.frame_boundary(elapsed, end);
-                let now = Instant::now();
+                let elapsed = self.offset + elapsed;
                 let mut event = self
                     .frames
-                    .sample(now.duration_since(self.origin).as_secs_f64(), end);
-                if let Value::Object(battery) = power.borrow().sample(now, self.battery_since) {
+                    .sample(received.saturating_duration_since(self.origin).as_secs_f64(), end);
+                if let Value::Object(battery) = power.borrow().sample(received, self.battery_since) {
                     event.as_object_mut().unwrap().extend(battery);
                 }
-                event["cpu"] = cpu.into();
+                if *cpu_enabled.borrow() { event["cpu"] = cpu.into(); }
+                if let Some((then, prev)) = timeline.last {
+                    let interval = received.saturating_duration_since(then).as_secs_f64();
+                    event["deliveryDelay"] = (interval - (elapsed - prev)).max(0.).into();
+                }
                 event["elapsed"] = elapsed.into();
                 event["sampledAt"] = wall.into();
                 event["gameSegment"] = self.frames.segment.into();
-                if let Some(pid) = self.pid
-                    && processes
-                        .values()
-                        .any(|entry| entry[self.pid_at].as_u64() == Some(pid))
-                {
+                if let Some(pid) = self.pid {
                     event["pid"] = pid.into();
+                    if let Some(name) = &self.app.executable {
+                        event["applicationExecutable"] = name.as_str().into();
+                    }
                 } else {
                     event["status"] = "请在 iPhone 上打开所选应用".into();
                 }
                 emit(&event)?;
+                timeline.last = Some((received, elapsed));
+                timeline.segment = self.frames.segment;
+                // Commit all measurements already received before waiting on a
+                // potentially slow process lookup, including the last real stall.
+                if self.lookup.due(received, present) {
+                    // Keep polling the SAME future across a slow reply. Cancelling
+                    // read_exact and reusing DTX could resume halfway into a packet.
+                    let query = self.app.pid(dt);
+                    tokio::pin!(query);
+                    self.pid = match timeout(Duration::from_secs(5), &mut query).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            // This is still the same DTX request, not a reopened session.
+                            emit(&json!({"status":"iPhone 进程查询响应较慢，正在等待…","lookupPending":true}))?;
+                            query.await?
+                        }
+                    };
+                    self.frames.select(self.pid);
+                    self.lookup.next = Instant::now() + Duration::from_secs(2);
+                }
             }
             if sampled {
                 return Ok(());
@@ -347,21 +445,44 @@ impl Stream {
     }
 }
 
-pub async fn run(target: &str, bundle: &str, batches: bool) -> Result<()> {
-    let mut phone = crate::device::open(target).await?;
-    let provider = phone.provider.clone();
-    let (mut stream, mut dt) = crate::within(
-        120, "准备 iPhone 采集环境", "请检查开发者模式及网络连接",
-        Stream::setup(&provider, &mut phone, bundle, batches),
-    )
-    .await?;
-    let (tx, rx) = watch::channel(Power::default());
+struct Capture {
+    // Retain the verified phone and its heartbeat for this connection only.
+    phone: crate::device::Phone,
+    stream: Stream,
+    dt: Dtx,
+}
+
+impl Capture {
+    async fn open(target: &str, bundle: &str, batches: bool, initial: bool) -> Result<Self> {
+        let mut phone = crate::device::open(target).await?;
+        let provider = phone.provider.clone();
+        let (stream, dt) = Stream::setup(&provider, &mut phone, bundle, batches, initial).await?;
+        Ok(Self { phone, stream, dt })
+    }
+
+    async fn stop(&mut self) {
+        let _ = timeout(Duration::from_secs(1), async {
+            if self.stream.trace.is_some() {
+                self.dt.stop(FRAMES).await;
+            }
+            self.dt.stop(SYSMON).await;
+        }).await;
+    }
+}
+
+pub async fn run(target: &str, bundle: &str, batches: bool, cpu: bool) -> Result<()> {
+    let (cpu_tx, cpu_enabled) = watch::channel(cpu);
     let (reset_tx, mut resets) = watch::channel(0);
-    let (stop, mut closed) = tokio::sync::oneshot::channel();
+    let (stop, closed) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         use std::os::unix::fs::FileTypeExt;
         if std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo()) {
             for line in std::io::stdin().lines().map_while(Result::ok) {
+                match line.trim() {
+                    "cpu on" => { cpu_tx.send_replace(true); continue; }
+                    "cpu off" => { cpu_tx.send_replace(false); continue; }
+                    _ => {}
+                }
                 if let Some(n) = line
                     .trim()
                     .strip_prefix("reset ")
@@ -373,33 +494,128 @@ pub async fn run(target: &str, bundle: &str, batches: bool) -> Result<()> {
             let _ = stop.send(());
         }
     });
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let result = tokio::select! {
-        _=term.recv()=>Ok(()),
-        Ok(())=&mut closed=>Ok(()),
-        _=power::track(provider,tx)=>Ok(()),
-        result=async{
-            loop {
-                crate::within(
-                    12, "等待 iPhone 采样数据", "请检查 USB 或 Wi-Fi 连接与开发者模式",
-                    stream.next_sample(&mut dt, &rx, &mut resets),
-                ).await?;
-            }
-        }=>result
-    };
-    let _ = timeout(Duration::from_secs(1), async {
-        if stream.trace.is_some() {
-            dt.stop(FRAMES).await;
+    // A CLI invocation may not have a control pipe. A dropped sender must
+    // not cause a completed oneshot to be polled again on the next attempt.
+    let closed = async {
+        if closed.await.is_err() {
+            std::future::pending::<()>().await;
         }
-        dt.stop(SYSMON).await;
-    })
-    .await;
-    result
+    };
+    tokio::pin!(closed);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut capture = tokio::select! {
+        _ = term.recv() => return Ok(()),
+        _ = &mut closed => return Ok(()),
+        result = crate::within(120, "准备 iPhone 采集环境", "请检查开发者模式及网络连接",
+            Capture::open(target, bundle, batches, true)) => result?,
+    };
+    let mut timeline = Continuity::default();
+    let mut attempts = 0;
+    loop {
+        let (tx, rx) = watch::channel(Power::default());
+        let provider = capture.phone.provider.clone();
+        let mut healthy = 0;
+        let failure = tokio::select! {
+            _ = term.recv() => None,
+            _ = &mut closed => None,
+            _ = power::track(provider, tx) => None,
+            error = async {
+                loop {
+                    let sample = capture.stream.next_sample(&mut capture.dt, &rx, &cpu_enabled, &mut resets, &mut timeline);
+                    match timeout(Duration::from_secs(12), sample).await {
+                        Ok(Ok(())) => {
+                            // A channel that repeatedly drops after its first
+                            // packet must not cause an endless reconnection loop.
+                            healthy += 1;
+                            if healthy >= 3 {
+                                attempts = 0;
+                            }
+                        }
+                        Ok(Err(error)) => break error,
+                        Err(_) => break anyhow::anyhow!("等待 iPhone 采样数据超时"),
+                    }
+                }
+            } => Some(error),
+        };
+        capture.stop().await;
+        drop(capture);
+        let Some(mut error) = failure else { return Ok(()) };
+        // A cancelled read may have consumed part of a message. Always open a
+        // fresh, identity-checked connection on the original transport.
+        capture = loop {
+            ensure!(attempts < 2, "iPhone 采集通道恢复失败，请检查连接与开发者模式。最后一次错误：{error}");
+            attempts += 1;
+            emit(&json!({"status":format!("正在恢复 iPhone 采集通道（{attempts}/2）…"), "recovering":true}))?;
+            let result = tokio::select! {
+                _ = term.recv() => return Ok(()),
+                _ = &mut closed => return Ok(()),
+                result = async {
+                    tokio::time::sleep(Duration::from_secs(attempts)).await;
+                    crate::within(15, "恢复 iPhone 采集通道", "请检查连接",
+                        Capture::open(target, bundle, batches, false)).await
+                } => result,
+            };
+            match result {
+                Ok(mut next) => {
+                    next.stream.frames.segment = timeline.segment + 1;
+                    break next;
+                }
+                Err(reason) => error = reason,
+            }
+        };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn foreground_requires_positive_evidence_even_when_pid_is_live() {
+        let live = json!([7, true]);
+        assert!(confirmed_foreground(Some(&live), Some(1)));
+        assert!(!confirmed_foreground(Some(&live), None));
+        assert!(!confirmed_foreground(None, Some(1)));
+        for row in [json!([7, false]), json!([7]), json!([7, null]), json!([7, "true"])] {
+            assert!(!confirmed_foreground(Some(&row), Some(1)));
+        }
+    }
+
+    #[test]
+    fn live_process_skips_rpc_and_sparse_rows_do_not_imply_exit() {
+        let t = Instant::now();
+        let mut check = ProcessCheck { next: t };
+        for second in 0..300 {
+            assert!(!check.due(t + Duration::from_secs(second), true));
+        }
+        assert!(!check.due(t + Duration::from_secs(300), false));
+        assert!(check.due(t + Duration::from_secs(301), false));
+        assert!(!check.due(t + Duration::from_secs(302), true));
+    }
+
+    #[test]
+    fn fresh_tunnel_keeps_real_elapsed_gap_without_replaying_samples() {
+        let t = Instant::now();
+        let mut timeline = Continuity::default();
+        assert_eq!(timeline.resume_at(t), 0.);
+        timeline.last = Some((t, 91.5));
+        assert_eq!(timeline.resume_at(t + Duration::from_millis(6250)), 97.75);
+        timeline.last = None;
+        assert_eq!(timeline.resume_at(t + Duration::from_secs(12)), 0.);
+    }
+
+    #[test]
+    fn delayed_batches_preserve_counter_pairs_and_deduplicate() {
+        let row = |v| json!({"EndMachAbsTime":v, "Processes":{}});
+        let data = [json!({"cpu":2}),row(2),json!({"cpu":1}),row(1),row(2)];
+        let result = ordered_rows(&data);
+        assert_eq!(result.len(), 4);
+        assert_eq!(result[0]["cpu"],1);
+        assert_eq!(result[1]["EndMachAbsTime"],1);
+        assert_eq!(result[2]["cpu"],2);
+        let unknown = [row(2),json!({"Processes":{}}),row(1)];
+        assert_eq!(ordered_rows(&unknown)[0]["EndMachAbsTime"],2);
+    }
+
     #[test]
     fn delayed_and_missing_timestamps_keep_each_row() {
         let t = Instant::now();

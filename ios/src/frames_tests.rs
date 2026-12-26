@@ -130,6 +130,95 @@ fn reject_unknown_layouts_and_truncated_headers() {
 }
 
 #[test]
+fn compatible_layout_is_proven_per_pid_and_session_not_by_os_whitelist() {
+    for version in ["16.6", "18.2", "26.4", "27.2", "27.4", "28.0", "35.15.1"] {
+        let mut f = Frames::for_device(version, true, true, true);
+        assert!(f.can_start() && f.probe);
+        f.select(Some(7));
+        let mut t = Trace::default();
+        t.feed(&mut f, &header(), 1.).unwrap();
+        for i in 1..=3 {
+            let end = 100. + f64::from(i);
+            for j in 1..=60 {
+                let ts = end - 1. + f64::from(j) / 60.;
+                t.feed(&mut f, &event(17, ts), end).unwrap();
+                t.feed(&mut f, &event(28, ts + 0.004), end).unwrap();
+            }
+            f.observe_foreground(Some(end), true);
+            let out = f.sample(end, Some(end));
+            if i < 3 {
+                assert!(out.get("gameFPS").is_none() && out.get("gameIntervalsNS").is_none());
+            } else {
+                assert_eq!(out["frameProbeVerified"], true);
+                assert_eq!(out["gameIntervalsNS"].as_array().unwrap().len(), 59);
+                assert!((out["gameFPS"].as_f64().unwrap() - 60.).abs() < 0.01);
+            }
+        }
+        f.select(Some(8));
+        assert!(!f.verified);
+        series(&mut f, 8, 103., 60, 4.);
+        f.observe_foreground(Some(104.), false);
+        assert!(f.sample(4., Some(104.)).get("gameFPS").is_none());
+    }
+}
+
+#[test]
+fn compatible_probe_rejects_bad_clocks_unscoped_events_and_false_layouts() {
+    for (version, clock, foreground) in [
+        ("27.2", false, true), ("28.2", true, false), ("a.b", true, true),
+        ("27.3.bad", true, true), ("", true, true), ("15.4", true, true)
+    ] {
+        assert!(!Frames::for_device(version, true, clock, foreground).can_start());
+    }
+    for (offset, hz) in [(20., 60), (-40., 60), (0., 2000)] {
+        let mut f = Frames::for_device("28.0", true, true, true);
+        f.select(Some(7));
+        for i in 0..4 {
+            let start = 100. + f64::from(i);
+            series(&mut f, 7, start + offset, hz, start);
+            f.observe_foreground(Some(start + 1.), true);
+            assert!(f.sample(start, Some(start + 1.)).get("gameFPS").is_none());
+        }
+    }
+}
+
+#[test]
+fn foreground_without_frames_offers_a_diagnostic_but_never_an_fps_value() {
+    for version in ["27.3.1", "28.1"] {
+        let mut f = Frames::for_device(version, true, true, true);
+        f.select(Some(7));
+        for n in 0..7 {
+            let end = 100. + f64::from(n);
+            f.observe_foreground(Some(end), true);
+            let out = f.sample(end, Some(end));
+            assert!(out.get("gameFPS").is_none());
+            assert!(out.get("gameLowFPS").is_none());
+            assert_eq!(out["gameFPSStatus"].as_str().unwrap().contains("Instruments"), n >= 5);
+        }
+        f.observe_foreground(Some(107.), false);
+        let out = f.sample(107., Some(107.));
+        assert!(!out["gameFPSStatus"].as_str().unwrap().contains("Instruments"));
+    }
+}
+
+#[test]
+fn backwards_device_time_revokes_a_proven_layout() {
+    let mut f = Frames::for_device("28.0", true, true, true);
+    f.select(Some(7));
+    for i in 0..3 {
+        let start = 100. + f64::from(i);
+        series(&mut f, 7, start, 60, start);
+        f.observe_foreground(Some(start + 1.), true);
+        f.sample(start, Some(start + 1.));
+    }
+    assert!(f.verified);
+    f.observe_foreground(Some(102.), true);
+    assert!(!f.verified);
+    assert!(f.sample(103., Some(102.)).get("gameFPS").is_none());
+    assert!(f.window.is_empty() && f.pending.is_empty());
+}
+
+#[test]
 fn wifi_burst_split_by_device_clock_once() {
     let mut f = Frames::new(true, true);
     f.select(Some(7));
@@ -211,4 +300,60 @@ fn incremental_low_matches_sorted_slowest_percent_across_thresholds() {
             assert!((low.fps().unwrap() - expected).abs() < 1e-9);
         }
     }
+}
+
+#[test]
+fn delayed_lookup_keeps_real_stall_but_new_tunnel_does_not_bridge_it() {
+    let mut frames = Frames::new(true, true);
+    frames.select(Some(7));
+    series(&mut frames, 7, 100., 120, 1.);
+    frames.sample(1., Some(101.));
+    frames.select(Some(7));
+    frames.push(7, 101.706, 7.);
+    frames.push(7, 101.716, 7.);
+    let row = frames.sample(7., Some(102.));
+    assert_eq!(row["gameIntervalsNS"], json!([706_000_000, 10_000_000]));
+    assert!((35.9..36.2).contains(&row["gameFPS"].as_f64().unwrap()));
+    let mut fresh = Frames::new(true, true);
+    fresh.select(Some(7));
+    fresh.push(7, 102.1, 0.1);
+    fresh.push(7, 102.12, 0.1);
+    let row = fresh.sample(0.1, Some(103.));
+    assert_eq!(row["gameIntervalsNS"], json!([20_000_000]));
+    assert!(row["gameFPS"].is_null());
+}
+
+#[test]
+fn long_stall_needs_continuous_foreground_even_with_same_pid() {
+    for missing in [false, true] {
+        let mut frames = Frames::new(true, true);
+        frames.select(Some(7));
+        frames.observe_foreground(Some(99.), true);
+        frames.push(7, 100., 1.);
+        for i in 0..4 {
+            let end = 100. + i as f64;
+            frames.observe_foreground(Some(end), !(missing && i == 2));
+            frames.sample(1. + i as f64, Some(end));
+        }
+        frames.push(7, 104., 5.);
+        frames.observe_foreground(Some(104.), true);
+        let row = frames.sample(5., Some(104.));
+        let intervals = if missing { json!([]) } else { json!([4_000_000_000u64]) };
+        assert_eq!(row["gameIntervalsNS"], intervals);
+        assert_eq!(row["confirmedLongIntervals"].as_bool(), (!missing).then_some(true));
+    }
+}
+
+#[test]
+fn frame_batch_keeps_device_endpoints_and_local_breaks() {
+    let mut f = Frames::new(true, true);
+    f.select(Some(7));
+    for time in [1., 1.016, 1.032, 5., 5.125] {
+        f.push(7, time, 6.);
+    }
+    let sample = f.sample(6., Some(6.));
+    assert_eq!(sample["batchVersion"], 1);
+    assert_eq!(sample["frameCuts"], json!([2]));
+    assert_eq!(sample["frameEndsNS"], json!([1016000000,1032000000,5125000000u64]));
+    assert_eq!(sample["gameIntervalsNS"], json!([16000000,16000000,125000000]));
 }

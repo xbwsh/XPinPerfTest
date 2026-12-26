@@ -66,7 +66,7 @@ struct Dashboard: View {
                     SidebarSettings(checking: checkingUpdate || preparingUpdate) {
                         Task { await checkForUpdates(manual: true) }
                     }
-                    ConnectionDiagnosticsButton(empty: center.hasSearched && !center.refreshing && center.connected.isEmpty,
+                    ConnectionDiagnosticsButton(empty: center.hasSearched && !center.refreshing && center.connected.isEmpty && center.sidebarPending.isEmpty,
                                                 snapshot: center.diagnostics)
                     Spacer(minLength: 2)
                     Button {
@@ -153,6 +153,7 @@ struct Dashboard: View {
             AppArtwork.updateDock(newScheme)
         }
         .task { if automaticTasks { await center.discoverAtLaunch() } }
+        .task { if automaticTasks { await center.watchLocalLinks() } }
         .task(id: center.hasSearched ? center.running : nil) {
             if automaticTasks { await center.watchDevices() }
         }
@@ -207,7 +208,7 @@ struct Dashboard: View {
     }
 
     private func search() {
-        Task { await center.refreshDevices(includeDetached: true) }
+        Task { await center.refreshDevices() }
     }
 
     @ViewBuilder private var appIcon: some View {

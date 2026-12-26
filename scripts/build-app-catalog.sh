@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 
 mkdir -p .build
 "$jdk/bin/javac" --release 8 -classpath "$sdk/platforms/$platform/android.jar" \
-    -d "$work" android/XPinAppCatalog.java
+    -d "$work" android/XPinAppCatalog.java android/XPinRecorder.java android/XPinRing.java android/XPinCommand.java
 JAVA_HOME="$jdk" "$sdk/build-tools/$tools/d8" --min-api 26 \
-    --lib "$sdk/platforms/$platform/android.jar" --output "$work/catalog.zip" "$work/XPinAppCatalog.class"
+    --lib "$sdk/platforms/$platform/android.jar" --output "$work/catalog.zip" "$work"/*.class
 install -m 644 "$work/catalog.zip" .build/catalog.zip

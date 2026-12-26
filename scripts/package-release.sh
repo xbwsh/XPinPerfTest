@@ -13,6 +13,11 @@ if [[ "$(plutil -extract XPinBuildChannel raw "$app/Contents/Info.plist")" != re
     echo "开发版不能发布，请先用 ./scripts/build-app.sh 构建正式版" >&2
     exit 1
 fi
+core_version=$(plutil -extract Version raw "$app/Contents/Resources/XPinCoreVersion.plist")
+if [[ "$core_version" != "v$(cat ../XPinCore/VERSION)" ]]; then
+    echo "应用使用的核心版本为 $core_version，请使用对应正式版本的 XPinCore 重新构建。" >&2
+    exit 1
+fi
 arch=$(uname -m)
 codesign --verify --strict "$app"
 /usr/bin/lipo "$app/Contents/MacOS/XPinPerfTest" -verify_arch "$arch"
@@ -87,10 +92,12 @@ Harmony
 - 可按应用名、包名选择应用或读取前台应用。测量放电功耗请在 Wi-Fi 连接成功后拔掉 USB 线。
 
 监控和剪辑
-- 点击「查找设备」，选中设备和应用后开始采集。采集中的手机要先停止采集才能切换 USB 和 Wi-Fi，其他手机仍可同时监控。
+- 点击「查找设备」，手动连接目标手机，再选择应用并开始采集。切换 USB 和 Wi-Fi 前请先停止该手机的采集。
 - 在 Android、Harmony 的 USB 设备卡片上点「转无线」，必要时经确认后开启手机的 5555 调试端口。已有无线连接时可点「切换」。
-- 点设备卡片的「…」确认断开。等待设备响应时，卡片会显示「正在断开」。已有记录和 iPhone 配对会保留，可点「查找设备」恢复。
+- 点设备卡片的「…」确认断开。手动断开后需手动重新连接，采集中意外掉线会尝试恢复原设备。
 - 测试记录自动保存，采集中退出时会提醒。退出时会清理 XPinPerfTest 新建的无线连接，保留共享 ADB 和已有的 HDC 连接。
+- 默认采集帧率、1% Low 和整机功耗。请在电池放电时核对功耗。功耗卡片显示有效率，未刷新或缺测的值保留为空。
+- 在「流畅度 → 采集核验」可短时核对三项指标。核验会增加设备负载。iPhone 停止采集后可导入同机同进程的 Instruments 轨迹，导入时需完整 Xcode。
 - 在下方的图表区上下滚动，顶部设备信息和选区信息始终可见。默认实时显示全程统计，框选后显示选区统计与起止时间。
 - 在曲线上滚动鼠标滚轮可缩放时间轴。拖动下方滑块可平移，拖动滑块两端可调整时间范围，双击恢复全程。
 - 设备只上报单电芯功率时可打开「双电芯」，整段记录的功率乘 2。

@@ -9,6 +9,7 @@ struct RecordingMetadata: Sendable, Codable {
     var appVersion = ""
     var bundleID = ""
     var startedAt = Date()
+    var referenceDevice: String?
 }
 
 struct SampleRecording: Sendable {
@@ -23,6 +24,7 @@ struct SampleRecording: Sendable {
     let samples: [Sample]
     var dualCell = false
     var removedCount = 0
+    var originals: [Sample] = []
 }
 
 extension Array where Element == Sample {
@@ -101,7 +103,7 @@ func elapsedTimeText(_ seconds: Double) -> String {
 }
 
 enum SampleExcelExporter {
-    private enum Cell {
+    enum Cell {
         case text(String)
         case number(String)
         case power(String)
@@ -168,14 +170,14 @@ enum SampleExcelExporter {
         "FPower[mW]", "ScreenShot", "Current1[mA]", "Power1[mW]", "Voltage1[mV]",
     ]
 
-    private static let columnWidths: [Double] =
+    static let columnWidths: [Double] =
         [6, 9, 15, 10, 8, 8, 8, 8, 10, 8, 8, 8, 8, 8, 9, 9, 9, 12, 12, 9, 9]
         + Array(repeating: 14, count: 8)
         + Array(repeating: 12, count: 8)
         + Array(repeating: 16, count: 8)
         + [9, 9, 9, 9, 10, 9, 10, 9, 10, 10, 10]
 
-    private static func sheetRows(for recording: SampleRecording) -> [[Cell?]] {
+    static func sheetRows(for recording: SampleRecording) -> [[Cell?]] {
         let summary = RecordingSummary(samples: recording.samples)
         let fpsValues = recording.samples.compactMap { $0.fps.value }.filter(\.isFinite)
         func percent(_ predicate: (Double) -> Bool) -> Double? {
@@ -234,7 +236,9 @@ enum SampleExcelExporter {
             row[0] = .number(String(index + 1))
             row[1] = .number(String(Int((sample.seconds * 1000).rounded())))
             let captured = sample.capturedAt?.timeIntervalSince1970 ?? (epochStart + sample.seconds)
-            row[2] = .number(String(Int((captured * 1000).rounded())))
+            if sample.delivery?.frameOnly != true {
+                row[2] = .number(String(Int((captured * 1000).rounded())))
+            }
             var notes: [String] = []
             if index == 0 {
                 if recording.dualCell { notes.append("双电芯 ×2") }
@@ -272,7 +276,7 @@ enum SampleExcelExporter {
         return rows
     }
 
-    private static func numeric(_ value: Double?, digits: Int) -> Cell? {
+    static func numeric(_ value: Double?, digits: Int) -> Cell? {
         guard let value, value.isFinite else { return nil }
         let locale = Locale(identifier: "en_US_POSIX")
         return .number(String(format: "%.\(digits)f", locale: locale, value))
@@ -285,7 +289,7 @@ enum SampleExcelExporter {
         return formatter.string(from: date)
     }
 
-    private static func columnName(_ index: Int) -> String {
+    static func columnName(_ index: Int) -> String {
         let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
         var value = index + 1
         var name = ""
@@ -297,7 +301,7 @@ enum SampleExcelExporter {
         return name
     }
 
-    private static func xmlEscape(_ text: String) -> String {
+    static func xmlEscape(_ text: String) -> String {
         var result = ""
         result.reserveCapacity(text.count + 16)
         for scalar in text.unicodeScalars {
@@ -316,7 +320,7 @@ enum SampleExcelExporter {
         return result
     }
 
-    private static func worksheet(_ rows: [[Cell?]], widths: [Double], boldRows: Set<Int>) -> String {
+    static func worksheet(_ rows: [[Cell?]], widths: [Double], boldRows: Set<Int>) -> String {
         var xml = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -353,7 +357,7 @@ enum SampleExcelExporter {
         return xml
     }
 
-    private static let contentTypes = """
+    static let contentTypes = """
     <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
     <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -364,14 +368,14 @@ enum SampleExcelExporter {
     </Types>
     """
 
-    private static let rootRelationships = """
+    static let rootRelationships = """
     <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
     <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
     </Relationships>
     """
 
-    private static let workbook = """
+    static let workbook = """
     <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
     <sheets>
@@ -380,7 +384,7 @@ enum SampleExcelExporter {
     </workbook>
     """
 
-    private static let workbookRelationships = """
+    static let workbookRelationships = """
     <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
     <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
@@ -388,7 +392,7 @@ enum SampleExcelExporter {
     </Relationships>
     """
 
-    private static let styles = """
+    static let styles = """
     <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
     <fonts count="2">
