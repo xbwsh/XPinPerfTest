@@ -1,6 +1,8 @@
 mod archive;
 #[path = "../../../XPinCore/ios/bonjour.rs"]
 mod bonjour;
+#[path = "../../../XPinCore/ios/listed.rs"]
+mod listed;
 mod developer;
 mod device;
 mod dtx;
@@ -49,13 +51,21 @@ async fn run() -> Result<()> {
             emit(&within(8, "查找 iPhone 设备", "请检查设备连接后重试", device::devices(tail)).await?)
         }
         ["apps", target] => {
-            emit(&within(15, "读取 iPhone 应用列表", "请解锁手机后重试", device::apps(target)).await?)
+            emit(&within(15, "读取 iPhone 应用列表", "请解锁手机后重试", device::apps(target, None)).await?)
+        }
+        ["apps", target, bundle] => {
+            let deadline = if target.starts_with("wifi:") { 13 } else { 7 };
+            emit(&within(deadline, "读取 iPhone 应用信息", "请解锁手机后重试", device::apps(target, Some(bundle))).await?)
         }
         ["graphics-check", target] => {
             emit(&within(19, "读取 Core Animation", "请检查图形诊断服务", graphics::check(target)).await?)
         }
         ["sample", target, bundle, rest @ ..] => {
-            sample::run(target, bundle, rest.contains(&"--frame-batches"), !rest.contains(&"--no-cpu")).await
+            let options = sample::FrameOptions {
+                batches: rest.contains(&"--frame-batches"),
+                output: rest.contains(&"--game-output"),
+            };
+            sample::run(target, bundle, options, !rest.contains(&"--no-cpu")).await
         }
         _ => bail!("不支持的 iPhone 采集命令"),
     }

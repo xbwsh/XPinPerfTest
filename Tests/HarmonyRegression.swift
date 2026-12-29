@@ -3,6 +3,9 @@ import XPinCore
 
 extension Regression {
     static func harmonyReadings() throws {
+        try harmonyArtwork()
+        try harmonyGeometry()
+        try harmonyStreamChecks()
         let listing = "A\t\tUSB\tUnauthorized\tlocalhost\thdc\r\n192.0.2.4:5555 TCP Connected localhost hdc\nB USB Offline localhost"
         let devices = try HDC.targets(listing)
         try require(devices.map(\.state) == ["unauthorized", "device", "offline"] &&
@@ -70,6 +73,186 @@ extension Regression {
                     power(0, 0, 1, -2000).value == nil, "HDC charge, voltage or current units")
         try harmonyChargeUnits()
         print("PASS: HDC states and validation, RenderService PID matching, frame buffers, battery units")
+    }
+
+    static func harmonyArtwork() throws {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let game = "com.miHoYo.Yuanshen"
+        let rows = HDC.apps(from: """
+            [{"bundleName":"\(game)","label":"原神","icon":"$media:app_icon"},
+             {"bundleName":"com.tencent.tmgp.sgame.hw","label":"王者荣耀"},
+             {"bundleName":"com.other.game","label":"原神","icon":"not an icon"},
+             {"bundleName":"com.native.game","label":"原神","iconBase64":"data:image/png;base64,\(png)"}]
+            """)
+        var icons = HarmonyAppIcons()
+        let ios = [InstalledApp(id: game, name: "原神", icon: Data([4])),
+                   InstalledApp(id: "com.tencent.smoba", name: "王者荣耀", icon: Data([5]))]
+        try require(icons.remember(ios, from: .iPhone) &&
+                    icons.decorate(InstalledApp(id: game, name: "原神")).icon == Data([4]) &&
+                    icons.decorate(InstalledApp(id: "com.tencent.tmgp.sgame.hw", name: "王者荣耀")).icon == Data([5]) &&
+                    icons.decorate(InstalledApp(id: "com.tencent.tmgp.sgame.hw", name: "其他")).icon == nil,
+                    "known iPhone artwork was missing or confused with a different game")
+        let matches = [InstalledApp(id: game, name: "原神", version: "Android", icon: Data([1])),
+                       InstalledApp(id: "com.tencent.tmgp.sgame", name: "王者荣耀", icon: Data([2])),
+                       InstalledApp(id: "com.native.game", name: "原神", icon: Data([3]))]
+        try require(icons.remember(matches) && !icons.remember(matches), "duplicate artwork refresh")
+        let rendered = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, icons.decorate($0)) })
+        try require(rows.count == 4 && rendered[game]?.icon == Data([1]) && rendered[game]?.version == nil &&
+                    rendered["com.tencent.tmgp.sgame.hw"]?.icon == Data([2]) &&
+                    rendered["com.native.game"]?.icon == Data(base64Encoded: png) &&
+                    rendered["com.other.game"]?.icon == nil &&
+                    icons.decorate(InstalledApp(id: game, name: "其他")).icon == nil &&
+                    icons.decorate(InstalledApp(id: game + ".hw", name: "原神")).icon == nil,
+                    "Harmony icon did not respect bundle, label, native artwork or platform metadata")
+        print("PASS Harmony native icons and local Android/iPhone artwork, bundle and label guards")
+    }
+
+    static func harmonyGeometry() throws {
+        let node: UInt64 = 42 << 32 | 7
+        let header = " surface [UnityPlayerSurface] NodeId[\(node)] LayerId[123]:"
+        let foreign = " surface [UnityPlayerSurface] NodeId[8589934593] LayerId[124]:"
+        let details = """
+             layerRect = [0, 0, 1320, 2848], cropRect = [0, 0, 786, 1692],visibleRegions[0] = [0, 0, 1320, 2848], dirtyRegions[0] = [0, 0, 98, 21],
+              BufferQueue:
+               default-size = [2848x1320], FIFO = 5, name = UnityPlayerSurface
+               bufferQueueCache:
+                 sequence = 6, bufferId = 40, state = 0, config = [1320x2848, 8, 12, 0]
+                 sequence = 7, bufferId = 41, state = 3, timestamp = 0, config = [786x1692, 8, 12, 0]
+                 sequence = 9, bufferId = 43, state = 2, config = [1120x2416, 8, 12, 0]
+            """
+        func surface(_ body: String) -> HarmonySampler.Surface? {
+            HarmonySampler.surfaces("\nXPIN_PID\n42\n" + header + "\n" + body).first
+        }
+        let other = details.replacingOccurrences(of: "786, 1692", with: "1320, 2848")
+            .replacingOccurrences(of: "786x1692", with: "1320x2848")
+        let same = surface(details + "\n" + foreign + "\n" + other)
+        for pid in ["", "error 42", "0", "4294967296"] {
+            let incomplete = "\nXPIN_PID\n" + pid + "\n42\n" + header + "\n" + details
+            try require(HarmonySampler.surfaces(incomplete).isEmpty, "HDC used unrelated numbers as a process id")
+        }
+        try require(same?.geometry?.output?.label == "1692 × 786" && same?.geometry?.display.label == "2848 × 1320" &&
+                    same?.nameIsUnique == false, "HDC used a queue default, dirty region or another game's buffer")
+        let noDefault = details.replacingOccurrences(of: "2848x1320", with: "0x0")
+        try require(surface(noDefault)?.geometry?.output?.label == "786 × 1692" &&
+                    surface(noDefault)?.geometry?.display.label == "1320 × 2848", "assumed all surfaces are landscape")
+        let acquired = "\n sequence = 11, bufferId = 44, state = 3, config = [786x1692, 8, 12, 0]"
+        try require(surface(details + acquired)?.geometry?.output == same?.geometry?.output,
+                    "two same-size acquired buffers hid a valid output")
+        for body in [details + acquired.replacingOccurrences(of: "786x1692", with: "1320x2848"),
+                     details.replacingOccurrences(of: "state = 3,", with: "state = 1,"),
+                     details.replacingOccurrences(of: "state = 3,", with: "state = 30,"),
+                     details.replacingOccurrences(of: "786x1692", with: "0x0"),
+                     details.replacingOccurrences(of: "cropRect = [0, 0", with: "cropRect = [5, 0"),
+                     details.replacingOccurrences(of: "786x1692", with: "786x1693"),
+                     details + "\n" + header + "\n" + other,
+                     "surface [invalid]\n" + details, foreign + "\n" + details] {
+            try require(surface(body)?.geometry?.output == nil, "HDC used an inactive or conflicting allocation")
+        }
+        try require(surface("")?.geometry == nil &&
+                    surface(details.replacingOccurrences(of: "visibleRegions[0]", with: "dirtyRegions[1]"))?.geometry == nil,
+                    "HDC reported an invisible surface or fabricated missing dimensions")
+        var window = FrameWindow()
+        guard let stable = surface(details), let resized = surface(other) else { throw Failed("HDC geometry fixture") }
+        func frame(_ item: HarmonySampler.Surface, _ end: Int64) -> FrameReadings {
+            HarmonySampler.frameReading(item, times: Array(1...end), frameWindow: &window)
+        }
+        let first = frame(stable, 3), live = frame(stable, 4), next = frame(resized, 6), stale = frame(resized, 6)
+        try require(first.geometry == nil && live.geometry?.output?.label == "1692 × 786" &&
+                    next.geometry?.output?.label == "2848 × 1320" && next.segment == live.segment &&
+                    next.intervals.count == 2 && stale.geometry == nil, "HDC geometry was cached or changed FPS history")
+        print("PASS: Harmony visible game output, rotation, resize, stale buffers and foreign same-name nodes")
+    }
+
+    static func harmonyStreamChecks() throws {
+        let token = UUID().uuidString, serial = String(repeating: "a", count: 64)
+        let node: UInt64 = 42 << 32 | 7
+        let target = HarmonySampler.StreamTarget(surface: .init(name: "游戏", node: node),
+                                                  lookup: .node, nodes: [node])
+        for cpu in [true, false] {
+            let command = try HarmonyStream.command(package: "com.example.game.hw", target: target, cpu: cpu, token: token)
+            try require(command.components(separatedBy: "hidumper -s 3302").count == 2 &&
+                        !command.contains("XPIN_BATTERY_NEXT") && command.contains("next=$((next+1000))"),
+                        "Harmony stream must issue exactly one battery request per second")
+        }
+        func decoder(_ previous: HarmonyStream.Checkpoint? = nil) -> HarmonyStream.Decoder {
+            .init(token: token, identity: serial, target: target, cpu: true, revision: 3, start: 0,
+                  opened: 0, wall: Date(timeIntervalSince1970: 1000), previous: previous)
+        }
+        func packet(_ seq: Int, _ first: Int, _ end: Int, pid: Int = 42) -> Data {
+            let ms = 1_700_000_000_000 + seq * 1000
+            let frames = (first...end).map { String($0 * 20_000_000) }.joined(separator: "\n")
+            return Data("""
+            XPIN_BEGIN_\(token) \(seq) \(ms)
+            udid of current device is :
+            \(serial)
+            XPIN_ZONE=+0800
+            cpu  \(40*seq) 0 0 \(60*seq) 0 0 0 0 0 0
+            chargingStatus: 0
+            pluggedType: 0
+            voltage: 4000000
+            nowCurrent: -1000mA
+            XPIN_PID
+            \(pid)
+            surface [游戏] NodeId[\(node)]
+            layerRect = [0, 0, 2848, 1320], cropRect = [0, 0, 1692, 786],visibleRegions[0] = [0, 0, 2848, 1320],
+            sequence = 12, state = 3, config = [1692x786, 8, 12, 0]
+            XPIN_FRAMES
+            surface [游戏]:
+            \(frames)
+            XPIN_END_\(token) \(seq) \(ms + 500)
+
+            """.utf8)
+        }
+        var d = decoder(), rows: [HarmonyStream.Row] = []
+        let bytes = packet(0, 1, 50) + packet(1, 1, 100) + packet(2, 51, 150)
+        // Fragment the first multibyte layer name. The next two complete
+        // records arrive together ten seconds after the first.
+        let cut = bytes.range(of: Data("游戏".utf8))!.lowerBound + 1
+        try d.receive(bytes[..<cut], at: 1) { _,_ in throw Failed("partial HDC read") }
+        let boundary = packet(0,1,50).count
+        try d.receive(bytes[cut..<boundary], at: 1) { row,_ in rows.append(row) }
+        try d.receive(bytes[boundary...], at: 11) { row,_ in rows.append(row) }
+        try require(rows.map { $0.sample.seconds } == [1,2,3] && rows.last?.sample.fps.value == 50 &&
+                    rows.last?.sample.cpu.value == 40 && rows.last?.sample.power.value == 4 &&
+                    rows[2].sampledAt.timeIntervalSince1970 == 1003, "HDC clock, frame, CPU or power")
+        try require(rows[0].sample.gameOutput == nil && rows[1].sample.gameOutput?.label == "1692 × 786" &&
+                    rows[2].sample.gameDisplay?.label == "2848 × 1320", "HDC stream used the initial target geometry")
+        func resume(_ start: Int, _ end: Int, time: Double, pid: Int = 42) throws -> [Sample] {
+            var next = decoder(rows.last?.checkpoint)
+            var split: [Sample] = []
+            try next.receive(packet(0,start,end,pid:pid), at: time) { row,_ in
+                var sample = row.sample
+                sample.delivery = DeliveryInfo(source:"HDC", sequence:3, disconnected: !row.joined)
+                split = sample.splitFrames(after: rows.last?.sample)
+            }
+            return split
+        }
+        let joined = try resume(120, 300, time: 6)
+        try require(joined.dropLast().allSatisfy { $0.gameOutput == nil && $0.gameDisplay == nil } &&
+                    joined.last?.gameOutput?.label == "1692 × 786", "backfilled a current size into historical frames")
+        try require(joined.map(\.seconds) == [4,5,6] && joined.first?.delivery?.frameOnly == true &&
+                    joined.first?.cpu.value == nil && joined.first?.power.value == nil && joined.last?.power.value == 4 &&
+                    joined.allSatisfy { $0.batchInfo?.surfaceNode == node }, "resumed HDC window metadata")
+        let tail = try resume(450, 650, time: 13)
+        try require(tail.map(\.seconds) == [10,11,12,13] && tail.first?.delivery?.disconnected == true &&
+                    tail.first?.batchInfo?.lost == 1 && tail.last?.delivery?.disconnected == false &&
+                    tail.flatMap { $0.frameIntervalsNS ?? [] }.count == 200 &&
+                    tail.dropLast().allSatisfy { $0.power.value == nil && $0.cpu.value == nil },
+                    "unverified prefix or lost retained frames after reconnect")
+        try require(try resume(450,650,time:24).first?.fps.value == nil &&
+                    resume(120,300,time:6,pid:43).first?.fps.value == nil, "HDC reused stale or foreign frames")
+        var replaced = decoder()
+        let wrong = Data(String(decoding: packet(0,1,50), as: UTF8.self)
+            .replacingOccurrences(of: serial, with: String(repeating:"b",count:64)).utf8)
+        do {
+            try replaced.receive(wrong, at: 1) { _,_ in throw Failed("wrong HDC phone") }
+            throw Failed("identity mismatch ignored")
+        } catch HarmonyStream.Failure.identity {}
+        do {
+            try d.receive(packet(2,51,150), at: 12) { _,_ in throw Failed("duplicate HDC cursor") }
+            throw Failed("repeated HDC reply accepted")
+        } catch HarmonyStream.Failure.incomplete {}
+        print("PASS: HDC stream identity, partial UTF-8, burst clock, exact overlap, retained suffix and gaps")
     }
 
     static func harmonyChargeUnits() throws {
@@ -153,10 +336,16 @@ extension Regression {
         try flag("hidden-unity", true)
         let baseline = await tick()
         let live = await tick()
+        let counters = try String(contentsOf: dir.appendingPathComponent("hdc-calls"), encoding: .utf8)
+            .split(separator: "\n").filter { $0.contains("3302") }
+        try require(counters.count == 2 && counters.allSatisfy {
+            $0.components(separatedBy: "hidumper -s 3302").count == 2 && !$0.contains("XPIN_BATTERY_NEXT")
+        }, "Harmony fallback must issue just one battery request on both initial and steady ticks")
         let log = try calls()
         try require(!log.contains(where: { $0.contains("/proc/stat") }), "default HDC queried CPU")
         let node = (UInt64(337) << 32) + 11
         try require(baseline.fps.value == nil && live.intervals.count == 120 &&
+                    baseline.geometry == nil && live.geometry?.output?.label == "1692 × 786" &&
                     abs((live.fps.value ?? 0) - 120) < 0.001 && log.count == 3 &&
                     log[1].contains("fps -id \(node)") && log[2].contains("fps -id \(node)") &&
                     !log.contains(where: { $0.contains("fps UnityPlayerSurface") }),
@@ -168,12 +357,13 @@ extension Regression {
                     "transient missing layer dropped an overlapping frame batch")
         try flag("other-unity", true)
         let duplicate = await tick()
-        try require(duplicate.intervals.count == 120 && duplicate.segment == live.segment,
+        try require(duplicate.intervals.count == 120 && duplicate.segment == live.segment && duplicate.geometry == live.geometry,
                     "another app's same-name surface interrupted the game")
         try flag("new-unity", true)
         let switched = await tick()
         let resumed = await tick()
         try require(switched.fps.value == nil && switched.segment != live.segment && switched.intervals.isEmpty &&
+                    switched.geometry == nil && resumed.geometry == nil &&
                     resumed.segment == switched.segment && resumed.intervals.count == 120 &&
                     (try calls()).last?.contains("fps -id \(node + 1)") == true,
                     "stale same-name game surface hid a newer one or linked their intervals")
@@ -247,6 +437,92 @@ extension Regression {
         print("PASS: bundled HDC, explicit override and incomplete bundle fallback")
     }
 
+    static func harmonyAutomaticForeground(_ work: URL) async throws {
+        let fm = FileManager.default
+        let dir = work.appendingPathComponent("harmony-focus")
+        func file(_ key: String) -> URL { dir.appendingPathComponent(key) }
+        func mark(_ key: String) throws { try Data().write(to: file(key)) }
+        func clear(_ key: String) throws { try fm.removeItem(at: file(key)) }
+        func calls() throws -> [Substring] {
+            try String(contentsOf: file("hdc-calls"), encoding: .utf8).split(separator: "\n")
+        }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try fm.copyItem(at: work.appendingPathComponent("hdc"), to: file("hdc"))
+        let game = "com.example.game.hw", other = "com.example.empty"
+        let hdc = HDC(executable: file("hdc"))
+        let phone = TestDevice(id: "serial2", state: "device", model: "test", transport: "USB",
+                               platform: .harmonyOS, hardwareSerial: String(repeating: "a", count: 64))
+        let monitor = Monitor(device: phone, adb: nil, ios: nil, hdc: hdc, catalog: nil)
+        func poll() async throws {
+            guard let target = monitor.harmonyForegroundTarget else { throw Failed("missing idle HDC focus target") }
+            await monitor.pollHarmonyForeground(for: target)
+        }
+
+        try require(monitor.followsForeground && monitor.package.isEmpty && !monitor.canStart, "HDC cold start")
+        try await poll()
+        for _ in 0..<80 where monitor.activeApp == nil { try await Task.sleep(for: .milliseconds(20)) }
+        try require(monitor.package == game && monitor.canStart && monitor.activeApp?.name == "示例游戏",
+                    "HDC did not automatically select and resolve the foreground page")
+        try await poll()
+        let log = try calls()
+        try require(monitor.history.isEmpty && log.filter { $0.contains("aa dump -a") }.count >= 2 &&
+                    !log.contains { line in
+                        ["pidof", "XPIN_PID", "fps -id", "3302", "snapshot_display", "hidumper -s 10 -a surface"]
+                            .contains { line.contains($0) }
+                    }, "HDC idle selection polled surfaces, images or power")
+
+        try mark("focus-other")
+        for flag in ["focus-none", "focus-multiple"] {
+            try mark(flag)
+            try await poll()
+            try require(monitor.package == game && monitor.followsForeground, "ambiguous HDC focus changed the target")
+            try clear(flag)
+        }
+        try mark("focus-legacy")
+        try await poll()
+        try require(monitor.package == other && monitor.followsForeground,
+                    "legacy HDC focus missed a switch")
+        try clear("focus-legacy")
+        try clear("focus-other")
+        guard let target = monitor.harmonyForegroundTarget else { throw Failed("missing changed HDC target") }
+        try mark("focus-slow")
+        let delayed = Task { await monitor.pollHarmonyForeground(for: target) }
+        for _ in 0..<80 where !fm.fileExists(atPath: file("focus-started").path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(fm.fileExists(atPath: file("focus-started").path), "HDC focus request never started")
+        monitor.package = other
+        await delayed.value
+        try clear("focus-slow")
+        try require(!monitor.followsForeground && monitor.package == other, "late HDC focus replaced a manual pin")
+        let count = try calls().count
+        try require(monitor.harmonyForegroundTarget == nil, "pinned HDC target still follows")
+        await monitor.pollHarmonyForeground(for: target)
+        try require(try !calls().dropFirst(count).contains { $0.contains("aa dump -a") },
+                    "pinned HDC preview kept polling focus")
+        _ = await monitor.refreshForegroundApp()
+        try require(monitor.package == other && !monitor.followsForeground, "opening the HDC picker unpinned the target")
+        _ = await monitor.refreshForegroundApp(select: true)
+        try require(monitor.package == game && monitor.followsForeground, "HDC foreground button did not resume following")
+        monitor.disconnect()
+        try require(monitor.harmonyForegroundTarget == nil && !monitor.followsForeground, "offline HDC poll")
+
+        try mark("wifi")
+        try mark("replacement")
+        var wireless = TestDevice(id: "192.0.2.4:5555", state: "device", model: "test", transport: "Wi-Fi",
+                                  platform: .harmonyOS)
+        let unknown = Monitor(device: wireless, adb: nil, ios: nil, hdc: hdc, catalog: nil)
+        try require(unknown.harmonyForegroundTarget == nil, "unverified HDC link polled focus")
+        wireless.hardwareSerial = phone.hardwareSerial
+        let wifi = Monitor(device: wireless, adb: nil, ios: nil, hdc: hdc, catalog: nil)
+        guard let first = wifi.harmonyForegroundTarget else { throw Failed("missing wireless HDC preview") }
+        await wifi.pollHarmonyForeground(for: first)
+        try require(wifi.package.isEmpty, "HDC focus accepted a different wireless device")
+        try clear("replacement")
+        await wifi.pollHarmonyForeground(for: first)
+        try require(wifi.package == game && wifi.followsForeground, "HDC Wi-Fi automatic recovery")
+    }
+
     static func harmonyConnections(_ adb: ADB, _ ios: IOSBridge, _ work: URL) async throws {
         let fm = FileManager.default
         let key = "192.0.2.4:5555", game = "com.example.game.hw"
@@ -302,11 +578,22 @@ extension Regression {
         await wifi.loadPackages(for: key)
         let selected = await wifi.refreshForegroundApp(select: true)
         try require(selected && wifi.targetPackage == game && wifi.activeApp?.name == "示例游戏", "HDC foreground page")
+        apple.onAppArtwork?([InstalledApp(id: game, name: "示例游戏", version: "iOS", icon: Data([3]))])
+        try require(wifi.activeApp?.icon == Data([3]) && wifi.activeApp?.version != "iOS",
+                    "late iPhone artwork did not update the Harmony card")
+        android.onAppArtwork?([InstalledApp(id: game, name: "示例游戏", version: "other", icon: Data([1, 2]))])
+        try require(wifi.activeApp?.icon == Data([1, 2]) && wifi.activeApp?.version != "other" &&
+                    wifi.packages.first(where: { $0.id == game })?.icon == nil,
+                    "late Android icon missed the active Harmony app or mutated the HDC catalog")
+        guard let target = wifi.harmonyForegroundTarget else { throw Failed("missing HDC focus target") }
+        await wifi.pollHarmonyForeground(for: target)
+        try require(wifi.package == game && wifi.history.isEmpty, "HDC focus selection started a recording")
         usb.package = game
         apple.package = "com.example.my-game"
         android.package = "org.test.app"
         wifi.optionalMetrics.insert(.cpu)
         center.start(wifi)
+        try require(!wifi.followsForeground && wifi.harmonyForegroundTarget == nil, "HDC focus continued during recording")
         center.select(usb)
         center.start(usb)
         await center.disconnectHarmonyWireless(wifi.device)
@@ -325,6 +612,9 @@ extension Regression {
                     wifi.history.last?.fps.layer == "UnityPlayerSurface" && wifi.history.last?.cpu.value == 40 &&
                     abs((wifi.history.last?.lowFPS.value ?? 0) - 120) < 0.001 && wifi.history.last?.power.value == 4.4,
                     "HDC live samples")
+        try require(wifi.harmonyForegroundTarget == nil && wifi.history.last?.gameOutput?.label == "1692 × 786" &&
+                    wifi.history.last?.gameDisplay?.label == "2848 × 1320",
+                    "HDC lost recorded metadata from the existing FPS query")
         try require(!apple.history.isEmpty && apple.history.allSatisfy { $0.cpu.value == nil } &&
                     android.optionalMetrics.isEmpty, "per-device optional CPU isolation")
         try mark("failure")
@@ -341,6 +631,8 @@ extension Regression {
         await center.refreshDevices(userInitiated: false)
         try require(wifi.running && wifi.connection == .online && wifi.device.hdcOwned == true, "verified HDC recovery")
         wifi.stop()
+        try require(!wifi.followsForeground && wifi.harmonyForegroundTarget == nil && wifi.package == game,
+                    "HDC focus changed a stopped recording")
         await wifi.export(to: work.appendingPathComponent("harmony.xlsx"))
         try require(!wifi.hasUnexportedChanges && wifi.exportRecording.platform == "Harmony" &&
                     SampleExcelExporter.suggestedFilename(for: wifi.exportRecording).contains("-Harmony-"), "HDC Excel metadata")

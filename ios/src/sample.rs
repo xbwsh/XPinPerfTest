@@ -178,6 +178,7 @@ impl ProcessCheck {
 struct Continuity {
     last: Option<(Instant, f64)>,
     segment: u64,
+    reset_id: u64,
 }
 
 impl Continuity {
@@ -186,6 +187,17 @@ impl Continuity {
             elapsed + received.saturating_duration_since(then).as_secs_f64()
         })
     }
+
+    // Map the device's elapsed time onto our monotonic clock. Consume the
+    // backlog one device interval at a time, even when messages arrive together.
+    fn observed_at(&self, received: Instant, elapsed: f64) -> Instant {
+        let Some((then, previous)) = self.last else { return received };
+        let gap = elapsed - previous;
+        if !gap.is_finite() || gap <= 0. || gap >= received.saturating_duration_since(then).as_secs_f64() {
+            return received;
+        }
+        then + Duration::from_secs_f64(gap)
+    }
 }
 
 struct Stream {
@@ -193,6 +205,7 @@ struct Stream {
     clock: SamplingClock,
     load: SystemLoad,
     frames: Frames,
+    output_requested: bool,
     trace: Option<Trace>,
     pid: Option<u64>,
     pid_at: usize,
@@ -235,7 +248,7 @@ impl Stream {
         p: &Provider,
         phone: &mut crate::device::Phone,
         bundle: &str,
-        batches: bool,
+        options: FrameOptions,
         initial: bool,
     ) -> Result<(Self, Dtx)> {
         let app = App::lookup(p, bundle).await?;
@@ -273,13 +286,16 @@ impl Stream {
         .await?;
         let foreground_at = attrs.iter().position(|key| *key == "isForeground");
         let mut frames = Frames::for_device(
-            &phone.version, batches, tick.is_some(), foreground_at.is_some(),
+            &phone.version, options.batches, tick.is_some(), foreground_at.is_some(),
         );
         frames.select(pid);
         let mut trace = None;
         if frames.can_start() {
+            // A presentation timestamp probe does not establish the Metal
+            // argument layout. Limit output tracking to validated systems.
+            let output_tick = tick.filter(|_| options.output && frames::supported(&phone.version));
             if dt.open(FRAMES, "coreprofilesessiontap").await.is_ok()
-                && dt.start(FRAMES, frames::config()).await.is_ok()
+                && dt.start(FRAMES, frames.config(output_tick)).await.is_ok()
             {
                 trace = Some(Trace::default());
             } else {
@@ -291,6 +307,7 @@ impl Stream {
             Self {
                 app,
                 frames,
+                output_requested: options.output,
                 trace,
                 pid,
                 pid_at,
@@ -311,7 +328,7 @@ impl Stream {
         dt: &mut Dtx,
         power: &watch::Receiver<Power>,
         cpu_enabled: &watch::Receiver<bool>,
-        resets: &mut watch::Receiver<u64>,
+        resets: &watch::Receiver<(u64, Instant)>,
         timeline: &mut Continuity,
     ) -> Result<()> {
         loop {
@@ -319,23 +336,29 @@ impl Stream {
             let received = msg.received;
             if msg.channel == FRAMES {
                 if let Some(trace) = self.trace.as_mut() {
-                    let failed = if msg.kind == 4 {
-                        true
-                    } else if msg.data.starts_with(b"bplist") {
-                        archive::decode(&msg.data).is_ok_and(|v| tap_failed(&v))
-                    } else {
+                    let notice = msg.data.starts_with(b"bplist");
+                    let rejected = msg.kind == 4 ||
+                        (notice && archive::decode(&msg.data).is_ok_and(|v| tap_failed(&v)));
+                    if rejected || (!notice &&
                         trace
                             .feed(
                                 &mut self.frames,
                                 &msg.data,
                                 received.duration_since(self.origin).as_secs_f64(),
                             )
-                            .is_err()
-                    };
-                    if failed {
-                        self.frames.fail();
-                        self.trace = None;
+                            .is_err())
+                    {
                         dt.stop(FRAMES).await;
+                        // A device may accept the FPS filters but reject the
+                        // additional Metal class. Retry the basic tap once.
+                        if rejected && let Some(config) = self.frames.fallback_config()
+                            && dt.start(FRAMES, config).await.is_ok()
+                        {
+                            self.trace = Some(Trace::default());
+                        } else {
+                            self.frames.fail();
+                            self.trace = None;
+                        }
                     }
                 }
                 continue;
@@ -368,13 +391,22 @@ impl Stream {
                 }
                 sampled = true;
                 let cpu = self.load.cpu.take();
-                let wall = SystemTime::now().duration_since(UNIX_EPOCH)?
-                    .saturating_sub(received.elapsed()).as_secs_f64();
-                if resets.has_changed().unwrap_or(false) {
-                    let id = *resets.borrow_and_update();
-                    let (_, end) = self.clock.sample(received, row["EndMachAbsTime"].as_u64());
+                if self.clock.last.is_none() {
+                    self.offset = timeline.resume_at(received);
+                }
+                let (local, end) = self.clock.sample(received, row["EndMachAbsTime"].as_u64());
+                let elapsed = self.offset + local;
+                let observed = timeline.observed_at(received, elapsed);
+                let (id, requested) = *resets.borrow();
+                if id != timeline.reset_id {
+                    // Late data preceding the control command is part of the
+                    // previous recording. Never acknowledge a reset with it.
+                    if observed < requested {
+                        continue;
+                    }
+                    timeline.reset_id = id;
                     self.frames.reset_at(end);
-                    self.battery_since = received;
+                    self.battery_since = observed;
                     self.offset = 0.;
                     timeline.last = None;
                     self.clock = SamplingClock { tick: self.clock.tick, ..Default::default() };
@@ -387,24 +419,25 @@ impl Stream {
                 let present = process.is_some();
                 // A live PID alone cannot distinguish a stall from a suspended app.
                 let foreground = confirmed_foreground(process, self.foreground_at);
-                if self.clock.last.is_none() {
-                    self.offset = timeline.resume_at(received);
-                }
-                let (elapsed, end) = self.clock.sample(received, row["EndMachAbsTime"].as_u64());
                 self.frames.observe_foreground(end, foreground);
-                let end = self.clock.frame_boundary(elapsed, end);
-                let elapsed = self.offset + elapsed;
+                let end = self.clock.frame_boundary(local, end);
                 let mut event = self
                     .frames
                     .sample(received.saturating_duration_since(self.origin).as_secs_f64(), end);
-                if let Value::Object(battery) = power.borrow().sample(received, self.battery_since) {
+                if self.output_requested && !self.frames.tracks_output() {
+                    event["gameOutputUnavailable"] = true.into();
+                }
+                if self.foreground_at.is_some() && !foreground {
+                    event.as_object_mut().unwrap().remove("gameOutputWidth");
+                    event.as_object_mut().unwrap().remove("gameOutputHeight");
+                }
+                if let Value::Object(battery) = power.borrow().sample(observed, self.battery_since) {
                     event.as_object_mut().unwrap().extend(battery);
                 }
                 if *cpu_enabled.borrow() { event["cpu"] = cpu.into(); }
-                if let Some((then, prev)) = timeline.last {
-                    let interval = received.saturating_duration_since(then).as_secs_f64();
-                    event["deliveryDelay"] = (interval - (elapsed - prev)).max(0.).into();
-                }
+                let wall = SystemTime::now().duration_since(UNIX_EPOCH)?
+                    .saturating_sub(observed.elapsed()).as_secs_f64();
+                event["deliveryDelay"] = observed.elapsed().as_secs_f64().into();
                 event["elapsed"] = elapsed.into();
                 event["sampledAt"] = wall.into();
                 event["gameSegment"] = self.frames.segment.into();
@@ -417,7 +450,7 @@ impl Stream {
                     event["status"] = "请在 iPhone 上打开所选应用".into();
                 }
                 emit(&event)?;
-                timeline.last = Some((received, elapsed));
+                timeline.last = Some((observed, elapsed));
                 timeline.segment = self.frames.segment;
                 // Commit all measurements already received before waiting on a
                 // potentially slow process lookup, including the last real stall.
@@ -445,6 +478,12 @@ impl Stream {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct FrameOptions {
+    pub batches: bool,
+    pub output: bool,
+}
+
 struct Capture {
     // Retain the verified phone and its heartbeat for this connection only.
     phone: crate::device::Phone,
@@ -453,10 +492,10 @@ struct Capture {
 }
 
 impl Capture {
-    async fn open(target: &str, bundle: &str, batches: bool, initial: bool) -> Result<Self> {
+    async fn open(target: &str, bundle: &str, options: FrameOptions, initial: bool) -> Result<Self> {
         let mut phone = crate::device::open(target).await?;
         let provider = phone.provider.clone();
-        let (stream, dt) = Stream::setup(&provider, &mut phone, bundle, batches, initial).await?;
+        let (stream, dt) = Stream::setup(&provider, &mut phone, bundle, options, initial).await?;
         Ok(Self { phone, stream, dt })
     }
 
@@ -470,9 +509,9 @@ impl Capture {
     }
 }
 
-pub async fn run(target: &str, bundle: &str, batches: bool, cpu: bool) -> Result<()> {
+pub async fn run(target: &str, bundle: &str, options: FrameOptions, cpu: bool) -> Result<()> {
     let (cpu_tx, cpu_enabled) = watch::channel(cpu);
-    let (reset_tx, mut resets) = watch::channel(0);
+    let (reset_tx, resets) = watch::channel((0, Instant::now()));
     let (stop, closed) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         use std::os::unix::fs::FileTypeExt;
@@ -488,7 +527,7 @@ pub async fn run(target: &str, bundle: &str, batches: bool, cpu: bool) -> Result
                     .strip_prefix("reset ")
                     .and_then(|s| s.parse::<u64>().ok())
                 {
-                    let _ = reset_tx.send(n);
+                    let _ = reset_tx.send((n, Instant::now()));
                 }
             }
             let _ = stop.send(());
@@ -507,10 +546,11 @@ pub async fn run(target: &str, bundle: &str, batches: bool, cpu: bool) -> Result
         _ = term.recv() => return Ok(()),
         _ = &mut closed => return Ok(()),
         result = crate::within(120, "准备 iPhone 采集环境", "请检查开发者模式及网络连接",
-            Capture::open(target, bundle, batches, true)) => result?,
+            Capture::open(target, bundle, options, true)) => result?,
     };
     let mut timeline = Continuity::default();
     let mut attempts = 0;
+    let mut recovering_until = None;
     loop {
         let (tx, rx) = watch::channel(Power::default());
         let provider = capture.phone.provider.clone();
@@ -521,14 +561,27 @@ pub async fn run(target: &str, bundle: &str, batches: bool, cpu: bool) -> Result
             _ = power::track(provider, tx) => None,
             error = async {
                 loop {
-                    let sample = capture.stream.next_sample(&mut capture.dt, &rx, &cpu_enabled, &mut resets, &mut timeline);
-                    match timeout(Duration::from_secs(12), sample).await {
+                    let sample = capture.stream.next_sample(&mut capture.dt, &rx, &cpu_enabled, &resets, &mut timeline);
+                    // A timed-out read_exact cannot be resumed with a new
+                    // future. Keep the original read alive over a Wi-Fi stall.
+                    tokio::pin!(sample);
+                    let result = match timeout(Duration::from_secs(5), &mut sample).await {
+                        Ok(result) => Ok(result),
+                        Err(_) => {
+                            if let Err(error) = emit(&json!({"status":"等待 iPhone 返回延迟的采样数据…","buffering":true})) {
+                                break error;
+                            }
+                            timeout(Duration::from_secs(15), &mut sample).await
+                        }
+                    };
+                    match result {
                         Ok(Ok(())) => {
                             // A channel that repeatedly drops after its first
                             // packet must not cause an endless reconnection loop.
                             healthy += 1;
                             if healthy >= 3 {
                                 attempts = 0;
+                                recovering_until = None;
                             }
                         }
                         Ok(Err(error)) => break error,
@@ -542,17 +595,23 @@ pub async fn run(target: &str, bundle: &str, batches: bool, cpu: bool) -> Result
         let Some(mut error) = failure else { return Ok(()) };
         // A cancelled read may have consumed part of a message. Always open a
         // fresh, identity-checked connection on the original transport.
+        let deadline = *recovering_until.get_or_insert_with(|| {
+            timeline.last.map_or_else(Instant::now, |(observed, _)| observed) + Duration::from_secs(120)
+        });
         capture = loop {
-            ensure!(attempts < 2, "iPhone 采集通道恢复失败，请检查连接与开发者模式。最后一次错误：{error}");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(remaining > Duration::from_secs(1) && (timeline.last.is_some() || attempts < 2),
+                "iPhone 采集通道恢复失败，请检查连接与开发者模式。最后一次错误：{error}");
             attempts += 1;
-            emit(&json!({"status":format!("正在恢复 iPhone 采集通道（{attempts}/2）…"), "recovering":true}))?;
+            emit(&json!({"status":format!("正在恢复 iPhone 采集通道（第 {attempts} 次）…"), "recovering":true}))?;
             let result = tokio::select! {
                 _ = term.recv() => return Ok(()),
                 _ = &mut closed => return Ok(()),
                 result = async {
-                    tokio::time::sleep(Duration::from_secs(attempts)).await;
-                    crate::within(15, "恢复 iPhone 采集通道", "请检查连接",
-                        Capture::open(target, bundle, batches, false)).await
+                    tokio::time::sleep(Duration::from_secs(attempts.min(4).min(remaining.as_secs() - 1))).await;
+                    let seconds = deadline.saturating_duration_since(Instant::now()).as_secs().min(15);
+                    crate::within(seconds, "恢复 iPhone 采集通道", "请检查连接",
+                        Capture::open(target, bundle, options, false)).await
                 } => result,
             };
             match result {
@@ -569,6 +628,22 @@ pub async fn run(target: &str, bundle: &str, batches: bool, cpu: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_delivery_preserves_each_sample_clock_and_reconnect_gap() {
+        let start = Instant::now();
+        let arrival = start + Duration::from_secs(11);
+        let mut timeline = Continuity { last: Some((start, 0.)), ..Default::default() };
+        for n in 1..=11 {
+            let at = timeline.observed_at(arrival, n as f64);
+            assert_eq!(at, start + Duration::from_secs(n));
+            timeline.last = Some((at, n as f64));
+        }
+        let early = arrival + Duration::from_millis(995);
+        assert_eq!(timeline.observed_at(early, 12.), early);
+        let reopened = arrival + Duration::from_secs(10);
+        assert_eq!(timeline.observed_at(reopened, timeline.resume_at(reopened)), reopened);
+    }
+
     #[test]
     fn foreground_requires_positive_evidence_even_when_pid_is_live() {
         let live = json!([7, true]);

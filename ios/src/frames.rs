@@ -7,6 +7,9 @@ use std::{
     collections::{BinaryHeap, HashMap, VecDeque},
 };
 
+#[path = "output.rs"]
+mod output;
+
 const V2: [u8; 4] = 0x55aa0200u32.to_le_bytes();
 const STACKSHOT: [u8; 4] = 0x59a25807u32.to_le_bytes();
 const PRESENTED_FRAME: u32 = 0x31ca0145;
@@ -25,12 +28,6 @@ fn can_probe(version: &str) -> bool {
     parts.next().is_some_and(|n| n.parse::<u32>().is_ok_and(|major| major >= 16))
         && parts.next().is_some_and(|n| n.parse::<u32>().is_ok())
         && parts.all(|n| n.parse::<u32>().is_ok())
-}
-
-pub fn config() -> Value {
-    json!({"tc":[{"kdf2":[0x31ca0000,0x07000000,0x07020000],
-        "ta":[[0],[2]],"tk":3,"uuid":uuid::Uuid::new_v4().to_string()}],
-        "rp":100,"bm":0,"ur":100})
 }
 
 // Only standalone CLI samples need a cumulative statistic. In the app,
@@ -73,7 +70,8 @@ pub struct Frames {
     verified: bool,
     proof: Option<(f64, f64, usize)>,
     pid: Option<u64>,
-    pending: VecDeque<(f64, f64)>,
+    output: Option<output::Output>,
+    pending: VecDeque<(f64, f64, Option<output::Size>)>,
     window: VecDeque<f64>,
     last_received: Option<f64>,
     // Device-clock boundaries for consecutive foreground observations of the target.
@@ -88,6 +86,17 @@ pub struct Frames {
 }
 
 impl Frames {
+    pub fn config(&mut self, output_tick: Option<f64>) -> Value {
+        let mut filters = vec![0x31ca0000u32, 0x07000000, 0x07020000];
+        self.output = output_tick.filter(|t| t.is_finite() && *t > 0.).map(output::Output::new);
+        if self.output.is_some() {
+            filters.push(output::METAL);
+        }
+        json!({"tc":[{"kdf2":filters,
+            "ta":[[0],[2]],"tk":3,"uuid":uuid::Uuid::new_v4().to_string()}],
+            "rp":100,"bm":0,"ur":100})
+    }
+
     pub fn for_device(version: &str, batches: bool, has_clock: bool, has_foreground: bool) -> Self {
         let known = supported(version);
         let probe = !known && has_clock && has_foreground && can_probe(version);
@@ -98,6 +107,16 @@ impl Frames {
 
     pub fn can_start(&self) -> bool {
         self.available
+    }
+
+    pub fn tracks_output(&self) -> bool {
+        self.output.is_some() && !self.failed
+    }
+
+    pub fn fallback_config(&mut self) -> Option<Value> {
+        if !self.tracks_output() { return None; }
+        self.clear();
+        Some(self.config(None))
     }
 
     pub fn new(available: bool, batches: bool) -> Self {
@@ -125,6 +144,7 @@ impl Frames {
         self.verified = false;
         self.proof = None;
         self.pending.clear();
+        if let Some(output) = self.output.as_mut() { output.clear(); }
         self.trace_losses = 0;
         self.repeated = 0;
         self.window.clear();
@@ -142,7 +162,12 @@ impl Frames {
         self.failed = true;
     }
 
+    #[cfg(test)]
     fn push(&mut self, pid: u64, time: f64, received: f64) {
+        self.enqueue(pid, time, received, None);
+    }
+
+    fn enqueue(&mut self, pid: u64, time: f64, received: f64, size: Option<output::Size>) {
         if self.failed || self.pid != Some(pid)
             || !time.is_finite()
             || time <= 0.0
@@ -150,7 +175,7 @@ impl Frames {
         {
             return;
         }
-        if self.pending.back().is_some_and(|(t, _)| time <= *t)
+        if self.pending.back().is_some_and(|(t, ..)| time <= *t)
             || self.window.back().is_some_and(|t| time <= *t)
         {
             self.repeated += 1;
@@ -160,7 +185,7 @@ impl Frames {
             self.fail();
             return;
         }
-        self.pending.push_back((time, received));
+        self.pending.push_back((time, received, size));
     }
 
     pub fn observe_foreground(&mut self, end: Option<f64>, foreground: bool) {
@@ -202,15 +227,15 @@ impl Frames {
     // Never replay warm-up frames into the first measurable window.
     fn validate_window(&mut self) -> bool {
         let Some(end) = self.last_active else { return false };
-        if self.pending.front().is_some_and(|(t, _)| *t < end - 12.)
-            || self.pending.back().is_some_and(|(t, _)| *t > end + 12.)
+        if self.pending.front().is_some_and(|(t, ..)| *t < end - 12.)
+            || self.pending.back().is_some_and(|(t, ..)| *t > end + 12.)
         {
             self.clear();
             return false;
         }
         if self.verified {
             let mut previous = self.window.back().copied();
-            for &(time, _) in self.pending.iter().take_while(|(t, _)| *t <= end) {
+            for &(time, ..) in self.pending.iter().take_while(|(t, ..)| *t <= end) {
                 if previous.is_some_and(|p| time - p < 0.001) {
                     self.clear();
                     return false;
@@ -221,8 +246,8 @@ impl Frames {
         }
         let mut previous = None;
         let mut count = 0usize;
-        while self.pending.front().is_some_and(|(t, _)| *t <= end) {
-            let (time, _) = self.pending.pop_front().unwrap();
+        while self.pending.front().is_some_and(|(t, ..)| *t <= end) {
+            let (time, ..) = self.pending.pop_front().unwrap();
             if time < end - 1.5 {
                 continue;
             }
@@ -273,15 +298,21 @@ impl Frames {
                     && !self
                         .pending
                         .front()
-                        .is_some_and(|(time, _)| time - *t > 12.0)
+                        .is_some_and(|(time, ..)| time - *t > 12.0)
             })
             .unwrap_or(f64::INFINITY);
         let mut fresh = false;
         let mut ns = vec![];
         let mut ends = vec![];
         let mut cuts = vec![];
-        while self.pending.front().is_some_and(|(time, _)| *time <= end) {
-            let (time, received) = self.pending.pop_front().unwrap();
+        // Match at the same device-clock boundary as FPS, never to a future
+        // frame already received in the same Wi-Fi burst.
+        let mut output = None;
+        let mut streak = 0;
+        while self.pending.front().is_some_and(|(time, ..)| *time <= end) {
+            let (time, received, size) = self.pending.pop_front().unwrap();
+            streak = if size == output { streak + 1 } else { 1 };
+            output = size;
             if let Some(last) = self.window.back() {
                 let dt = time - *last;
                 if dt > FRAME_TIMEOUT && !(self.covers(*last) && self.covers(time)) {
@@ -311,6 +342,12 @@ impl Frames {
             self.last_received = None;
         }
         let mut out = json!({});
+        if let Some(output::Size(width, height)) = output
+            && streak >= 3 && self.last_received.is_some_and(|t| now - t <= FRAME_TIMEOUT)
+        {
+            out["gameOutputWidth"] = width.into();
+            out["gameOutputHeight"] = height.into();
+        }
         if self.probe {
             out["frameProbeVerified"] = true.into();
         }
@@ -443,9 +480,14 @@ impl Trace {
     fn event(&mut self, frames: &mut Frames, row: &[u8], received: f64) {
         let debug = word(row, 48);
         let tid = long(row, 40);
-        if debug == PRESENTED_FRAME {
-            if let Some(&pid) = self.threads.get(&tid) {
-                frames.push(pid, f64::from_bits(long(row, 24)), received);
+        if matches!(debug, PRESENTED_FRAME | output::PASS | output::SUBMIT | output::DRAWABLE) {
+            let Some(&pid) = self.threads.get(&tid) else { return };
+            if Some(pid) != frames.pid { return; }
+            if debug == PRESENTED_FRAME {
+                let size = frames.output.as_mut().and_then(|output| output.present(row));
+                frames.enqueue(pid, f64::from_bits(long(row, 24)), received, size);
+            } else if let Some(output) = frames.output.as_mut() {
+                output.record(debug, row);
             }
             return;
         }

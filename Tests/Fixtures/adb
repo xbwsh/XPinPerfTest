@@ -112,6 +112,20 @@ case "$1" in
         ;;
     -t|-s)
         case "$*" in
+            '-t 77 shell '*'dumpsys -t 2 activity activities'*)
+                case "$*" in
+                    *SurfaceFlinger*|*screencap*|*logcat*|*pidof*) exit 1 ;;
+                esac
+                echo 'serial=serial77'
+                echo 'focus=topResumedActivity=ActivityRecord{abc u0 org.test.app/.Main t10}'
+                ;;
+            *'lookup-one'*'XPinAppCatalog'*)
+                sleep 0.2
+                case "$*" in
+                    *'org.new.app'*) echo 'XPIN_APP {"id":"org.new.app","name":"游戏","version":"2.1","icon":"aWNvbg=="}' ;;
+                    *'org.other.app'*) echo 'XPIN_APP {"id":"org.other.app","name":"其他","icon":"bmV3"}' ;;
+                esac
+                ;;
             *tcpip*) rm -f port-closed; echo restarting ;;
             *service.adb.tcp.port*)
                 echo "XPIN_SERIAL=serial9"

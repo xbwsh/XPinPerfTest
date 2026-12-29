@@ -33,7 +33,7 @@ struct Sample: Identifiable, Codable, Sendable {
     var id: Int
     var seconds: Double
     var fps: Reading
-    let fpsRevision: Int
+    var fpsRevision: Int
     let cpu: Reading
     var lowFPS = Reading(detail: "等待应用呈现帧")
     var power = Reading(detail: "等待读取电池数据")
@@ -70,6 +70,8 @@ struct Sample: Identifiable, Codable, Sendable {
     var powerUpdatedAt: UInt64?
     var applicationPID: Int?
     var applicationExecutable: String?
+    var gameOutput: GameResolution.Pixels?
+    var gameDisplay: GameResolution.Pixels?
     var batteryCelsius: Double?
     var delivery: DeliveryInfo?
     var wirelessGap: Bool? = nil
@@ -455,6 +457,7 @@ struct FrameReadings: Sendable {
     let intervals: [Int64]
     let segment: Int
     var info: FrameBatchInfo?
+    var geometry: HarmonySampler.Geometry?
 }
 
 /// Keep a separate scale per source for the lifetime of one sampler.
@@ -685,6 +688,22 @@ struct FrameWindow {
     private(set) var segment = 0
     private(set) var info = FrameBatchInfo(source: "RenderService")
     private(set) var lostOverlap = false
+
+    // After reopening a Harmony shell, only an exact shared presentation on
+    // the same node proves the OS window still reaches our last measurement.
+    func overlaps(_ times: [Int64], layer: String) -> Bool {
+        self.layer == layer && lastTime.map(times.contains) == true
+    }
+
+    // A busy game can overwrite the beginning of a gap. The remaining
+    // suffix belongs to this session only if the presentation clock advanced
+    // with our recording clock on the exact same node.
+    func retainsSuffix(_ times: [Int64], layer: String, elapsed: Double) -> Bool {
+        guard self.layer == layer, let previous = lastTime, let first = times.first,
+              let latest = times.last, first > previous, first < latest,
+              elapsed > 1.5, elapsed <= 120 else { return false }
+        return abs(Double(latest - previous) / 1e9 - elapsed) <= 0.35
+    }
 
     mutating func reset() {
         lostOverlap = false

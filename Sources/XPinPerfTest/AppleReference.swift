@@ -12,6 +12,10 @@ enum AppleReference {
         case game = "displayed-surfaces-interval"
         case power = "SystemPowerUsageLevel"
     }
+    struct Output: Codable, Sendable {
+        let size: GameResolution.Pixels
+        let frames: Int
+    }
     struct Report: Codable, Sendable {
         let kind: Kind
         let started: String
@@ -25,6 +29,7 @@ enum AppleReference {
         var recordingLowFPS: Double?
         var recordingWatts: Double?
         var recordingCount: Int?
+        var outputs: [Output]?
     }
     struct Target: Sendable {
         let fingerprint: String
@@ -47,7 +52,9 @@ enum AppleReference {
         let kind: Kind
         let index: Int
         let started: String
+        var metalIndex: Int?
     }
+    private static let metalSchema = "metal-io-surface-access"
 
     static func fingerprint(_ id: String) -> String? {
         let udid = id.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) ?? ""
@@ -105,7 +112,14 @@ enum AppleReference {
         let table = try inspect(toc, target: target)
         let path = "/trace-toc/run[@number=\"1\"]/data/table[@schema=\"\(table.kind.rawValue)\"]"
         let values = try await export("values.xml", ["--xpath", path])
-        return try parse(values, table: table, target: target)
+        var metal: Data?
+        if let index = table.metalIndex {
+            // This table is optional. Older traces remain useful for 1% Low.
+            let query = "/trace-toc/run[@number=\"1\"]/data/table[\(index)]"
+            metal = try? await export("metal.xml", ["--xpath", query])
+            try Task.checkCancellation()
+        }
+        return try parse(values, table: table, target: target, metal: metal)
     }
 
     private static var incompatible: CommandError {
@@ -141,7 +155,7 @@ enum AppleReference {
             guard let key = t.attr("schema"), let kind = Kind(rawValue: key) else { return nil }
             return Table(kind: kind, index: index + 1, started: started)
         }
-        guard choices.count == 1, let table = choices.first else {
+        guard choices.count == 1, var table = choices.first else {
             throw CommandError.failed("请选择包含单一显示帧或整机耗电表的 Game Performance 或 Power Profiler 轨迹。")
         }
         if table.kind == .power {
@@ -149,14 +163,40 @@ enum AppleReference {
             guard attached.count == 1, attached.first?.attr("pid") == String(target.pid) else {
                 throw CommandError.failed("Power Profiler 必须附加到同一游戏进程。")
             }
+        } else {
+            let metal = tables.indices.filter { tables[$0].attr("schema") == metalSchema }
+            if metal.count == 1 { table.metalIndex = metal[0] + 1 }
         }
         return table
     }
 
-    static func parse(_ xmlData: Data, table: Table, target: Target) throws -> Report {
+    private struct Rows {
+        let rows: [XMLElement]
+        let ids: [String: XMLElement]
+        let schema: XMLElement?
+
+        func index(_ key: String) -> Int? {
+            let columns = schema?.elements(forName: "col") ?? []
+            let matches = columns.indices.filter {
+                columns[$0].elements(forName: "mnemonic").first?.stringValue == key
+            }
+            return matches.count == 1 ? matches[0] : nil
+        }
+
+        func fields(_ row: XMLElement) throws -> [XMLElement] {
+            try (row.children ?? []).compactMap { value -> XMLElement? in
+                guard let e = value as? XMLElement else { return nil }
+                guard let ref = e.attr("ref") else { return e }
+                guard let other = ids[ref], other.name == e.name else { throw incompatible }
+                return other
+            }
+        }
+    }
+
+    private static func rows(_ xmlData: Data, index: Int) throws -> Rows {
         let root = try xml(xmlData)
         let selected = root.elements(forName: "node").filter {
-            $0.attr("xpath")?.hasSuffix("/run[1]/data[1]/table[\(table.index)]") == true
+            $0.attr("xpath")?.hasSuffix("/run[1]/data[1]/table[\(index)]") == true
         }
         guard selected.count == 1, let node = selected.first else { throw incompatible }
         var ids: [String: XMLElement] = [:]
@@ -166,19 +206,74 @@ enum AppleReference {
                 guard ids.updateValue(e, forKey: key) == nil else { throw incompatible }
             }
         }
+        let rows = node.elements(forName: "row")
+        guard !rows.isEmpty, rows.count <= 200_000 else { throw incompatible }
+        return Rows(rows: rows, ids: ids, schema: node.elements(forName: "schema").first)
+    }
+
+    private struct Access {
+        let time: Int64
+        let size: GameResolution.Pixels
+    }
+
+    private static func accesses(_ xml: Data, index: Int, target: Target) throws -> [UInt64: [Access]] {
+        let data = try rows(xml, index: index)
+        guard data.schema?.attr("name") == metalSchema,
+              let time = data.index("timestamp"), let pid = data.index("pid"), let process = data.index("process"),
+              let surface = data.index("surface-id"), let type = data.index("access-type"),
+              let width = data.index("width"), let height = data.index("height") else { throw incompatible }
+        let last = max(time, pid, process, surface, type, width, height)
+        let processName = "\(target.executable) (\(target.pid))"
+        var matching = [UInt64: [Access]]()
+        for (i, row) in data.rows.enumerated() {
+            if i % 512 == 0 { try Task.checkCancellation() }
+            let fields = try data.fields(row)
+            guard fields.count > last, fields[pid].stringValue == String(target.pid),
+                  fields[process].attr("fmt") == processName, fields[type].stringValue == "1",
+                  let stamp = fields[time].stringValue.flatMap(Int64.init), stamp >= 0,
+                  let id = fields[surface].stringValue.flatMap(UInt64.init), id > 0,
+                  let w = fields[width].stringValue.flatMap(Int.init), let h = fields[height].stringValue.flatMap(Int.init),
+                  let size = GameResolution.Pixels(width: w, height: h) else { continue }
+            matching[id, default: []].append(Access(time: stamp, size: size))
+        }
+        return matching.mapValues { $0.sorted { $0.time < $1.time } }
+    }
+
+    // A direct-display narrative names both the display surface and the
+    // app's IOSurface. Only the latter can identify the submitted Metal image.
+    private static func output(_ text: String, marker: String, start: Int64, latency: Int64,
+                               accesses: [UInt64: [Access]]) -> GameResolution.Pixels? {
+        guard latency > 0, latency <= start, text.hasSuffix(")"),
+              let frame = text.range(of: marker + "Frame "),
+              let token = text.range(of: ":Surface ", range: frame.upperBound..<text.endIndex),
+              Int(text[frame.upperBound..<token.lowerBound]) != nil,
+              let surface = UInt64(text[token.upperBound...].dropLast()),
+              let candidates = accesses[surface] else { return nil }
+        let earliest = start - latency
+        var low = 0, high = candidates.count
+        while low < high {
+            let mid = (low + high) / 2
+            if candidates[mid].time < earliest { low = mid + 1 } else { high = mid }
+        }
+        guard low < candidates.count, candidates[low].time <= start,
+              low + 1 == candidates.count || candidates[low + 1].time > start else { return nil }
+        return candidates[low].size
+    }
+
+    static func parse(_ xmlData: Data, table: Table, target: Target, metal: Data? = nil) throws -> Report {
+        let data = try rows(xmlData, index: table.index)
+        var accesses = [UInt64: [Access]]()
+        if let metal, let index = table.metalIndex {
+            accesses = (try? self.accesses(metal, index: index, target: target)) ?? [:]
+        }
+        let direct = data.index("direct-to-display"), latency = data.index("cpu-to-display-latency")
+        var sizes = [GameResolution.Pixels: Int]()
         var times: [Int64] = [], previous: (start: Int64, end: Int64)?
         var duration = 0.0, weighted = 0.0, count = 0, excluded = 0
         let marker = ", \(target.executable) (\(target.pid)):"
-        let rows = node.elements(forName: "row")
-        guard !rows.isEmpty, rows.count <= 200_000 else { throw incompatible }
-        for (i, row) in rows.enumerated() {
+        for (i, row) in data.rows.enumerated() {
             if i % 512 == 0 { try Task.checkCancellation() }
-            let fields = try (row.children ?? []).compactMap { value -> XMLElement? in
-                guard let e = value as? XMLElement else { return nil }
-                guard let ref = e.attr("ref") else { return e }
-                guard let other = ids[ref], other.name == e.name else { throw incompatible }
-                return other
-            }
+            let fields = try data.fields(row)
             guard fields.count >= 3, fields[0].name == "start-time", fields[1].name == "duration",
                   let t = fields[0].stringValue.flatMap(Int64.init), t >= 0,
                   let span = fields[1].stringValue.flatMap(Int64.init), span >= 0, span <= Int64.max - t else {
@@ -190,6 +285,11 @@ enum AppleReference {
                       event.stringValue == "Display" else { continue }
                 guard let text = fields.first(where: { $0.name == "narrative" })?.attr("fmt"),
                       text.contains(marker), span > 0 else { previous = nil; continue }
+                if !accesses.isEmpty, let direct, let latency, fields.count > max(direct, latency),
+                   fields[direct].stringValue == "1", let delay = fields[latency].stringValue.flatMap(Int64.init),
+                   let size = output(text, marker: marker, start: t, latency: delay, accesses: accesses) {
+                    sizes[size, default: 0] += 1
+                }
                 if let p = previous {
                     if t > p.start && t == p.end { times.append(t - p.start) }
                     else { excluded += 1 }
@@ -210,8 +310,16 @@ enum AppleReference {
             guard let low = LowVerification.sortedLow(times) else {
                 throw CommandError.failed("游戏进程的连续显示间隔不足 100 个，未计算 1% Low。")
             }
+            var outputs: [Output] = []
+            for (size, count) in sizes where count >= 3 {
+                outputs.append(Output(size: size, frames: count))
+            }
+            outputs.sort { a, b in
+                if a.frames != b.frames { return a.frames > b.frames }
+                return a.size.label < b.size.label
+            }
             return Report(kind: .game, started: table.started, pid: target.pid, count: times.count,
-                          lowFPS: low, intervalsNS: times, excluded: excluded)
+                          lowFPS: low, intervalsNS: times, excluded: excluded, outputs: outputs.isEmpty ? nil : outputs)
         case .power:
             guard duration > 0, weighted.isFinite else { throw incompatible }
             return Report(kind: .power, started: table.started, pid: target.pid, count: count,

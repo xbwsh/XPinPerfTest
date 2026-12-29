@@ -53,7 +53,7 @@ final class Gitee: NSObject, ReleaseRemote, URLSessionTaskDelegate, @unchecked S
     func create(_ release: Release) async throws -> Int {
         let payload: [String: Any] = [
             "access_token": token, "tag_name": release.tag, "target_commitish": "main",
-            "name": "XPinPerfTest \(release.version)", "body": release.notes, "prerelease": false
+            "name": "XPin PerfTest \(release.version)", "body": release.notes, "prerelease": false
         ]
         let (status, json) = try await request("releases", body: JSONSerialization.data(withJSONObject: payload))
         guard [200, 201].contains(status), let id = Release.releaseID(json)

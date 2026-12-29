@@ -37,10 +37,46 @@ extension Regression {
         try require(inside.valid == 0 && inside.average == nil &&
                     Array(bridge.dropLast()).chartPoints(for: \.power).count == 1,
                     "estimated an unfinished or selected battery snapshot")
+        var live = RecordingTimeline()
+        for row in bridge.dropLast() {
+            live.append(row)
+            try require(live.metrics.displayedPower?.value == 1 && live.metrics.displayedPower?.detail == row.power.detail,
+                        "iPhone watts or wait status lost before refresh")
+        }
+        try require(live.visible.last?.power.value == nil && live.metrics.all.power.count == 1 &&
+                    live.metrics.summary(live.visible[1...]).power.average == nil,
+                    "displayed watts leaked into recorded values or selection")
+        live.setDualCell(true)
+        try require(live.metrics.displayedPower?.value == 2, "held power ignored dual-cell scaling")
+        live.setDualCell(false)
+        _ = live.apply(.delete(0...0))
+        try require(live.metrics.displayedPower?.value == nil, "held a deleted snapshot")
+        _ = live.apply(.undo)
+        try require(live.metrics.displayedPower?.value == 1, "undo lost held watts")
+        live.append(bridge[20])
+        try require(live.metrics.displayedPower?.value == 3 && live.metrics.all.power.average == 2 &&
+                    live.metrics.powerCadence.valid == 2, "new snapshot did not replace held watts")
+        live.clear()
+        try require(live.metrics.displayedPower == nil, "held power survived reset")
+
+        // Older iPhones can repeat a discharge value without an UpdateTime.
+        // A repeated value is safe to display, but cannot date a chart point.
+        var legacyTracker = IOSPowerTracker()
+        for (i, watts) in [2.5, 2.5, 3.0].enumerated() {
+            let json = #"{"deviceWatts":\#(watts)}"#
+            let event = try JSONDecoder().decode(IOSBridge.Event.self, from: Data(json.utf8))
+            var row = sample(i)
+            row.power = legacyTracker.consume(event, elapsed: Double(i))
+            live.append(row)
+            try require(live.metrics.displayedPower?.value == watts && !row.waitingForPowerRefresh,
+                        "legacy iPhone display or refresh status incorrect")
+        }
+        try require(live.visible[1].power.value == nil && live.metrics.all.power.count == 2 &&
+                    live.metrics.powerCadence.refresh == nil, "duplicate legacy watts counted as a refresh")
         var oldData = bridge
         for i in 1..<20 { oldData[i].power.unchangedDischarge = nil }
         try require(oldData.chartPoints(for: \.power).last?.dashedBefore == true, "old snapshot record not linked")
-        for fault in 0...10 {
+        for fault in 0...12 {
             var interrupted = bridge
             switch fault {
             case 0: interrupted[12].wirelessGap = true
@@ -53,10 +89,18 @@ extension Regression {
             case 7: interrupted[12].applicationPID = 400
             case 8: interrupted[20].powerUpdatedAt = 1000
             case 9: interrupted[12].powerUpdatedAt = nil
-            default: interrupted.removeSubrange(10...13)
+            case 10: interrupted.removeSubrange(10...13)
+            case 11: interrupted[12].power.unchangedDischarge = false
+            default: interrupted[12].delivery = DeliveryInfo(source: "iOS", frameOnly: true)
             }
             try require(interrupted.chartPoints(for: \.power).last?.dashedBefore == false,
                         "bridged iPhone power discontinuity \(fault)")
+            // A change of PID, a later endpoint or an array slice alone
+            // doesn't invalidate an otherwise identical battery snapshot.
+            let expectedWatts: Double? = [7, 8, 10].contains(fault) ? 1 : nil
+            var index = MetricIndex()
+            for row in interrupted.prefix(14) { index.append(row) }
+            try require(index.displayedPower?.value == expectedWatts, "wrong power after interruption \(fault)")
         }
         var rows = (0...20).map { sample($0, $0.isMultiple(of: 20) ? 4 : nil) }
         for i in rows.indices {
@@ -91,6 +135,20 @@ extension Regression {
         }
         var units = BatteryUnits()
         let a = battery("52.027", -500)
+        let single = HarmonySampler.powerBatch("XPIN_ZONE=+0800\n" + a, units: &units)
+        let next = HarmonySampler.powerBatch("XPIN_ZONE=+0800\n" + battery("53.027", -1500), units: &units)
+        try require(single.value == 2 && next.value == 6 && single.batteryPolls?.count == 1 &&
+                    next.batteryPolls?.count == 1 &&
+                    (next.batteryPolls?.first?.at ?? 0) - (single.batteryPolls?.first?.at ?? 0) == 1,
+                    "Harmony single reads lost device timestamps or averaged adjacent ticks")
+        var harmonyCadence = PowerCadence()
+        for (i, reading) in [single, next].enumerated() {
+            var item = sample(i)
+            item.power = reading
+            harmonyCadence.add(item)
+        }
+        try require(harmonyCadence.readPeriod == 1 && harmonyCadence.readings == 2 && harmonyCadence.average == 4,
+                    "Harmony card did not report one measured reading per second")
         let first = "XPIN_ZONE=+0800\n" + a + "XPIN_BATTERY_NEXT\n"
         let b = battery("52.448", -1500)
         let pair = HarmonySampler.powerBatch(first + b, units: &units)
@@ -193,6 +251,41 @@ extension Regression {
         }
         frames += "</node></trace-query-result>"
         let game = try AppleReference.parse(Data(frames.utf8), table: .init(kind: .game, index: 1, started: ""), target: target)
-        try require(game.lowFPS == 50 && game.count == 101, "foreign app surface became a long game frame")
+        try require(game.lowFPS == 50 && game.count == 101 && game.outputs == nil, "foreign app surface became a long game frame")
+        let gameTables = try inspect(toc.replacingOccurrences(of: #"<table schema="SystemPowerUsageLevel"/>"#,
+            with: #"<table schema="displayed-surfaces-interval"/><table schema="metal-io-surface-access"/>"#))
+        try require(gameTables.metalIndex == 2, "missing Metal table")
+        func schema(_ name: String, _ columns: [String]) -> String {
+            let body = columns.map { "<col><mnemonic>\($0)</mnemonic></col>" }.joined()
+            return "<schema name=\"\(name)\">\(body)</schema>"
+        }
+        let end = "</node></trace-query-result>"
+        var display = #"<trace-query-result><node xpath="//trace-toc[1]/run[1]/data[1]/table[1]">"#
+        display += schema("displayed-surfaces-interval",
+            ["start", "duration", "category", "event-label", "direct-to-display", "cpu-to-display-latency"])
+        var metal = #"<trace-query-result><node xpath="//trace-toc[1]/run[1]/data[1]/table[2]">"#
+        metal += schema("metal-io-surface-access", ["timestamp", "process", "pid", "surface-id", "width", "height", "access-type"])
+        for n in 1...105 {
+            let time = n * 20_000_000
+            display += """
+            <row><start-time>\(time)</start-time><duration>20000000</duration><display-event-name>Display</display-event-name>
+            <narrative fmt="Direct to Display (Surface 70, Game (42):Frame \(n):Surface 11)"/>
+            <boolean>\(n == 5 ? 0 : 1)</boolean><duration>10000000</duration></row>
+            """
+            guard n <= 15 else { continue }
+            let entry = """
+            <row><start-time>\(time - (n == 3 ? 11_000_000 : 1_000_000))</start-time>
+            <process fmt="Game (42)"/><uint64>\(n == 1 ? 41 : 42)</uint64><uint64>\(n == 2 ? 70 : 11)</uint64>
+            <uint32>\(n <= 12 ? 2122 : 1800)</uint32><uint32>976</uint32><uint32>\(n == 4 ? 0 : 1)</uint32></row>
+            """
+            metal += entry
+            if n == 6 { metal += entry }
+        }
+        let input = Data((display + end).utf8)
+        let reportWithSizes = try AppleReference.parse(input, table: gameTables, target: target, metal: Data((metal + end).utf8))
+        try require(reportWithSizes.count == 104 && reportWithSizes.outputs?.map(\.frames) == [6, 3] &&
+                    reportWithSizes.outputs?.map(\.size.width) == [2122, 1800], "incorrect display/Metal frame association")
+        let malformed = try AppleReference.parse(input, table: gameTables, target: target, metal: Data("<invalid/>".utf8))
+        try require(malformed.outputs == nil && malformed.lowFPS == 50, "optional Metal data invalidated frame comparison")
     }
 }

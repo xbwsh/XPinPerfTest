@@ -23,7 +23,7 @@ struct ConnectedDeviceRow: View {
         let missing = center.missingLinks.contains(device)
         let online = monitor.connection == .online && !missing && !center.checkingLinks.contains(device)
         let disconnecting = center.isDisconnecting(device)
-        let canSwitch = online && device.transport == "USB" && device.platform != .iPhone
+        let canSwitch = online && device.transport == "USB"
         let unplug = online && selected && device.platform != .iPhone && device.isWireless &&
             center.connected.contains { !$0.device.isWireless && !$0.running && $0.device.samePhone(as: device) }
         let showsBadge = !disconnecting && (canSwitch || unplug)
@@ -80,7 +80,8 @@ struct ConnectedDeviceRow: View {
     private func wifiButton(_ device: TestDevice) -> some View {
         let connected = center.devices.contains { $0.isWireless && $0.samePhone(as: device) }
         let title = connected ? "切换至 Wi-Fi" : "一键无线连接"
-        let detail = connected ? "使用已连接的 Wi-Fi" : device.platform == .android ?
+        let detail = connected ? "使用已连接的 Wi-Fi" : device.platform == .iPhone ?
+            "请在访达中启用通过 Wi-Fi 显示此 iPhone。" : device.platform == .android ?
             "先尝试已有无线端口，需要重启手机调试服务时会请你确认。" :
             "手机与 Mac 需连接同一 Wi-Fi。必要时会开启手机的 5555 端口，调试服务将短暂重连。"
         return Button {
@@ -165,16 +166,16 @@ struct DisconnectPanel: View {
 
     private var detail: String {
         if device.platform == .iPhone {
-            return "只断开 XPinPerfTest 中的这条连接，保留配对和采集记录。"
+            return "只断开 XPin PerfTest 中的这条连接，保留配对和采集记录。"
         }
         if !device.isWireless {
-            return "只断开 XPinPerfTest 中的 USB 连接，保留采集记录。"
+            return "只断开 XPin PerfTest 中的 USB 连接，保留采集记录。"
         }
         if device.platform == .harmonyOS && device.hdcOwned != true {
-            return "只在 XPinPerfTest 中断开，保留共享 HDC 连接和采集记录。"
+            return "只在 XPin PerfTest 中断开，保留共享 HDC 连接和采集记录。"
         }
         if device.platform == .android && device.adbSessionID == nil {
-            return "只在 XPinPerfTest 中移除，其他工具的共享 ADB 连接和采集记录会保留。"
+            return "只在 XPin PerfTest 中移除，其他工具的共享 ADB 连接和采集记录会保留。"
         }
         return "断开本软件的 Wi-Fi 连接，保留其他应用正在使用的通道、USB 连接和采集记录。"
     }

@@ -12,6 +12,97 @@ struct DeliveryInfo: Sendable, Codable {
     var lateDiscarded = 0
 }
 
+/// The transport reader keeps draining its pipe while the consumer is busy.
+/// Only wake-ups are coalesced. Real samples are bounded by both clock and
+/// count, and control replies (especially reset acknowledgements) stay ordered.
+final class SampleInbox<Value: Sendable>: @unchecked Sendable {
+    private enum Failure: Error { case badTimestamp, controlOverflow }
+    struct Item: Sendable {
+        let value: Value
+        let sequence: Int?
+        let acquired: Double?
+        var lost = 0
+        var age: Double {
+            acquired.map { max(0, ProcessInfo.processInfo.systemUptime - $0) } ?? 0
+        }
+    }
+
+    private let lock = NSLock()
+    private var pending: [Item] = []
+    private var sequence = 0
+    private var samples = 0
+    private var dropped = 0
+    private var closed = false
+    private let pulse = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    var ready: AsyncThrowingStream<Void, Error> { pulse.stream }
+
+    private func trim(now: Double) {
+        while let i = pending.firstIndex(where: { $0.acquired != nil }),
+              samples > 120 || now - (pending[i].acquired ?? now) >= 120 {
+            pending.remove(at: i)
+            samples -= 1
+            dropped += 1
+        }
+    }
+
+    @discardableResult
+    func send(_ value: Value, acquired: Double?, reset: Bool = false,
+              now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.lock()
+        guard !closed else { lock.unlock(); return false }
+        guard now.isFinite, acquired?.isFinite != false else {
+            lock.unlock()
+            finish(Failure.badTimestamp)
+            return false
+        }
+        if reset {
+            pending.removeAll(keepingCapacity: true)
+            samples = 0
+            dropped = 0
+            sequence = 0
+        }
+        if acquired != nil {
+            pending.append(Item(value: value, sequence: sequence, acquired: acquired))
+            samples += 1
+            sequence += 1
+        } else {
+            // Status-only helpers must not grow the queue indefinitely.
+            // Never silently evict an ordered acknowledgement.
+            if pending.count - samples >= 120 {
+                lock.unlock()
+                finish(Failure.controlOverflow)
+                return false
+            }
+            pending.append(Item(value: value, sequence: nil, acquired: nil))
+        }
+        trim(now: now)
+        lock.unlock()
+        if case .terminated = pulse.continuation.yield(()) { return false }
+        return true
+    }
+
+    func next(now: Double = ProcessInfo.processInfo.systemUptime) -> Item? {
+        lock.lock()
+        defer { lock.unlock() }
+        trim(now: now)
+        guard !pending.isEmpty else { return nil }
+        var item = pending.removeFirst()
+        if item.acquired != nil {
+            samples -= 1
+            item.lost = dropped
+            dropped = 0
+        }
+        return item
+    }
+
+    func finish(_ error: Error? = nil) {
+        lock.lock()
+        closed = true
+        lock.unlock()
+        pulse.continuation.finish(throwing: error)
+    }
+}
+
 struct CaptureSchedule {
     private var next = ContinuousClock.now
     mutating func wait() async {
@@ -65,15 +156,27 @@ extension Sample {
     /// Use a common monotonic clock and require proof that the batch begins
     /// at the preceding endpoint. A long stall remains one real interval.
     func splitFrames(after previous: Sample?) -> [Sample] {
-        guard let prev = previous, seconds - prev.seconds > 1.5,
-              sameFrameSegment(as: prev), fps.layer == prev.fps.layer,
-              wirelessGap != true, prev.wirelessGap != true, delivery?.disconnected != true,
-              delivery?.missing == 0, let info = batchInfo, info.breaks.isEmpty, info.lost == 0,
-              info.source == prev.batchInfo?.source, let origin = prev.batchInfo?.ends.last, origin > 0,
+        guard let prev = previous, seconds - prev.seconds > 1.5, fps.layer == prev.fps.layer,
+              wirelessGap != true, prev.wirelessGap != true,
+              delivery?.missing == 0, let info = batchInfo,
+              info.source == prev.batchInfo?.source, let priorEnd = prev.batchInfo?.ends.last, priorEnd > 0,
               let durations = frameIntervalsNS, durations.count == info.ends.count,
-              let last = info.ends.last, last > origin else { return [self] }
-        let span = Double(last - origin) / 1e9
+              let last = info.ends.last, last > priorEnd else { return [self] }
+        let span = Double(last - priorEnd) / 1e9
         guard abs(span - (seconds - prev.seconds)) <= 0.35 else { return [self] }
+        let origin: Int64
+        if info.source == "RenderService", let node = info.surfaceNode, node == prev.batchInfo?.surfaceNode,
+           delivery?.disconnected == true, info.breaks == [0], info.lost == 1,
+           let first = info.ends.first, let duration = durations.first, acceptsInterval(duration),
+           first > duration, first - duration > priorEnd {
+            // The OS overwrote the beginning of the gap. Rebucket only the
+            // retained real intervals and keep the cut on the first one.
+            origin = first - duration
+        } else {
+            guard sameFrameSegment(as: prev), delivery?.disconnected != true,
+                  info.breaks.isEmpty, info.lost == 0 else { return [self] }
+            origin = priorEnd
+        }
         var prior = origin
         var ranges: [Range<Int>] = []
         var start = 0
@@ -116,7 +219,12 @@ extension Sample {
             part.fps = fps
             part.frameIntervalsNS = intervals
             part.batchInfo = FrameBatchInfo(source: info.source, ends: Array(info.ends[range]),
-                                            repeated: end == last ? info.repeated : 0)
+                                            repeated: end == last ? info.repeated : 0,
+                                            surfaceNode: info.surfaceNode, uniqueSurfaceName: info.uniqueSurfaceName)
+            if origin != priorEnd {
+                part.delivery?.disconnected = result.isEmpty
+                if result.isEmpty { part.batchInfo?.breakAt(0) }
+            }
             result.append(part)
         }
         return result
@@ -153,7 +261,11 @@ struct TransportReport: Sendable {
         }
         lostWindows += s.batchInfo?.lost ?? 0
         if s.wirelessGap == true { missing += 1 }
-        guard let prev, !s.followsCut else { return }
+        guard !s.followsCut else { return }
+        guard let prev else {
+            missing += max(0, s.delivery?.missing ?? 0)
+            return
+        }
         let dt = s.seconds - prev.seconds
         let holes = max(0, min(86_400_000,dt.rounded()) - 1)
         missing += max(s.delivery?.missing ?? 0, Int(holes))

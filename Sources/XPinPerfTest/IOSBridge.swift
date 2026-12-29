@@ -50,12 +50,23 @@ struct IOSBridge: Sendable {
     let executable: URL
 
     struct Event: Decodable, Sendable {
-        let deliveryDelay: Double?
+        var deliveryDelay: Double?
+        var deliverySequence: Int?
+        var deliveryLost: Int?
+        let buffering: Bool?
         let elapsed: Double?
         let cpu: Double?
         let gameFPS: Double?
         let pid: Int?
         let applicationExecutable: String?
+        let gameOutputWidth: Int?
+        let gameOutputHeight: Int?
+        let gameOutputUnavailable: Bool?
+        var gameOutput: GameResolution.Pixels? {
+            guard let pid, pid > 0, let width = gameOutputWidth, let height = gameOutputHeight,
+                  gameOutputUnavailable != true, !isChannelRecovery, (traceLosses ?? 0) == 0 else { return nil }
+            return GameResolution.Pixels(width: width, height: height)
+        }
         let batteryCurrentMA: Double?
         let batteryVoltageMV: Double?
         let batteryCapacityMAH: Double?
@@ -103,9 +114,11 @@ struct IOSBridge: Sendable {
         let wifiComplete: Bool
     }
 
-    func devices(knownUDIDs: [String] = [], excluding skipped: [String] = [], inspect: [String]? = nil) async throws -> DeviceList {
+    func devices(knownUDIDs: [String] = [], excluding skipped: [String] = [], inspect: [String]? = nil,
+                 includeModels: Bool = false) async throws -> DeviceList {
         var arguments = ["devices"]
         if let inspect { arguments += ["--list-only"] + inspect.flatMap { ["--inspect", $0] } }
+        if includeModels { arguments.append("--models") }
         for id in Set(knownUDIDs).sorted() where !id.isEmpty { arguments += ["--known", id] }
         for id in skipped { arguments += ["--exclude", id] }
         return try await list(arguments, timeout: 12)
@@ -129,8 +142,11 @@ struct IOSBridge: Sendable {
         return match
     }
 
-    func apps(device: String) async throws -> [InstalledApp] {
-        let items: [InstalledApp] = try await list(["apps", device], timeout: 18)
+    func apps(device: String, bundle: String? = nil) async throws -> [InstalledApp] {
+        let arguments = ["apps", device] + (bundle.map { [$0] } ?? [])
+        let timeout: Double = bundle == nil ? 18 : (device.hasPrefix("wifi:") ? 15 : 9)
+        let items: [InstalledApp] = try await list(arguments, timeout: timeout)
+        if let bundle, items.count != 1 || items.first?.id != bundle { return [] }
         return items.map { app -> InstalledApp in
             // Keep the device's own localized name searchable even when it
             // reports an English executable name on a Chinese phone.
@@ -182,10 +198,21 @@ struct IOSBridge: Sendable {
         try output.fileHandleForWriting.close()
 
         try await withTaskCancellationHandler {
-            for try await event in Self.events(from: output.fileHandleForReading) {
+            let inbox = Self.events(from: output.fileHandleForReading)
+            defer { inbox.finish() }
+            for try await _ in inbox.ready {
                 try Task.checkCancellation()
-                if let error = event.error { throw CommandError.failed(error) }
-                await consume(event)
+                while let item = inbox.next() {
+                    try Task.checkCancellation()
+                    var event = item.value
+                    if let error = event.error { throw CommandError.failed(error) }
+                    if let index = item.sequence {
+                        event.deliveryDelay = item.age
+                        event.deliverySequence = index
+                        event.deliveryLost = item.lost
+                    }
+                    await consume(event)
+                }
             }
             try Task.checkCancellation()
             throw CommandError.failed("iPhone 采集连接已结束")
@@ -196,37 +223,42 @@ struct IOSBridge: Sendable {
 
     // FileHandle.bytes can serialize reads across different pipes. A phone
     // waiting for its next sample must never stall another phone's stream.
-    private static func events(from pipe: FileHandle) -> AsyncThrowingStream<Event, Error> {
-        AsyncThrowingStream { continuation in
-            DispatchQueue(label: "XPinPerfTest.iPhone.samples", qos: .userInitiated).async {
-                defer { try? pipe.close() }
-                do {
-                    let decoder = JSONDecoder()
-                    var buffer = Data()
-                    var chunk = [UInt8](repeating: 0, count: 32_768)
-                    while true {
-                        // Consume just the bytes currently written, even when
-                        // the helper keeps stdout open waiting for a reset.
-                        let count = Darwin.read(pipe.fileDescriptor, &chunk, chunk.count)
-                        if count == 0 { break }
-                        if count < 0 {
-                            if errno == EINTR { continue }
-                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                        }
-                        buffer.append(contentsOf: chunk.prefix(count))
-                        while let end = buffer.firstIndex(of: 0x0a) {
-                            let event = try decoder.decode(Event.self, from: buffer[..<end])
-                            buffer.removeSubrange(...end)
-                            if case .terminated = continuation.yield(event) { return }
-                        }
+    private static func events(from pipe: FileHandle) -> SampleInbox<Event> {
+        let inbox = SampleInbox<Event>()
+        let accept: @Sendable (Event) -> Bool = { event in
+            let now = ProcessInfo.processInfo.systemUptime
+            let acquired = event.elapsed.map { _ in now - max(0, event.deliveryDelay ?? 0) }
+            return inbox.send(event, acquired: acquired, reset: event.resetID != nil, now: now)
+        }
+        DispatchQueue(label: "XPinPerfTest.iPhone.samples", qos: .userInitiated).async {
+            defer { try? pipe.close() }
+            do {
+                let decoder = JSONDecoder()
+                var buffer = Data()
+                var chunk = [UInt8](repeating: 0, count: 32_768)
+                while true {
+                    // Consume just the bytes currently written, even when
+                    // the helper keeps stdout open waiting for a reset.
+                    let count = Darwin.read(pipe.fileDescriptor, &chunk, chunk.count)
+                    if count == 0 { break }
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                     }
-                    if !buffer.isEmpty { continuation.yield(try decoder.decode(Event.self, from: buffer)) }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+                    buffer.append(contentsOf: chunk.prefix(count))
+                    while let end = buffer.firstIndex(of: 0x0a) {
+                        let event = try decoder.decode(Event.self, from: buffer[..<end])
+                        buffer.removeSubrange(...end)
+                        if !accept(event) { return }
+                    }
                 }
+                if !buffer.isEmpty { _ = accept(try decoder.decode(Event.self, from: buffer)) }
+                inbox.finish()
+            } catch {
+                inbox.finish(error)
             }
         }
+        return inbox
     }
 
     private static func terminate(_ process: Process) {
@@ -264,7 +296,8 @@ struct IOSPowerTracker {
         if duplicate {
             let age = Int(min(86400, max(0, elapsed - (lastSeen ?? elapsed))))
             let reason = stamp == nil ? "刷新时间未知" : "电池未刷新"
-            let sameDischarge = stamp != nil && stamp == lastStamp && lastWatts != nil &&
+            // Without UpdateTime, duplicate already requires identical readings.
+            let sameDischarge = (stamp == nil || stamp == lastStamp) && lastWatts != nil &&
                 event.deviceWatts != nil && event.batteryFlowWatts == nil
             return Reading(detail: "\(reason) · 已等待 \(age) 秒", unchangedDischarge: sameDischarge)
         }

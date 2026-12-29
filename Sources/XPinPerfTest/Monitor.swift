@@ -79,24 +79,63 @@ final class Monitor: ObservableObject, Identifiable {
     private(set) var isArchived = false
     var onArchive: ((Monitor) -> Void)?
 
+    @Published private var automaticTarget = true
+
+    var followsForeground: Bool {
+        guard automaticTarget, !isArchived, connection == .online, !running, !hasRecording,
+              !editing, !exporting else { return false }
+        switch selectedPlatform {
+        case .android: return adb != nil
+        case .harmonyOS: return hdc != nil && !awaitingHarmonyIdentity
+        case .iPhone: return false
+        }
+    }
+
     var package: String {
         get { running ? recordingMetadata.bundleID : draftPackage }
-        set {
-            guard !running, !editing, !exporting, connection != .offline, newValue != draftPackage else { return }
-            if hasRecording, newValue.trimmingCharacters(in: .whitespacesAndNewlines) != recordedBundleID {
-                guard let onArchive else { return }
-                onArchive(archivedRecording())
-                clearRecording()
-                recordingMetadata = RecordingMetadata()
-            }
-            invalidateForeground()
-            draftPackage = newValue
-            resetLayers()
+        set { choosePackage(newValue, follow: false) }
+    }
+
+    private func choosePackage(_ newValue: String, follow: Bool) {
+        guard !running, !editing, !exporting, !isArchived, connection != .offline else { return }
+        // Even choosing the same row explicitly pins it against later polls.
+        if automaticTarget != follow { automaticTarget = follow }
+        guard newValue != draftPackage else {
+            if !follow && choosingForeground { invalidateForeground() }
+            return
         }
+        if hasRecording, newValue.trimmingCharacters(in: .whitespacesAndNewlines) != recordedBundleID {
+            guard let onArchive else { return }
+            onArchive(archivedRecording())
+            clearRecording()
+            recordingMetadata = RecordingMetadata()
+        }
+        let foreground = choosingForeground || follow
+        let prior = graphicsTarget
+        invalidateForeground()
+        draftPackage = newValue
+        resetLayers()
+        // Confirming the already visible game shouldn't blank its preview.
+        // Only the exact package from a verified layer can claim it.
+        if let window = graphicsWindow, window.target == prior, prior.preview,
+           prior.package.isEmpty, prior.layer == nil, window.isFresh,
+           window.current.resolution?.layer.package == targetPackage {
+            graphicsWindow?.target = graphicsTarget
+        } else if graphicsWindow?.target != graphicsTarget {
+            graphicsWindow = nil
+        }
+        resolveTarget(immediately: foreground)
     }
     @Published private(set) var packages: [InstalledApp] = []
     private var timeline = RecordingTimeline()
-    var store: RecordingStore?
+    let thermal = ThermalSession()
+    var store: RecordingStore? {
+        didSet {
+            if isArchived, let store {
+                thermal.restore(ThermalRecord.load(in: store.directoryURL, id: recordID))
+            }
+        }
+    }
     private(set) var recordID = UUID()
     private(set) var unloaded: RecordingHeader?
     private var saveGeneration = 0
@@ -158,11 +197,13 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     private func retireRecording() -> Bool {
-        if let store, hasRecording {
+        thermal.stop()
+        if let store, hasRecording || thermal.hasCapture {
             do { try store.remove(recordID) }
             catch { onSaveFailure?(error.localizedDescription); return false }
         }
         unloaded = nil
+        thermal.restore(nil)
         recordID = UUID()
         return true
     }
@@ -213,6 +254,15 @@ final class Monitor: ObservableObject, Identifiable {
     @Published private(set) var running = false {
         didSet {
             guard running != oldValue else { return }
+            if running {
+                thermal.begin(in: store?.directoryURL, id: recordID, at: recordingMetadata.startedAt)
+            } else {
+                thermal.stop()
+                if !hasRecording, thermal.hasCapture, let store {
+                    try? ThermalRecord.remove(in: store.directoryURL, id: recordID)
+                    thermal.restore(nil)
+                }
+            }
             wakeLock = running ? CaptureWakeLock() : nil
             let key = announcedKey ?? device.physicalID
             announcedKey = running ? key : nil
@@ -225,6 +275,18 @@ final class Monitor: ObservableObject, Identifiable {
     @Published private(set) var loadingPackages = false
     @Published private(set) var foregroundApp: InstalledApp?
     @Published private(set) var foregroundLoading = false
+    @Published private(set) var choosingForeground = false
+    @Published private var resolvingTarget = false
+    // Keep targeted lookups separate from the full picker. A single resolved
+    // foreground app must never be mistaken for a complete device catalog.
+    @Published private var targetApps: [String: InstalledApp] = [:]
+    var onAppArtwork: (([InstalledApp]) -> Void)?
+    @Published var harmonyIcons = HarmonyAppIcons()
+
+    func displayApp(_ app: InstalledApp) -> InstalledApp {
+        selectedPlatform == .harmonyOS ? harmonyIcons.decorate(app) : app
+    }
+    private var targetTask: Task<Void, Never>?
     @Published private(set) var sessionMessage = ""
 
     @Published private(set) var fpsLayers: [String] = []
@@ -246,6 +308,12 @@ final class Monitor: ObservableObject, Identifiable {
         WirelessRecovery(device, session: device.adbSessionID, transport: device.transportID)
     }
     private var cachedThrough: ContinuousClock.Instant?
+    private var harmonyStream: HarmonyStream?
+    var awaitingHarmonyStream: Bool {
+        guard running, selectedPlatform == .harmonyOS, device.hardwareSerial != nil,
+              let deadline = cachedThrough else { return false }
+        return ContinuousClock.now < deadline
+    }
     private var awaitingCachedAndroid: Bool {
         guard running, recovery != nil, let deadline = cachedThrough else { return false }
         return ContinuousClock.now < deadline
@@ -317,10 +385,11 @@ final class Monitor: ObservableObject, Identifiable {
 
     func confirm(_ newDevice: TestDevice, adb: ADB?) {
         if running, selectedPlatform == .harmonyOS, device.isWireless,
-           device.id != newDevice.id || (connection == .checking && misses > 0) {
+           device.id != newDevice.id || (connection == .checking && misses > 0 && harmonyStream == nil) {
             // In-flight frame and battery batches still belong to the old link.
             linkRevision += 1
-            fpsRevision += 1
+            if cachedThrough == nil { fpsRevision += 1 }
+            harmonyStream?.close()
             sessionMessage = ""
         }
         if running, recovery != nil, connection == .checking || device.transportID != newDevice.transportID {
@@ -345,18 +414,19 @@ final class Monitor: ObservableObject, Identifiable {
         if running, selectedPlatform == .iPhone, let deadline = iosRecoveryDeadline,
            ContinuousClock.now < deadline { return }
         if running, selectedPlatform == .iPhone, let lastHeartbeat,
-           Date().timeIntervalSince(lastHeartbeat) < 15 {
-            return // Allow the helper’s 12 s sample timeout and cleanup before declaring loss.
+           Date().timeIntervalSince(lastHeartbeat) < 25 {
+            return // The same Instruments read can span a transient Wi-Fi stall.
         }
         // A failed discovery command is not a confirmed loss of a live transport.
         if !complete, recovery != nil { return }
         if complete { misses += 1 }
         let threshold = running ? (device.isWireless ? 6 : 2) : (background ? 2 : 1)
-        if !complete || misses < threshold || awaitingCachedAndroid {
+        if !complete || misses < threshold || awaitingCachedAndroid || awaitingHarmonyStream {
             if running, recovery != nil, connection != .checking {
                 linkRevision += 1
                 sessionMessage = "无线连接中断，正在确认设备身份…"
             }
+            if graphicsWindow != nil { graphicsWindow = nil }
             connection = .checking
             return
         }
@@ -366,12 +436,17 @@ final class Monitor: ObservableObject, Identifiable {
     func disconnect() {
         releaseTransport()
         connection = .offline
-        packages = packages.filter { $0.id == recordedBundleID }
+        graphicsWindow = nil
+        packages = knownApp(recordedBundleID).map { [$0] } ?? []
         invalidateForeground()
         iosPackageTask?.cancel()
         iosPackageTask = nil
         packageRequest = nil
         loadingPackages = false
+        targetTask?.cancel()
+        targetTask = nil
+        resolvingTarget = false
+        targetApps.removeAll()
         if running {
             stop()
             sessionMessage = "设备已断开，采集已停止。"
@@ -383,7 +458,84 @@ final class Monitor: ObservableObject, Identifiable {
     var recordedAt: Date { unloaded?.date ?? history.first?.capturedAt ?? recordingMetadata.startedAt }
     var recordedApp: String { recordingMetadata.application }
     var recordedBundleID: String { recordingMetadata.bundleID }
-    var activeApp: InstalledApp? { packages.first { $0.id == targetPackage } }
+    private func knownApp(_ id: String) -> InstalledApp? {
+        let listed = packages.first { $0.id == id }
+        if let listed, listed.name != id || listed.icon != nil {
+            var app = listed
+            if app.icon == nil { app.icon = targetApps[id]?.icon }
+            return app
+        }
+        return targetApps[id] ?? listed
+    }
+
+    var activeApp: InstalledApp? { knownApp(targetPackage).map(displayApp) }
+
+    var applicationProgress: String? {
+        guard !isArchived, connection == .online else { return nil }
+        if choosingForeground { return "正在识别前台应用…" }
+        if resolvingTarget && activeApp?.icon == nil || (loadingPackages && activeApp == nil && !targetPackage.isEmpty) {
+            if selectedPlatform == .harmonyOS { return "正在读取应用信息…" }
+            if let app = activeApp, app.name != app.id { return "\(app.name) · 正在加载图标…" }
+            return "正在加载名称和图标…"
+        }
+        return nil
+    }
+
+    private func resolveTarget(immediately: Bool = false) {
+        targetTask?.cancel()
+        targetTask = nil
+        resolvingTarget = false
+        let id = targetPackage, device = selectedDevice
+        guard !running, !isArchived, connection == .online, validPackage, id.contains("."),
+              id.utf8.count <= 255 else { return }
+        let selected = activeApp
+        guard selected?.icon == nil, targetApps[id] == nil else { return }
+        switch selectedPlatform {
+        case .android: guard catalog != nil, adb != nil else { return }
+        case .iPhone: guard ios != nil else { return }
+        case .harmonyOS: guard packages.isEmpty, !loadingPackages else { return }
+        }
+        resolvingTarget = true
+        targetTask = Task { [weak self] in
+            if !immediately && selected == nil {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled {
+                    resolvingTarget = false
+                    targetTask = nil
+                }
+            }
+            guard selectedDevice == device, connection == .online, targetPackage == id,
+                  activeApp?.icon == nil else { return }
+            let resolved: InstalledApp?
+            switch selectedPlatform {
+            case .android:
+                guard let adb, let catalog else { return }
+                resolved = try? await adb.application(id, device: device, catalog: catalog)
+            case .iPhone:
+                resolved = try? await ios?.apps(device: device, bundle: id).first
+            case .harmonyOS:
+                // The list belongs to the phone and remains useful even if
+                // the user edits the package field while it is loading.
+                if !loadingPackages && packages.isEmpty { await Task { await self.loadPackages(for: device) }.value }
+                return
+            }
+            guard let app = resolved, app.id == id, !Task.isCancelled,
+                  selectedDevice == device, targetPackage == id, connection == .online else { return }
+            targetApps[id] = app
+            onAppArtwork?([app])
+            if foregroundApp?.id == id { foregroundApp = app }
+            updateRecordingApp(app)
+        }
+    }
+
+    private func updateRecordingApp(_ app: InstalledApp) {
+        guard running, app.id == recordedBundleID else { return }
+        if app.name != app.id { recordingMetadata.application = app.name }
+        if let version = app.version { recordingMetadata.appVersion = version }
+    }
 
     var targetPackage: String { package.trimmingCharacters(in: .whitespacesAndNewlines) }
     var recordingDuration: Double { unloaded?.duration ?? history.recordingDuration }
@@ -441,6 +593,148 @@ final class Monitor: ObservableObject, Identifiable {
         return Reading(detail: "正在切换 FPS 图层", layer: selectedFPSLayer)
     }
 
+    // Harmony can follow a unique foreground page without a visible
+    // graphics panel or polling RenderService for an idle device.
+    var harmonyForegroundTarget: TestDevice? {
+        selectedPlatform == .harmonyOS && followsForeground ? device : nil
+    }
+
+    func pollHarmonyForeground(for target: TestDevice) async {
+        guard !Task.isCancelled, let hdc, !foregroundLoading, harmonyForegroundTarget == target else { return }
+        let request = foregroundRequest
+        let sampler = HarmonySampler(hdc: hdc, device: target, package: "")
+        guard let app = await sampler.foregroundPackage(), !Task.isCancelled, !foregroundLoading,
+              harmonyForegroundTarget == target, request == foregroundRequest,
+              app != targetPackage || foregroundApp?.id != app else { return }
+        updateForeground(app)
+    }
+
+    // The panel owns the polling task. Keep its result on this monitor only,
+    // never in the recording's samples, statistics or exported metadata.
+    private struct GraphicsWindow {
+        var target: AndroidGraphicsProbe.Target
+        let previous: AndroidGraphicsProbe.Snapshot?
+        let current: AndroidGraphicsProbe.Snapshot
+        let collected = ContinuousClock.now
+        var measured: OnePlusGraphics.Measurement?
+        var isFresh: Bool { collected.duration(to: .now) < .seconds(target.preview ? 4 : 3) }
+    }
+    @Published private var graphicsWindow: GraphicsWindow?
+    private var finalGraphics: (target: AndroidGraphicsProbe.Target, value: GraphicsEnhancement)?
+    private var graphicsCheck: Task<OnePlusGraphics.Measurement?, Never>?
+    private var nativeSchedule = OnePlusGraphics.Schedule()
+    @Published var measureNativeFPS = UserDefaults.standard.object(forKey: "onePlusMeasureNativeFPS") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(measureNativeFPS, forKey: "onePlusMeasureNativeFPS")
+            graphicsWindow?.measured = nil
+            nativeSchedule = .init()
+            if !measureNativeFPS { graphicsCheck?.cancel() }
+        }
+    }
+
+    private var graphicsTarget: AndroidGraphicsProbe.Target {
+        .init(device: device, package: targetPackage, layer: selectedFPSLayer ?? currentFPS?.layer,
+              record: recordID, revision: fpsRevision, preview: !running && !hasRecording)
+    }
+
+    var graphicsProbe: AndroidGraphicsProbe? {
+        guard !isArchived, connection == .online, device.platform == .android,
+              running || (!hasRecording && (targetPackage.isEmpty || validPackage)),
+              followsForeground || AndroidGraphicsProbe.canPreviewForeground(device), let adb else { return nil }
+        if !followsForeground && (device.transportID == nil || device.hardwareSerial?.isEmpty != false) {
+            return nil
+        }
+        return AndroidGraphicsProbe(adb: adb, target: graphicsTarget)
+    }
+
+    // A panel may be recreated when switching between one and several phones.
+    // Reuse the same monitor's fresh observation without extending its lifetime.
+    func graphicsBaseline(for target: AndroidGraphicsProbe.Target) -> AndroidGraphicsProbe.Snapshot? {
+        guard let window = graphicsWindow, window.isFresh, graphicsProbe?.target == target else { return nil }
+        if window.target == target { return window.current }
+        // The D2 command is acknowledged just once. On entering capture or
+        // resolving the automatic layer, validate it against a fresh hardware
+        // session in RedmiGraphics. A preview never supplies a frame counter.
+        let prior = window.target
+        guard !target.preview, window.current.redmi?.ldsr == true,
+              prior.device == target.device, prior.record == target.record, prior.revision == target.revision,
+              prior.package == target.package, prior.layer == nil,
+              let layer = window.current.resolution?.layer, layer.package == target.package,
+              target.layer == nil || target.layer == layer.name else { return nil }
+        return window.current
+    }
+
+    /// Use the same foreground read even on phones without enhancement
+    /// counters. A manual selection or recording always wins a race with it.
+    func observePanel(_ observation: AndroidGraphicsProbe.Observation?, after previous: AndroidGraphicsProbe.Snapshot?,
+                      for target: AndroidGraphicsProbe.Target) {
+        guard !Task.isCancelled, graphicsProbe?.target == target else { return }
+        if target.preview, followsForeground, !foregroundLoading, let app = observation?.foreground,
+           app != targetPackage {
+            updateForeground(app)
+            // A query for the former target stops at the focus check. A
+            // first, untargeted query can already contain valid game data.
+            if target.package.isEmpty, targetPackage == app, let current = observation?.snapshot,
+               current.resolution?.layer.package == app {
+                observeGraphics(current, after: nil, for: graphicsTarget)
+            }
+            return
+        }
+        observeGraphics(observation?.snapshot, after: previous, for: target)
+    }
+
+    func observeGraphics(_ current: AndroidGraphicsProbe.Snapshot?, after previous: AndroidGraphicsProbe.Snapshot?,
+                         for target: AndroidGraphicsProbe.Target) {
+        guard graphicsProbe?.target == target else { return }
+        guard let current else {
+            graphicsWindow = nil
+            return
+        }
+        var window = GraphicsWindow(target: target, previous: previous, current: current)
+        if current.onePlus != nil, let prior = graphicsWindow, prior.target == target,
+           current.matches(prior.current), previous != nil, current.submissionRate(after: prior.current) != nil {
+            window.measured = prior.measured
+        }
+        graphicsWindow = window
+    }
+
+    /// Run only for the visible OFRC layer. A short, filtered trace is
+    /// independent of the normal frame sampler and manual frame verification.
+    func checkNativeFPS(_ probe: AndroidGraphicsProbe) async {
+        guard running, !probe.target.preview, measureNativeFPS, !verifyingFrames, graphicsCheck == nil, !Task.isCancelled,
+              let window = graphicsWindow, window.target == probe.target, graphicsProbe?.target == probe.target,
+              let layer = probe.target.layer, layer == window.current.surface?.name,
+              nativeSchedule.begin(window.current, after: window.previous) else { return }
+        let task = Task { try? await probe.measureOnePlus(window.current) }
+        graphicsCheck = task
+        let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        graphicsCheck = nil
+        guard !Task.isCancelled, !task.isCancelled, measureNativeFPS,
+              graphicsProbe?.target == probe.target, graphicsWindow?.collected == window.collected else { return }
+        graphicsWindow?.measured = result
+    }
+
+    var graphicsReading: GraphicsEnhancement? {
+        guard connection == .online else { return nil }
+        if !running && hasRecording {
+            guard let finalGraphics, finalGraphics.target == graphicsTarget else { return nil }
+            return finalGraphics.value
+        }
+        guard let window = graphicsWindow, window.target == graphicsTarget, window.isFresh else { return nil }
+        if window.target.preview {
+            return AndroidGraphicsProbe.status(previous: window.previous, current: window.current)
+        }
+        // The chart drops raw intervals. Only use the original if it is still
+        // the last visible sample and no edit or layer change separates it.
+        let sample = timeline.originals.last.flatMap { raw -> Sample? in
+            guard let last = history.last, last.id == raw.id, !last.followsCut,
+                  raw.fpsRevision == fpsRevision else { return nil }
+            return raw
+        }
+        return AndroidGraphicsProbe.report(previous: window.previous, current: window.current, sample: sample,
+                                           measurement: measureNativeFPS ? window.measured : nil)
+    }
+
     func selectFPSLayer(_ layer: String?) {
         guard layer != selectedFPSLayer, layer.map(fpsLayers.contains) ?? true else { return }
         selectedFPSLayer = layer
@@ -492,14 +786,11 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     func loadPackages(for device: String) async {
-        guard selectedDevice == device, connection == .online else { return }
+        guard selectedDevice == device, !device.isEmpty, connection == .online, !loadingPackages else { return }
         iosPackageTask?.cancel()
         let request = UUID()
         packageRequest = request
-        packages = []
         packageMessage = ""
-        loadingPackages = false
-        guard !device.isEmpty else { return }
         loadingPackages = true
         defer {
             if packageRequest == request {
@@ -574,8 +865,18 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     private func applyPackages(_ result: [InstalledApp]) {
-        packages = result
-        if let foregroundApp, let match = result.first(where: { $0.id == foregroundApp.id }) {
+        // Keep a good label/icon through a partial refresh on a slow link.
+        let previous = Dictionary(packages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        packages = result.map { app in
+            guard let prior = targetApps[app.id] ?? previous[app.id] else { return app }
+            if app.name == app.id, app.icon == nil { return prior }
+            var merged = app
+            if merged.icon == nil { merged.icon = prior.icon }
+            return merged
+        }
+        onAppArtwork?(packages)
+        if let app = activeApp { updateRecordingApp(app) }
+        if let foregroundApp, let match = knownApp(foregroundApp.id) {
             self.foregroundApp = match
         }
         if packages.isEmpty { packageMessage = "未找到可选应用，可手动输入应用标识。" }
@@ -585,19 +886,32 @@ final class Monitor: ObservableObject, Identifiable {
         foregroundRequest = nil
         foregroundApp = nil
         foregroundLoading = false
+        choosingForeground = false
+    }
+
+    private func updateForeground(_ app: String, select: Bool = false) {
+        if select || followsForeground {
+            let same = package == app
+            choosePackage(app, follow: true)
+            if select, same, !resolvingTarget { resolveTarget(immediately: true) }
+        }
+        foregroundApp = knownApp(app) ?? InstalledApp(id: app, name: app)
     }
 
     @discardableResult
     func refreshForegroundApp(select: Bool = false) async -> Bool {
-        guard !running, connection == .online else { return false }
+        guard !running, connection == .online, selectedPlatform != .iPhone else { return false }
         let device = selectedDevice
         let request = UUID()
         foregroundRequest = request
         let platform = selectedPlatform
         foregroundLoading = true
-        foregroundApp = nil
+        choosingForeground = select
         defer {
-            if foregroundRequest == request { foregroundLoading = false }
+            if foregroundRequest == request {
+                foregroundLoading = false
+                choosingForeground = false
+            }
         }
         var packageName: String?
         switch platform {
@@ -605,16 +919,16 @@ final class Monitor: ObservableObject, Identifiable {
             guard let adb else { return false }
             packageName = await adb.foregroundPackage(device: device)
         case .harmonyOS:
-            packageName = await hdc?.foregroundPackage(device: device)
+            guard let hdc else { return false }
+            let sampler = HarmonySampler(hdc: hdc, device: self.device, package: "")
+            packageName = await sampler.foregroundPackage()
         case .iPhone:
             // The current iOS bridge has no reliable foreground-application query.
             packageName = nil
         }
-        guard foregroundRequest == request, !running, connection == .online, !Task.isCancelled else { return false }
-        guard let packageName, !packageName.isEmpty else { return false }
-        if select { package = packageName }
-        foregroundApp = packages.first { $0.id == packageName }
-            ?? InstalledApp(id: packageName, name: packageName)
+        guard foregroundRequest == request, !running, connection == .online, selectedDevice == device, !Task.isCancelled else { return false }
+        guard let packageName, !packageName.isEmpty else { foregroundApp = nil; return false }
+        updateForeground(packageName, select: select)
         return true
     }
 
@@ -658,17 +972,23 @@ final class Monitor: ObservableObject, Identifiable {
             sampleRevision &+= 1
             if oldValue.contains(.cpu) != optionalMetrics.contains(.cpu) {
                 iosResetControl?.setCPU(optionalMetrics.contains(.cpu))
+                harmonyStream?.close()
             }
         }
     }
 
     private(set) var capabilities = CaptureCapabilities()
     private func beginRecording() {
+        finalGraphics = nil
+        if graphicsWindow?.target.preview != true || graphicsWindow?.current.redmi?.ldsr != true {
+            graphicsWindow = nil
+        }
+        nativeSchedule = .init()
         invalidateVerification()
         flushDelivery(discard: true)
         capabilities = CaptureCapabilities()
         let deviceName = device.name
-        let app = packages.first { $0.id == targetPackage }
+        let app = activeApp
         let appName = app?.name ?? targetPackage
         let details = Self.deviceDetails(device)
         recordingMetadata = RecordingMetadata(platform: selectedPlatform.rawValue, device: deviceName,
@@ -732,7 +1052,7 @@ final class Monitor: ObservableObject, Identifiable {
                             guard retry.received(rows: rows.count) else { break }
                             if !rows.isEmpty {
                                 cachedThrough = retry.deadline
-                                sessionMessage = "设备端内存缓存 · 最近 120 秒"
+                                if !sessionMessage.isEmpty { sessionMessage = "" }
                                 for sample in rows {
                                     append(sample, sampledAt: anchor.addingTimeInterval(sample.seconds - offset))
                                 }
@@ -764,6 +1084,97 @@ final class Monitor: ObservableObject, Identifiable {
         }
     }
 
+    /// One device clock and one read-only, identity-bound shell. Keep draining
+    /// a working stream through discovery misses. A new transport must prove
+    /// its serial and frame overlap before it can resume the old timeline.
+    private func streamHarmony(start: Double, hdc: HDC) async {
+        var cursor = 0
+        var checkpoint: HarmonyStream.Checkpoint?
+        var generation = resetGeneration
+        var failures = 0
+        var unmatched = 0
+        while running, !Task.isCancelled {
+            if generation != resetGeneration {
+                generation = resetGeneration
+                cursor = 0
+                checkpoint = nil
+                failures = 0
+                unmatched = 0
+            }
+            let endpoint = device, link = linkRevision
+            let cpu = optionalMetrics.contains(.cpu)
+            func current() -> Bool {
+                running && !Task.isCancelled && generation == resetGeneration && link == linkRevision &&
+                    selectedDevice == endpoint.id && device.hardwareSerial == endpoint.hardwareSerial &&
+                    cpu == optionalMetrics.contains(.cpu)
+            }
+            let resolver = HarmonySampler(hdc: hdc, device: endpoint, package: targetPackage)
+            let target = await resolver.streamTarget()
+            guard current() else { continue }
+            pendingSamplerReset = false
+            let worker: HarmonyStream
+            do {
+                worker = try HarmonyStream(hdc: hdc, device: endpoint, package: targetPackage,
+                                           target: target, cpu: cpu, revision: fpsRevision, start: start,
+                                           previous: checkpoint)
+            } catch { break }
+            harmonyStream = worker
+            var received = 0
+            var reselect = false
+            var identityMismatch = false
+            do {
+                listen: for try await _ in worker.inbox.ready {
+                    while let item = worker.inbox.next() {
+                        guard current(), harmonyStream === worker, let index = item.sequence else { break listen }
+                        let row = item.value
+                        let interrupted = (received == 0 && cursor > 0 && !row.joined) || item.lost > 0
+                        if interrupted { fpsRevision += 1 }
+                        var sample = row.sample
+                        sample.fpsRevision = fpsRevision
+                        let age = item.age
+                        sample.delivery = DeliveryInfo(source: "HDC", sequence: cursor + index,
+                                                       latency: row.latency, buffered: age, recovered: age >= 1,
+                                                       missing: item.lost, disconnected: interrupted)
+                        append(sample, sampledAt: row.sampledAt)
+                        checkpoint = row.checkpoint
+                        received = index + 1
+                        cachedThrough = ContinuousClock.now.advanced(by: .seconds(120))
+                        if !sessionMessage.isEmpty { sessionMessage = "" }
+                        if row.reselect { reselect = true; break listen }
+                    }
+                }
+            } catch HarmonyStream.Failure.identity {
+                identityMismatch = true
+            } catch {
+                // EOF, timeouts and broken records only end this shell.
+            }
+            worker.close()
+            if harmonyStream === worker { harmonyStream = nil }
+            cursor += received
+            guard current() else { continue }
+            if identityMismatch {
+                stop()
+                sessionMessage = "Harmony 设备身份不符，已停止采集。"
+                return
+            }
+            if reselect {
+                unmatched = received == 1 ? unmatched + 1 : 0
+                if unmatched >= 3 { break }
+                continue
+            }
+            // On unsupported shells retain the original polling sampler.
+            // A previously authenticated session can recover for up to 120s.
+            failures = received > 1 ? 0 : failures + 1
+            if cursor == 0 || !awaitingHarmonyStream || failures >= 3 && connection == .online { break }
+            sessionMessage = "正在恢复 Harmony 采集…"
+            try? await Task.sleep(for: .seconds(1))
+        }
+        guard running, !Task.isCancelled else { return }
+        fpsRevision += 1
+        cachedThrough = nil
+        sessionMessage = "连续采样不可用，已切换为逐秒读取"
+    }
+
     private func startPolling(_ initial: any PollingSampler) {
         running = true
         let startingRevision = linkRevision
@@ -775,6 +1186,11 @@ final class Monitor: ObservableObject, Identifiable {
             }
             let start = ProcessInfo.processInfo.systemUptime
             var sampler = initial
+            if selectedPlatform == .harmonyOS, let hdc, device.hardwareSerial != nil {
+                await streamHarmony(start: start, hdc: hdc)
+                guard running, !Task.isCancelled else { return }
+                sampler = HarmonySampler(hdc: hdc, device: device, package: targetPackage)
+            }
             if selectedPlatform == .android, device.isWireless, let recorderArchive {
                 await cachedAndroid(start: start, archive: recorderArchive)
                 guard !Task.isCancelled, let adb else { return }
@@ -837,6 +1253,7 @@ final class Monitor: ObservableObject, Identifiable {
                     let frames = readings.frames
                     let fps = revision == fpsRevision ? frames.fps : Reading(detail: "正在切换 FPS 图层")
                     let waiting = revision != fpsRevision || (harmony && fps.value == nil)
+                    let geometry = revision == fpsRevision ? frames.geometry : nil
                     append(Sample(id: history.count, seconds: tick - start, fps: fps,
                                   fpsRevision: revision, cpu: optionalMetrics.contains(.cpu) ? readings.cpu : .disabled,
                                   lowFPS: Reading(detail: waiting ? fps.detail : "等待 100 个有效帧间隔"),
@@ -844,6 +1261,7 @@ final class Monitor: ObservableObject, Identifiable {
                                   frameIntervalsNS: revision == fpsRevision ? frames.intervals : [],
                                   continuousAndroidIntervals: harmony ? nil : true,
                                   frameSegment: frames.segment, batchInfo: revision == fpsRevision ? frames.info : nil,
+                                  gameOutput: geometry?.output, gameDisplay: geometry?.display,
                                   delivery: DeliveryInfo(source: harmony ? "HDC" : "ADB", latency: latency)), sampledAt: sampledAt)
                 }
                 if harmony {
@@ -870,6 +1288,8 @@ final class Monitor: ObservableObject, Identifiable {
         running = true
         session = Task {
             do {
+                // No verified enhancement route on iOS. Keep the optional
+                // Metal size trace out of normal frame and power sampling.
                 try await ios.sample(device: device, bundle: bundle, control: control, cpu: optionalMetrics.contains(.cpu)) { event in
                     await self.consume(event, control: control)
                 }
@@ -886,14 +1306,19 @@ final class Monitor: ObservableObject, Identifiable {
     private func consume(_ event: IOSBridge.Event, control: IOSSampleControl) {
         guard !Task.isCancelled, running, iosResetControl === control else { return }
         if event.isChannelRecovery {
-            // One attempt includes backoff, a 15 s open and a 12 s first row.
-            iosRecoveryDeadline = ContinuousClock.now.advanced(by: .seconds(32))
+            // One attempt includes backoff, a 15 s open and a 20 s first row.
+            iosRecoveryDeadline = ContinuousClock.now.advanced(by: .seconds(42))
             sessionMessage = event.status ?? "正在恢复 iPhone 采集…"
+            return
+        }
+        if event.buffering == true {
+            sessionMessage = event.status ?? "等待 iPhone 返回采样数据…"
             return
         }
         if let resetID = event.resetID {
             guard resetID == pendingIOSReset else { return }
             pendingIOSReset = nil
+            iosPower = IOSPowerTracker()
             sessionMessage = "等待重置后的首个样本…"
             return
         }
@@ -907,7 +1332,7 @@ final class Monitor: ObservableObject, Identifiable {
             if connection == .checking { connection = .online }
         }
         lastHeartbeat = Date()
-        let battery = iosPower.consume(event, elapsed: ProcessInfo.processInfo.systemUptime)
+        let battery = iosPower.consume(event, elapsed: elapsed)
         let sample = Sample(
             id: history.count, seconds: elapsed,
             fps: Reading(value: event.gameFPS, detail: event.gameFPSStatus ??
@@ -923,8 +1348,9 @@ final class Monitor: ObservableObject, Identifiable {
             batchInfo: FrameBatchInfo.ios(event), powerSequence: event.powerSequence,
             powerUpdatedAt: event.powerUpdatedAt,
             applicationPID: event.pid, applicationExecutable: event.applicationExecutable,
-            delivery: DeliveryInfo(source: "iOS Instruments", buffered: event.deliveryDelay ?? 0,
-                                   recovered: (event.deliveryDelay ?? 0) > 1, disconnected: resumed)
+            delivery: DeliveryInfo(source: "iOS Instruments", sequence: event.deliverySequence,
+                                   buffered: event.deliveryDelay ?? 0, recovered: (event.deliveryDelay ?? 0) > 1,
+                                   missing: event.deliveryLost ?? 0, disconnected: resumed || (event.deliveryLost ?? 0) > 0)
         )
         let timestamp = event.sampledAt.map { Date(timeIntervalSince1970: $0) } ?? Date()
         append(sample, sampledAt: timestamp)
@@ -998,6 +1424,7 @@ final class Monitor: ObservableObject, Identifiable {
         updated.catchUp(with: timeline)
         updated.configure(optionalMetrics)
         timeline = updated
+        finalGraphics = nil
         editRevision &+= 1
         checkpoint()
         sampleRevision &+= 1
@@ -1012,12 +1439,14 @@ final class Monitor: ObservableObject, Identifiable {
         record.isArchived = true
         record.connection = .offline
         record.draftPackage = recordedBundleID
-        record.packages = packages.filter { $0.id == recordedBundleID }
+        record.packages = knownApp(recordedBundleID).map { [$0] } ?? []
         record.recordingMetadata = recordingMetadata
         record.frameVerification = frameVerification
         record.timeline = timeline
         record.optionalMetrics = optionalMetrics
         record.recordID = recordID
+        record.thermal.restore(thermal.record)
+        thermal.restore(nil)
         recordID = UUID()
         record.sampleRevision = sampleRevision
         record.lastExport = lastExport
@@ -1031,9 +1460,15 @@ final class Monitor: ObservableObject, Identifiable {
     func resetRecording() {
         guard canReset, retireRecording() else { return }
         clearRecording()
+        if running { thermal.begin(in: store?.directoryURL, id: recordID, at: Date()) }
     }
 
     private func clearRecording() {
+        // Clearing a recording doesn't change the current game's quality.
+        graphicsCheck?.cancel()
+        nativeSchedule = .init()
+        finalGraphics = nil
+        graphicsWindow = nil
         invalidateVerification()
         flushDelivery(discard: true)
         capabilities = CaptureCapabilities()
@@ -1048,6 +1483,7 @@ final class Monitor: ObservableObject, Identifiable {
         guard running else { return }
         if selectedPlatform != .iPhone {
             pendingSamplerReset = true
+            harmonyStream?.close()
         } else {
             let generation = resetGeneration
             pendingIOSReset = generation
@@ -1171,6 +1607,9 @@ final class Monitor: ObservableObject, Identifiable {
                 }
             }
             do {
+                // Let a bounded OFRC check finish before the manual trace.
+                if let check = self?.graphicsCheck { _ = await check.value }
+                try Task.checkCancellation()
                 let trace = try await capture(target, app, adb, hdc, ios)
                 // Let the normal sampler flush its last complete window.
                 try await Task.sleep(for: .milliseconds(1400))
@@ -1197,10 +1636,19 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     func stop() {
+        graphicsCheck?.cancel()
         if verifyingFrames { invalidateVerification() }
         session?.cancel()
+        harmonyStream?.close()
+        harmonyStream = nil
         cachedThrough = nil
         flushDelivery()
+        if running, let window = graphicsWindow {
+            // Revalidate freshness at stop. Never fall back to a previous good
+            // reading when the final probe or the last FPS sample failed.
+            finalGraphics = hasRecording ? graphicsReading.map { (window.target, $0) } : nil
+            graphicsWindow = nil
+        }
         session = nil
         connectionLeases.removeAll()
         running = false

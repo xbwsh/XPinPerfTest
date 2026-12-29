@@ -3,9 +3,34 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Measure before applying shared heights. Android dividers line up, and
+/// all charts start at the same height even on mixed-platform boards.
+struct CompactControlHeights: PreferenceKey, Equatable {
+    var actions: CGFloat = 0
+    var card: CGFloat = 0
+    static let defaultValue = Self()
+    static func reduce(value: inout Self, nextValue: () -> Self) {
+        let next = nextValue()
+        value.actions = max(value.actions, next.actions)
+        value.card = max(value.card, next.card)
+    }
+}
+
 struct SessionPane: View {
     @ObservedObject var center: DeviceCenter
     @ObservedObject var monitor: Monitor
+    var showBoard: (() -> Void)?
+    var expand: (() -> Void)?
+    var columnWidth: CGFloat = 354
+    var controlHeights = CompactControlHeights()
+    var chartHeight: CGFloat = 194
+    private var compact: Bool { expand != nil }
+    // With an Android neighbour, use the space beside its enhancement
+    // readings for the existing sample count, start time and FPS layer.
+    private var separateProgress: Bool {
+        compact && monitor.running && monitor.selectedPlatform != .android && controlHeights.actions > 0
+    }
+    private var inlineActions: Bool { compact && columnWidth >= 744 && !separateProgress }
     @ViewState private var exported = false
     private let panelInset: CGFloat = 24
     @ViewState private var showResetConfirm = false
@@ -15,18 +40,35 @@ struct SessionPane: View {
     @ViewState private var showFPSLayers = false
     @ViewState private var detailedFPSLayer: String?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 18) {
-                titleBar
-                controls
-            }
-            .padding(.horizontal, panelInset)
+    private var harmonyTarget: TestDevice? {
+        guard let target = monitor.harmonyForegroundTarget, center.otherRecording(on: monitor) == nil else { return nil }
+        return target
+    }
 
-            MetricPane(monitor: monitor, interaction: monitor.chartInteraction, panelInset: panelInset)
+    var body: some View {
+        let harmonyTarget = self.harmonyTarget
+        Group {
+            if compact {
+                VStack(spacing: 10) {
+                    titleBar
+                    controls
+                    MetricPane(monitor: monitor, interaction: monitor.chartInteraction, panelInset: 0,
+                               compactHeight: chartHeight)
+                }
+                .padding(.horizontal, columnWidth >= 560 ? 16 : 12)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        titleBar
+                        controls
+                    }
+                    .padding(.horizontal, panelInset)
+                    MetricPane(monitor: monitor, interaction: monitor.chartInteraction, panelInset: panelInset)
+                }
+            }
         }
-        .padding(.top, 24)
-        .padding(.bottom, 18)
+        .padding(.top, compact ? 12 : 24)
+        .padding(.bottom, compact ? 8 : 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: monitor.exportSuccessRevision) { _ in exported = true }
         .onChange(of: monitor.exporting) { if $0 { exported = false } }
@@ -36,6 +78,17 @@ struct SessionPane: View {
             if !Task.isCancelled { exported = false }
         }
         .task(id: monitor.layerTarget) { await monitor.watchLayers(for: monitor.layerTarget) }
+        .task(id: harmonyTarget) {
+            guard let harmonyTarget else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(300))
+                while !Task.isCancelled {
+                    let deadline = ContinuousClock.now + .seconds(3)
+                    await monitor.pollHarmonyForeground(for: harmonyTarget)
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                }
+            } catch { return }
+        }
         .alert("重置这台设备的记录？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
             Button("重置", role: .destructive) { if monitor.running { center.reset(monitor) } }
@@ -47,25 +100,34 @@ struct SessionPane: View {
 
     private var titleBar: some View {
         let device = monitor.device
+        let inline = compact && columnWidth >= 640
+        let layout = inline ? AnyLayout(HStackLayout(spacing: 12))
+                            : AnyLayout(VStackLayout(alignment: .leading, spacing: compact ? 5 : 7))
+        let system = device.systemLabel
+        let shortSystem = system.range(of: " (").map { String(system[..<$0.lowerBound]) } ?? system
         let status = monitor.isArchived ? "历史记录" : monitor.connection == .offline ? "已断开" :
             monitor.connection == .checking ? "检测中" :
             monitor.running ? "监控中" : monitor.history.isEmpty ? "待采集" : "已停止"
         let color = monitor.isArchived || monitor.connection == .checking ? muted :
             monitor.connection == .offline ? warningColor : monitor.running ? accent : muted
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 10) {
+        let badge = HStack(spacing: 5) {
+            StatusDot(live: monitor.running && monitor.connection == .online)
+            Text(status).font(.system(size: 11, weight: .medium)).fadingLabel(status)
+        }
+        .foregroundStyle(color).padding(.horizontal, 9).frame(height: 22)
+        .background(color.opacity(0.1), in: Capsule())
+        .fixedSize()
+        return HStack(spacing: compact ? 8 : 10) {
+            layout {
+                HStack(spacing: compact ? 8 : 10) {
                     Text(center.displayName(for: device))
-                        .font(.system(size: 23, weight: .semibold)).lineLimit(1)
-                        .truncationMode(.middle).help(center.displayLabel(for: device))
-                    HStack(spacing: 5) {
-                        StatusDot(live: monitor.running && monitor.connection == .online)
-                        Text(status).font(.system(size: 11, weight: .medium)).fadingLabel(status)
-                    }
-                    .foregroundStyle(color).padding(.horizontal, 9).frame(height: 22)
-                    .background(color.opacity(0.1), in: Capsule())
-                    .fixedSize()
+                        .font(.system(size: compact ? 17 : 23, weight: .semibold)).lineLimit(1)
+                        .minimumScaleFactor(compact ? 0.82 : 1)
+                        .truncationMode(compact ? .tail : .middle).help(center.displayLabel(for: device))
+                    if !compact || inline { badge }
                 }
+                .frame(minHeight: compact ? 22 : nil, alignment: .leading)
+                if inline { Spacer(minLength: 0) }
                 HStack(spacing: 8) {
                     Label {
                         Text(device.transport ?? "USB")
@@ -75,45 +137,86 @@ struct SessionPane: View {
                     }
                     .fixedSize()
                     Text("·")
-                    Text(device.systemLabel).lineLimit(1)
-                        .truncationMode(.tail).help(device.systemLabel)
+                    Text(compact ? shortSystem : system).lineLimit(1)
+                        .truncationMode(.tail).help(system)
+                    if compact && !inline { badge }
                 }.foregroundStyle(muted).font(.system(size: 12))
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if inline {
+                Divider().frame(height: 18).padding(.horizontal, 3)
+            } else if !compact {
+                Spacer(minLength: 5)
             }
-            Spacer(minLength: 5)
-            Button {
-                if monitor.running { showResetConfirm = true } else { deletion = monitor.recordID }
-            } label: {
-                Label(monitor.running || !monitor.hasRecording ? "重置" : "删除记录",
-                      systemImage: monitor.running || !monitor.hasRecording ? "arrow.counterclockwise" : "trash")
-            }
-            .foregroundStyle(monitor.running || !monitor.hasRecording ? Color.primary : XPin.danger)
-            .buttonStyle(MonitorButtonStyle()).disabled(!monitor.canReset || monitor.exporting)
-            .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion, edge: .bottom))
-            Menu {
-                ForEach(FrameExport.allCases, id: \.self) { format in
-                    Button(format.rawValue) { center.exportExcel(monitor, format: format) }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    if monitor.exporting {
-                        ProgressView().controlSize(.small)
-                        Text("导出中")
-                    } else {
-                        Label(exported ? "已导出" : "导出 Excel",
-                              systemImage: exported ? "checkmark.circle.fill" : "square.and.arrow.up")
+            if let expand {
+                Button(action: expand) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .frame(width: 23, height: 24).contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(muted)
+                    .help("单独查看这台设备").accessibilityLabel("单独查看这台设备")
+                Menu {
+                    ForEach(FrameExport.allCases, id: \.self) { format in
+                        Button(format.rawValue) { center.exportExcel(monitor, format: format) }
+                            .disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
                     }
+                    Divider()
+                    Button(monitor.running || !monitor.hasRecording ? "重置" : "删除记录", role: .destructive) {
+                        if monitor.running { showResetConfirm = true } else { deletion = monitor.recordID }
+                    }
+                    .disabled(!monitor.canReset || monitor.exporting)
+                } label: {
+                    Image(systemName: exported ? "checkmark.circle.fill" : "ellipsis.circle")
+                        .frame(width: 23, height: 24)
                 }
-                .frame(minWidth: 76)
-                .fadingLabel(monitor.exporting ? 2 : exported ? 1 : 0)
-            } primaryAction: { center.exportExcel(monitor) }
-            .keyboardShortcut("e", modifiers: .command)
-            .buttonStyle(MonitorButtonStyle(tint: accent))
-            .disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
-        }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help("导出或重置这台设备的记录").accessibilityLabel("设备记录操作")
+                .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion, edge: .bottom))
+            } else {
+                if let showBoard {
+                    Button(action: showBoard) { Label("多机并排", systemImage: "rectangle.split.3x1") }
+                        .buttonStyle(MonitorButtonStyle()).fixedSize()
+                }
+                ThermalControl(monitor.thermal, testing: monitor.running,
+                               configurable: !monitor.isArchived && monitor.connection != .offline)
+                    .disabled(monitor.editing || monitor.exporting)
+                recordActions
+            }
+        }.frame(minHeight: inline ? 30 : nil)
     }
 
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    @ViewBuilder private var recordActions: some View {
+        Button {
+            if monitor.running { showResetConfirm = true } else { deletion = monitor.recordID }
+        } label: {
+            Label(monitor.running || !monitor.hasRecording ? "重置" : "删除记录",
+                  systemImage: monitor.running || !monitor.hasRecording ? "arrow.counterclockwise" : "trash")
+        }
+        .foregroundStyle(monitor.running || !monitor.hasRecording ? Color.primary : XPin.danger)
+        .buttonStyle(MonitorButtonStyle()).disabled(!monitor.canReset || monitor.exporting)
+        .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion, edge: .bottom))
+        Menu {
+            ForEach(FrameExport.allCases, id: \.self) { format in
+                Button(format.rawValue) { center.exportExcel(monitor, format: format) }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if monitor.exporting {
+                    ProgressView().controlSize(.small)
+                    Text("导出中")
+                } else {
+                    Label(exported ? "已导出" : "导出 Excel",
+                          systemImage: exported ? "checkmark.circle.fill" : "square.and.arrow.up")
+                }
+            }
+            .frame(minWidth: 76)
+            .fadingLabel(monitor.exporting ? 2 : exported ? 1 : 0)
+        } primaryAction: { center.exportExcel(monitor) }
+        .keyboardShortcut("e", modifiers: .command)
+        .buttonStyle(MonitorButtonStyle(tint: accent))
+        .disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
+    }
+
+    private var applicationControls: some View {
+        VStack(alignment: .leading, spacing: compact ? 10 : 12) {
             if monitor.isArchived {
                 appTarget
                 Label("采集时间 " + monitor.recordedAt.formatted(date: .abbreviated, time: .standard),
@@ -126,56 +229,46 @@ struct SessionPane: View {
                     .foregroundStyle(muted)
                     .lineLimit(2).help(status)
             } else {
-                HStack(spacing: 10) {
-                    appTarget.disabled(monitor.editing || monitor.exporting)
-                    if !monitor.running {
-                        Button {
-                            applicationSearch = ""
-                            showApplications.toggle()
-                        } label: {
-                            Label("选择应用", systemImage: "list.bullet")
-                        }
-                        .buttonStyle(MonitorButtonStyle())
-                        .disabled(monitor.connection != .online || monitor.editing || monitor.exporting)
-                        .popover(isPresented: $showApplications, arrowEdge: .bottom) { applicationPicker }
-
-                        if monitor.selectedPlatform != .iPhone {
-                            Button {
-                                let original = monitor.targetPackage
-                                Task {
-                                    let found = await monitor.refreshForegroundApp(select: true)
-                                    if !found, !monitor.running, original == monitor.targetPackage,
-                                       center.selected === monitor, monitor.connection == .online {
-                                        applicationSearch = ""
-                                        showApplications = true
-                                    }
-                                }
-                            } label: {
-                                Label(monitor.foregroundLoading ? "检测中" : "前台应用", systemImage: "scope")
-                            }
-                            .buttonStyle(MonitorButtonStyle())
-                            .disabled(monitor.foregroundLoading || monitor.connection != .online || monitor.editing || monitor.exporting)
-                            .help("读取并选择手机当前的前台应用")
-                        }
+                HStack(spacing: inlineActions ? 14 : 10) {
+                    appTarget
+                        .frame(minWidth: inlineActions ? 180 : nil)
+                        .disabled(monitor.editing || monitor.exporting)
+                    if inlineActions {
+                        compactActions.layoutPriority(1)
+                    } else if !compact && !monitor.running {
+                        applicationButtons.buttonStyle(MonitorButtonStyle())
                     }
                     recordButton
                 }
-                // Reserve the same second row on every platform.
-                VStack(alignment: .leading, spacing: 12) {
+                if compact {
+                    if !inlineActions && !separateProgress { compactActions }
+                    if monitor.selectedPlatform == .android, !monitor.layerMessage.isEmpty,
+                       monitor.selectedFPSLayer != nil || !monitor.running || monitor.currentFPS?.layer == nil {
+                        message(monitor.layerMessage, color: muted)
+                    }
                     if monitor.awaitingHarmonyIdentity {
                         message("正在确认 Harmony 设备身份，请解锁手机并确认调试授权。", color: warningColor)
-                    } else if monitor.selectedPlatform == .android {
-                        layerControls
-                    } else if monitor.selectedPlatform == .harmonyOS && monitor.sessionMessage.isEmpty {
-                        Label(monitor.running ? (monitor.currentFPS?.layer ?? "正在查找应用图层") :
-                            "HDC · 自动匹配应用图层", systemImage: "square.stack.3d.up")
-                            .font(.caption).foregroundStyle(muted).lineLimit(1)
-                    }
-                    if !monitor.sessionMessage.isEmpty {
+                    } else if !monitor.sessionMessage.isEmpty {
                         message(monitor.sessionMessage, color: monitor.running ? muted : warningColor)
                     }
+                } else if monitor.selectedPlatform != .iPhone || !monitor.sessionMessage.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if monitor.awaitingHarmonyIdentity {
+                            message("正在确认 Harmony 设备身份，请解锁手机并确认调试授权。", color: warningColor)
+                        } else if monitor.selectedPlatform == .android {
+                            layerControls
+                            GraphicsEnhancementPane(monitor: monitor)
+                        } else if monitor.selectedPlatform == .harmonyOS && monitor.sessionMessage.isEmpty {
+                            Label(monitor.running ? (monitor.currentFPS?.layer ?? "正在查找应用图层") :
+                                "HDC · 自动匹配应用图层", systemImage: "square.stack.3d.up")
+                                .font(.caption).foregroundStyle(muted).lineLimit(1)
+                        }
+                        if !monitor.sessionMessage.isEmpty {
+                            message(monitor.sessionMessage, color: monitor.running ? muted : warningColor)
+                        }
+                    }
+                    .frame(minHeight: 24)
                 }
-                .frame(minHeight: 24)
                 if let other = center.otherRecording(on: monitor) {
                     Button("此设备正在通过 \(other.device.transport ?? "USB") 采集，查看监控") {
                         center.select(other)
@@ -188,6 +281,7 @@ struct SessionPane: View {
                     message(monitor.packageMessage, color: muted)
                 }
             }
+            ThermalReadouts(monitor.thermal)
             if !monitor.exportMessage.isEmpty {
                 message(monitor.exportMessage, color: muted)
             }
@@ -196,10 +290,156 @@ struct SessionPane: View {
         .motion(monitor.packageMessage.isEmpty)
         .motion(monitor.exportMessage.isEmpty)
         .motion(monitor.validPackage)
-        .padding(.horizontal, 16).padding(.vertical, 14)
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if compact && monitor.selectedPlatform == .android {
+                applicationControls
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background {
+                        GeometryReader { space in
+                            Color.clear.preference(key: CompactControlHeights.self, value: .init(actions: space.size.height))
+                        }
+                    }
+                    .frame(minHeight: controlHeights.actions, alignment: .topLeading)
+                Divider()
+                GraphicsEnhancementPane(monitor: monitor, compact: true)
+            } else {
+                applicationControls
+                    .frame(minHeight: separateProgress ? controlHeights.actions : nil, alignment: .topLeading)
+                if separateProgress {
+                    Divider()
+                    recordingInfo
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: compact)
+        .background {
+            if compact {
+                GeometryReader { space in
+                    Color.clear.preference(key: CompactControlHeights.self, value: .init(card: space.size.height))
+                }
+            }
+        }
+        .frame(minHeight: compact ? controlHeights.card : nil, alignment: .topLeading)
+        .padding(.horizontal, compact ? 14 : 16).padding(.vertical, compact ? 12 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(panel, in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).stroke(hairline))
+    }
+
+    private var recordingInfo: some View {
+        func field(_ label: String, _ value: String) -> some View {
+            VStack(spacing: 4) {
+                Text(label).font(.callout).foregroundStyle(muted)
+                Text(value).font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .accessibilityElement(children: .combine)
+        }
+        return VStack(spacing: 10) {
+            HStack {
+                Text("采集信息").font(.body.weight(.semibold)).fixedSize()
+                Spacer()
+                if monitor.selectedPlatform == .harmonyOS, let layer = monitor.currentFPS?.layer {
+                    Label(layer, systemImage: "square.stack.3d.up")
+                        .font(.callout).foregroundStyle(muted).lineLimit(1).truncationMode(.middle)
+                        .accessibilityLabel("FPS 图层，" + layer).help("FPS 图层 · " + layer)
+                }
+            }
+            HStack(spacing: 0) {
+                field("采样数", "\(monitor.sampleCount) 条")
+                Divider().frame(height: 30)
+                field("开始时间", monitor.recordedAt.formatted(date: .omitted, time: .standard))
+            }
+        }
+    }
+
+    private var compactActions: some View {
+        let android = monitor.selectedPlatform == .android
+        return HStack(spacing: inlineActions ? 10 : 6) {
+            if !monitor.running {
+                let buttons = HStack(spacing: 8) { applicationButtons }.fixedSize()
+                ViewThatFits(in: .horizontal) {
+                    buttons
+                    buttons.labelStyle(.titleOnly)
+                    buttons.labelStyle(.iconOnly)
+                }
+                .xpinToolButton()
+            } else {
+                compactProgress
+            }
+            if android {
+                if inlineActions {
+                    Divider().frame(height: 20).padding(.horizontal, 4)
+                } else {
+                    Spacer(minLength: 0)
+                }
+                layerControls.layoutPriority(1)
+            }
+        }
+        .font(.callout)
+        .controlSize(.small).frame(minHeight: 26)
+    }
+
+    private var compactProgress: some View {
+        let samples = "\(monitor.sampleCount) 条采样"
+        let count = Label(samples, systemImage: "waveform").fixedSize()
+        let started = "开始于 " + monitor.recordedAt.formatted(date: .omitted, time: .standard)
+        return Group {
+            if monitor.selectedPlatform == .android {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { count; Text(started) }.fixedSize()
+                    count
+                    Text(samples).fixedSize()
+                    Text("\(monitor.sampleCount) 条").lineLimit(1).minimumScaleFactor(0.8)
+                }
+                .help(samples + " · " + started)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(samples + " · " + started)
+            } else {
+                let showLayer = monitor.selectedPlatform == .harmonyOS
+                let detail = showLayer ? monitor.currentFPS?.layer ?? started : started
+                count
+                if !inlineActions { Spacer(minLength: 0) }
+                Text(detail).lineLimit(1).truncationMode(.middle).help(detail)
+            }
+        }
+        .monospacedDigit().foregroundStyle(muted)
+    }
+
+    @ViewBuilder private var applicationButtons: some View {
+        Button {
+            applicationSearch = ""
+            showApplications.toggle()
+        } label: {
+            Label("选择应用", systemImage: "list.bullet")
+        }
+        .help("选择应用")
+        .disabled(monitor.connection != .online || monitor.editing || monitor.exporting)
+        .popover(isPresented: $showApplications, arrowEdge: .bottom) { applicationPicker }
+
+        if monitor.selectedPlatform != .iPhone {
+            Button {
+                let original = monitor.targetPackage
+                Task {
+                    let found = await monitor.refreshForegroundApp(select: true)
+                    if !found, !monitor.running, original == monitor.targetPackage,
+                       (compact || center.selected === monitor), monitor.connection == .online {
+                        applicationSearch = ""
+                        showApplications = true
+                    }
+                }
+            } label: {
+                Label(monitor.foregroundLoading ? "检测中…" : "前台应用",
+                      systemImage: monitor.followsForeground ? "checkmark.circle.fill" : "scope")
+                    .frame(minWidth: compact ? nil : 70)
+            }
+            .disabled(monitor.foregroundLoading || monitor.connection != .online || monitor.editing || monitor.exporting)
+            .help(monitor.followsForeground ? "正在自动选择前台应用。手动选择或输入包名可固定目标。" : "读取当前应用并恢复自动跟随前台应用")
+        }
     }
 
     private var recordButton: some View {
@@ -209,44 +449,57 @@ struct SessionPane: View {
         } label: {
             Label(monitor.running ? "停止采集" : "开始采集",
                   systemImage: monitor.running ? "stop.fill" : "play.fill")
-                .fontWeight(.semibold).frame(minWidth: 84)
+                .fontWeight(.semibold).frame(minWidth: compact ? 70 : 84)
                 .fadingLabel(monitor.running)
         }
         .buttonStyle(MonitorButtonStyle(tint: monitor.running ? destructiveFill : accent))
+        .fixedSize()
         .motion(monitor.running, duration: 0.2)
-        .disabled(!monitor.running && (!monitor.canStart || center.wirelessBusy ||
+        .disabled(!monitor.running && (!monitor.canStart || monitor.choosingForeground || center.wirelessBusy ||
                                       center.otherRecording(on: monitor) != nil || monitor.exporting))
     }
 
     private var appTarget: some View {
         let app = monitor.isArchived ? (monitor.activeApp ?? InstalledApp(id: monitor.recordedBundleID, name: monitor.recordedApp)) : monitor.activeApp
-        return HStack(spacing: 10) {
+        let progress = monitor.applicationProgress
+        let iconSize: CGFloat = compact ? 30 : 34
+        let identifierFont = Font.system(size: compact && columnWidth < 400 ? 11 : 12, design: .monospaced)
+        return HStack(spacing: compact ? 8 : 10) {
             Group {
-                if let app { ApplicationIcon(app: app, size: 34) }
+                if progress != nil {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                        .frame(width: iconSize, height: iconSize)
+                        .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                } else if let app { ApplicationIcon(app: app, size: iconSize) }
                 else {
                     Image(systemName: "square.grid.2x2").font(.system(size: 17)).foregroundStyle(muted)
-                        .frame(width: 34, height: 34)
+                        .frame(width: iconSize, height: iconSize)
                         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
                 }
-            }.fadingLabel(app?.id)
+            }.frame(width: iconSize, height: iconSize)
             VStack(alignment: .leading, spacing: 4) {
-                Text(app?.name ?? (monitor.selectedPlatform == .iPhone ? "Bundle ID" : "应用包名"))
+                Text(progress ?? app.flatMap { $0.name == $0.id ? nil : $0.name }
+                     ?? (monitor.selectedPlatform == .iPhone ? "Bundle ID" : "应用包名"))
                     .font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    .fadingLabel(app?.name)
+                    .foregroundStyle(progress == nil ? Color.primary : accent)
+                    .truncationMode(.middle)
                 if monitor.running || monitor.isArchived {
                     Text(monitor.recordedBundleID).foregroundStyle(muted)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(identifierFont)
                         .textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                        .help(monitor.recordedBundleID)
                 } else {
                     TextField("输入标识或从列表选择", text: $monitor.package)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(identifierFont)
                         .textFieldStyle(.plain)
                         .accessibilityLabel("应用标识")
-                        .help("可输入应用标识，或从已安装应用中选择")
+                        .help(compact && !monitor.targetPackage.isEmpty ? monitor.targetPackage : "可输入应用标识，或从已安装应用中选择")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(minHeight: 36)
+        .transaction { $0.animation = nil }
     }
 
     private func message(_ text: String, color: Color) -> some View {
@@ -255,12 +508,12 @@ struct SessionPane: View {
     }
 
     private var resetConfirmationText: String {
-        "将清空当前 \(monitor.history.count) 条样本和删除历史，从 00:00 继续采集。重置不可撤销，已导出的文件不受影响。"
+        "将清空当前 \(monitor.history.count) 条样本、关联热像和删除历史，从 00:00 继续采集。重置不可撤销，已导出的文件不受影响。"
     }
 
     private var applicationPicker: some View {
         let query = applicationSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        let foreground = monitor.foregroundApp
+        let foreground = monitor.foregroundApp.map(monitor.displayApp)
         let matching = monitor.packages.filter {
             $0.id != foreground?.id && $0.matchesSearch(query)
         }
@@ -280,13 +533,15 @@ struct SessionPane: View {
                         .disabled(monitor.foregroundLoading)
                         .help("重新读取当前前台应用")
                     }
-                    if let foreground {
-                        foregroundAppRow(foreground)
-                    } else if monitor.foregroundLoading {
-                        Text("正在读取前台应用…").font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("未读取到前台应用").font(.caption).foregroundStyle(.secondary)
-                    }
+                    Group {
+                        if monitor.foregroundLoading {
+                            ProgressView("正在读取前台应用…").controlSize(.small)
+                        } else if let foreground {
+                            foregroundAppRow(foreground)
+                        } else {
+                            Text("未读取到前台应用").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.frame(height: 40)
                 }
                 .padding(.horizontal)
                 Divider()
@@ -295,14 +550,16 @@ struct SessionPane: View {
                 .padding(.horizontal)
             if !monitor.packages.isEmpty {
                 HStack {
-                    Text(monitor.packageMessage.isEmpty ? "\(matching.count) 个应用" : monitor.packageMessage)
+                    if monitor.loadingPackages { ProgressView().controlSize(.small) }
+                    Text(monitor.loadingPackages ? "正在刷新应用列表…" :
+                        (monitor.packageMessage.isEmpty ? "\(matching.count) 个应用" : monitor.packageMessage))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     Spacer()
                     Button("重新加载") { Task { await monitor.loadPackages(for: monitor.selectedDevice) } }
                         .buttonStyle(.link).disabled(monitor.loadingPackages)
                 }.padding(.horizontal)
             }
-            if monitor.loadingPackages {
+            if monitor.loadingPackages && monitor.packages.isEmpty {
                 ProgressView("正在读取应用…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if monitor.packages.isEmpty, !monitor.packageMessage.isEmpty {
                 VStack(spacing: 10) {
@@ -328,7 +585,7 @@ struct SessionPane: View {
                         showApplications = false
                     } label: {
                         HStack(spacing: 10) {
-                            ApplicationIcon(app: app, size: 32)
+                            ApplicationIcon(app: monitor.displayApp(app), size: 32)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(app.name).fontWeight(.medium)
                                 if app.name != app.id {
@@ -350,9 +607,11 @@ struct SessionPane: View {
         .padding(.top, 12)
         .frame(width: 380, height: 360)
         .task { await monitor.refreshForegroundApp() }
-        .task {
+        .onAppear {
             if monitor.packages.isEmpty && !monitor.loadingPackages {
-                await monitor.loadPackages(for: monitor.selectedDevice)
+                // The picker can close as soon as the foreground row is chosen.
+                // Finish its catalog request so the selected icon still arrives.
+                Task { await monitor.loadPackages(for: monitor.selectedDevice) }
             }
         }
     }
@@ -398,23 +657,27 @@ struct SessionPane: View {
                                        including: [selected, active].compactMap { $0 })
         let chosen = layers.first { $0.id == selected }
         let current = layers.first { $0.id == active }
+        let automatic = compact ? current.map { "自动 · \($0.title)" } ?? "自动" : "自动"
+        let choice = chosen.map { "\($0.title)\($0.available ? "" : "（已消失）")" } ?? automatic
 
-        return HStack(spacing: 8) {
-            Text("FPS 图层").font(.caption.weight(.medium)).foregroundStyle(muted)
+        return HStack(spacing: compact ? 5 : 8) {
+            Text("FPS 图层").font((compact ? Font.callout : .body).weight(.medium)).foregroundStyle(muted)
+                .fixedSize()
             Button {
                 detailedFPSLayer = nil
                 showFPSLayers.toggle()
             } label: {
-                HStack(spacing: 8) {
-                    Text(chosen.map { "\($0.title)\($0.available ? "" : "（已消失）")" } ?? "自动")
+                HStack(spacing: compact ? 4 : 8) {
+                    Text(choice).lineLimit(1).minimumScaleFactor(0.85).truncationMode(.middle)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2)
+                        .font(.caption2).fixedSize()
                         .foregroundStyle(.secondary)
                 }
             }
             .disabled(monitor.layerTarget == nil)
+            .help(chosen?.id ?? current?.id ?? "根据画面帧选择图层")
             .accessibilityLabel("FPS 图层")
-            .accessibilityValue(chosen?.title ?? "自动")
+            .accessibilityValue(choice)
             .popover(isPresented: $showFPSLayers, arrowEdge: .bottom) {
                 fpsLayerPicker(layers: layers, current: current)
             }
@@ -424,16 +687,18 @@ struct SessionPane: View {
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
+            .fixedSize()
             .disabled(monitor.layerTarget == nil || monitor.refreshingLayers)
             .help("刷新 FPS 图层")
             .accessibilityLabel("刷新 FPS 图层")
 
-            if selected == nil, let current {
-                Text("当前：\(current.role.rawValue) · \(current.title)")
-                    .font(.caption)
+            if !compact, selected == nil, let current {
+                Text(current.title)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-            } else if !monitor.layerMessage.isEmpty {
+                    .help(current.id)
+            } else if !compact, !monitor.layerMessage.isEmpty {
                 Text(monitor.layerMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -442,8 +707,8 @@ struct SessionPane: View {
         }
     }
 
-    private func fpsLayerPicker(layers: [FPSLayer], current: FPSLayer?) -> some View {
-        List {
+    @ViewBuilder private func fpsLayerPicker(layers: [FPSLayer], current: FPSLayer?) -> some View {
+        let items = Group {
             Button {
                 monitor.selectFPSLayer(nil)
                 showFPSLayers = false
@@ -471,15 +736,32 @@ struct SessionPane: View {
             ForEach(FPSLayer.Role.allCases, id: \.self) { role in
                 let group = layers.filter { $0.role == role }
                 if !group.isEmpty {
-                    Section(role.rawValue) {
+                    Section {
                         ForEach(group) { layer in
                             fpsLayerRow(layer, active: monitor.selectedFPSLayer == nil && current?.id == layer.id)
+                        }
+                    } header: {
+                        if compact {
+                            Divider()
+                            Text(role.rawValue).font(.caption.weight(.medium)).foregroundStyle(muted)
+                        } else {
+                            Text(role.rawValue)
                         }
                     }
                 }
             }
         }
-        .frame(width: 365, height: 340)
+        if compact {
+            let choices = VStack(alignment: .leading, spacing: 8) { items }.padding(14)
+            ViewThatFits(in: .vertical) {
+                choices.fixedSize(horizontal: false, vertical: true)
+                ScrollView { choices }
+            }
+            .frame(width: min(365, columnWidth - 24))
+            .frame(maxHeight: 340)
+        } else {
+            List { items }.frame(width: 365, height: 340)
+        }
     }
 
     private func fpsLayerRow(_ layer: FPSLayer, active: Bool) -> some View {
@@ -539,7 +821,7 @@ struct DeleteRecordConfirmation: ViewModifier {
             pending: $deletion, id: monitor.recordID, edge: edge,
             title: monitor.recordedApp, detail: center.displayName(for: monitor.device),
             date: monitor.recordedAt, status: monitor.sidebarStatus,
-            consequence: "将永久删除这份记录及其编辑历史。", enabled: monitor.canReset && !monitor.running
+            consequence: "将永久删除这份记录、编辑历史及关联热像。", enabled: monitor.canReset && !monitor.running
         ) { id in
             center.deleteRecord(monitor, id: id)
         }

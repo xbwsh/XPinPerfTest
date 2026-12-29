@@ -1,4 +1,5 @@
 import Foundation
+import XPinCore
 
 extension Regression {
     struct Workbook {
@@ -28,6 +29,14 @@ extension Regression {
     }
 
     static func workbooks(_ work: URL) async throws {
+        let read = try AnalysisImport.read(work.appendingPathComponent("edited.xlsx"), kind: .performance)
+        try require(read.traces[.power]?.first?.value == 2.468 && read.traces[.power]?[2].link == .gap,
+                    "analysis must not rescale dual-cell readings or bridge a cut")
+        let legacy = try AnalysisImport.read(work.appendingPathComponent("report.xlsx"), kind: .performance)
+        try require(AnalysisSummary(legacy).low == 48 && AnalysisSummary(legacy, range: 0...0.5).low == nil,
+                    "legacy cumulative Low is only valid for the complete report")
+        let hp = try AnalysisImport.read(work.appendingPathComponent("harmony.xlsx"), kind: .performance)
+        try require(hp.title == "华为 测试机" && hp.traces[.fps]?.first?.value == 120, "Harmony import")
         let raw = try await Workbook(work.appendingPathComponent("report.xlsx"))
         try require(
             raw.cells["B1"] == "A&B 游戏" && raw.cells["G1"]?.hasPrefix("XPinPerfTest") == true
@@ -93,12 +102,53 @@ extension Regression {
         try require(FrameStatistics(record(t)).big == 1, "undo restores continuity")
         let path = work.appendingPathComponent("frames.xlsx")
         try FrameExport.full.write(record(t), to: path, pageSize: 4)
+        let roundtrip = try AnalysisImport.read(path, kind: .performance)
+        try require(roundtrip.frames.count == 9 && roundtrip.frames.last?.milliseconds == 125 &&
+                    roundtrip.frames.last?.time == 2 && AnalysisSummary(roundtrip).low == nil, "read all frame pages")
         let workbook = try await Workbook(path)
         try require(workbook.number("L15") == 2 && workbook.number("M15") == 1, "Excel events")
         let page = try await Subprocess.run(URL(fileURLWithPath: "/usr/bin/unzip"), ["-p",path.path,"xl/worksheets/sheet6.xml"], timeout: 5)
         try require(page.contains("B3") && page.contains(">125.0<"), "frame worksheet pagination")
         let csv = work.appendingPathComponent("frames.csv")
         try FrameExport.csv.write(record(t), to: csv)
+        let frameOnly = try AnalysisImport.read(csv, kind: .performance)
+        try require(frameOnly.frames.count == 9 && frameOnly.traces.isEmpty, "frame CSV without synthetic FPS")
+        for platform in ["Android", "iPhone", "Harmony"] {
+            var native = RecordingTimeline(dualCell: true)
+            for n in 0..<5 {
+                var s = sample(n, Array(repeating: n < 2 ? 10 : 20, count: 100))
+                s.power = Reading(value: 1.25, detail: "")
+                if n == 2 { s.wirelessGap = true }
+                native.append(s)
+            }
+            var r = record(native)
+            r = SampleRecording(platform: platform, device: r.device, deviceModel: "", osVersion: "", application: r.application,
+                                appVersion: "", bundleID: "", startedAt: r.startedAt, samples: r.samples,
+                                dualCell: true, originals: r.originals)
+            let run = try await r.analysisRun(displayName: platform)
+            let left = AnalysisSummary(run, range: 0...1), right = AnalysisSummary(run, range: 3...4)
+            try require(left.low == 100 && right.low == 50 && AnalysisSummary(run).frameCount == 400, "interval Low \(platform)")
+            try require(AnalysisSummary(run).stats[.power]?.average == 2.5 && run.traces[.fps]?[2].link == .gap,
+                        "native double cell and wireless gap \(platform)")
+        }
+        var phone = RecordingTimeline()
+        for i in 0...6 {
+            var s = sample(i, [16])
+            s.powerUpdatedAt = UInt64(100 + (i / 3) * 3)
+            s.power = i % 3 == 0 ? Reading(value: 1 + Double(i), detail: "电池放电") :
+                Reading(value: i == 5 ? 4 : nil, detail: i == 4 ? "连接中断" : "电池未刷新")
+            phone.append(s)
+        }
+        let snapshot = record(phone)
+        let original = try await snapshot.analysisRun(displayName: "iPhone")
+        let phoneFile = work.appendingPathComponent("power-clock.xlsx")
+        try FrameExport.full.write(snapshot, to: phoneFile)
+        let imported = try AnalysisImport.read(phoneFile, kind: .performance)
+        for run in [original, imported] {
+            try require(run.traces[.power]?.map(\.value) == [1,4,7] &&
+                        run.traces[.power]?.map(\.link) == [.gap,.refresh,.gap],
+                        "battery refresh clock, stale snapshots and real gap in analysis")
+        }
         let lines = try String(contentsOf: csv, encoding: .utf8).split(whereSeparator: \.isNewline)
         try require(lines.count == 10 && lines[1].hasPrefix(",16.0"), "legacy timing left blank")
         var a = AndroidFrameBatch()

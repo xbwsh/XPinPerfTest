@@ -30,7 +30,13 @@ struct Regression {
             }
             try readings()
             try deliveryChecks()
+            try await selectedApplication(mock, work)
+            try await automaticApplication(mock)
+            try await harmonyAutomaticForeground(work)
+            try await iphoneOutput(ios)
+            try await redmiGraphics(mock)
             try await verificationChecks()
+            try await graphicsSessionChecks(mock)
             try measurementChecks()
             try await metricOptions(work)
             try await frameAnalytics(work)
@@ -38,6 +44,7 @@ struct Regression {
             try reviewRegressions(mock)
             try await poolChecks()
             try await androidPortTests(work)
+            try await sidebarDiscovery(work)
             try await historyLinks(work)
             try await recovery(ios, work)
             try androidWindows()
@@ -445,6 +452,145 @@ struct Regression {
         print("PASS: 220 device history, search, bounded probes and backoff")
     }
 
+    static func selectedApplication(_ adb: ADB, _ work: URL) async throws {
+        let phone = TestDevice(id:"lookup-one",state:"device",transport:"USB")
+        let m = Monitor(device:phone, adb:adb, ios:nil, catalog:adb.executable)
+        let lookup = Task { await m.refreshForegroundApp(select: true) }
+        for _ in 0..<20 where !m.choosingForeground { try await Task.sleep(for:.milliseconds(10)) }
+        try require(m.applicationProgress?.contains("前台") == true, "missing foreground progress")
+        let found = await lookup.value
+        try require(found && m.package == "org.new.app" && m.canStart && m.applicationProgress?.contains("图标") == true,
+                    "package hidden or blocked until icon arrived")
+        for _ in 0..<100 where m.applicationProgress != nil { try await Task.sleep(for:.milliseconds(20)) }
+        try require(m.activeApp?.name == "游戏" && m.activeApp?.icon == Data("icon".utf8) &&
+                    m.foregroundApp?.id == m.activeApp?.id && m.packages.isEmpty && m.applicationProgress == nil,
+                    "target icon fetch or full catalog separation")
+        m.package = "org.other.app"
+        try require(m.applicationProgress != nil && m.activeApp == nil, "new package showed old icon")
+        m.package = "org.new.app"
+        try require(m.applicationProgress == nil && m.activeApp?.name == "游戏", "cached target flickered")
+        m.package = "org.other.app"
+        m.start()
+        for _ in 0..<100 where m.applicationProgress != nil { try await Task.sleep(for:.milliseconds(20)) }
+        try require(m.running && m.recordedBundleID == "org.other.app" && m.recordedApp == "其他" &&
+                    m.activeApp?.icon == Data("new".utf8), "starting before icon detached pending metadata")
+        m.stop()
+        let log = try String(contentsOf:work.appendingPathComponent("calls"), encoding:.utf8)
+        let calls = log.split(separator:"\n").filter { $0.contains("lookup-one") }
+        try require(!calls.contains { $0.contains("pm list packages") } &&
+                    log.components(separatedBy:"XPinAppCatalog").count == 3, "target lookup loaded catalog or repeated")
+        print("PASS: immediate foreground feedback, single-app icon, cached reselect, rapid change and early start")
+    }
+
+    static func automaticApplication(_ adb: ADB) async throws {
+        let device = TestDevice(id: "serial77", state: "device", transport: "USB", hardwareSerial: "serial77", transportID: 77)
+        let monitor = Monitor(device: device, adb: adb, ios: nil, catalog: nil)
+        guard let probe = monitor.graphicsProbe else { throw Failed("no foreground probe for a generic Android") }
+        let first = try await probe.observe(previous: nil)
+        monitor.observePanel(first, after: nil, for: probe.target)
+        try require(monitor.followsForeground && monitor.package == "org.test.app" && monitor.canStart &&
+                    monitor.foregroundApp?.id == monitor.package && first?.snapshot == nil && !monitor.hasRecording,
+                    "app without enhancement or SurfaceView was not selected")
+        typealias Observation = AndroidGraphicsProbe.Observation
+        let raw = "serial=serial77\nfocus=mCurrentFocus=Window{abc u10 org.test.app/.Main}\n"
+        try require(Observation.foreground(in: raw, serial: "serial77") == "org.test.app" &&
+                    Observation.foreground(in: raw, serial: "other") == nil &&
+                    Observation.foreground(in: raw + "focus=unknown", serial: "serial77") == nil &&
+                    Observation.foreground(in: raw + "serial=serial77", serial: "serial77") == nil,
+                    "untrusted or ambiguous focus response")
+        let next = Observation(foreground: "org.second.app", snapshot: nil)
+        let current = monitor.graphicsProbe!.target
+        monitor.observePanel(next, after: nil, for: current)
+        monitor.observePanel(first, after: nil, for: current)
+        try require(monitor.package == "org.second.app" && monitor.followsForeground, "late focus displaced newer app")
+        let pinned = monitor.graphicsProbe!.target
+        monitor.package = "org.second.app"
+        monitor.observePanel(first, after: nil, for: pinned)
+        try require(!monitor.followsForeground && monitor.package == "org.second.app" && monitor.graphicsProbe == nil,
+                    "manual pin ignored or unsupported Android kept polling a hidden surface")
+        let delayed = Task { await monitor.refreshForegroundApp(select: true) }
+        for _ in 0..<20 where !monitor.choosingForeground { try await Task.sleep(for: .milliseconds(10)) }
+        monitor.package = "org.second.app"
+        let changed = await delayed.value
+        try require(!changed && !monitor.followsForeground && monitor.package == "org.second.app",
+                    "in-flight lookup undid an explicit pin of the same application")
+        _ = await monitor.refreshForegroundApp()
+        try require(monitor.package == "org.second.app" && monitor.foregroundApp?.id == "org.new.app",
+                    "opening picker undid manual target")
+        _ = await monitor.refreshForegroundApp(select: true)
+        try require(monitor.followsForeground && monitor.package == "org.new.app", "foreground button did not resume following")
+        monitor.observePanel(first, after: nil, for: monitor.graphicsProbe!.target)
+        let old = monitor.graphicsProbe!.target
+        monitor.start()
+        defer { monitor.stop() }
+        monitor.observePanel(next, after: nil, for: old)
+        try require(monitor.running && !monitor.followsForeground && monitor.package == "org.test.app", "capture followed focus")
+        for _ in 0..<80 where !monitor.hasRecording { try await Task.sleep(for: .milliseconds(50)) }
+        monitor.stop()
+        monitor.observePanel(next, after: nil, for: old)
+        _ = await monitor.refreshForegroundApp()
+        try require(monitor.hasRecording && !monitor.followsForeground && monitor.package == "org.test.app",
+                    "passive focus replaced a stopped recording")
+        monitor.resetRecording()
+        try require(monitor.followsForeground, "cleared recording did not release target")
+        monitor.disconnect()
+        monitor.observePanel(next, after: nil, for: old)
+        try require(!monitor.followsForeground && monitor.package == "org.test.app", "disconnect accepted stale focus")
+        for platform in [DevicePlatform.iPhone, .harmonyOS] {
+            var phone = device
+            phone.platform = platform
+            let other = Monitor(device: phone, adb: adb, ios: nil, catalog: nil)
+            other.observePanel(first, after: nil, for: probe.target)
+            try require(!other.followsForeground && other.package.isEmpty && other.graphicsProbe == nil, "other platform followed Android focus")
+        }
+        let usb = Monitor(device: TestDevice(id: "basic", state: "device", transport: "USB"), adb: adb, ios: nil, catalog: nil)
+        guard let basic = usb.graphicsProbe else { throw Failed("missing basic focus probe") }
+        usb.observePanel(try await basic.observe(previous: nil), after: nil, for: basic.target)
+        try require(usb.package == "org.new.app" && usb.graphicsReading == nil, "USB focus required graphics metadata")
+        usb.package = "org.manual.app"
+        try require(usb.graphicsProbe == nil, "kept looking up focus for a pinned target with no graphics metadata")
+        print("PASS Android automatic foreground, manual pin, stale responses, capture and platform isolation")
+    }
+
+    static func iphoneOutput(_ ios: IOSBridge) async throws {
+        let size = GameResolution.Pixels(width: 2122, height: 976)!
+        let json = #"{"pid":52,"gameOutputWidth":2122,"gameOutputHeight":976}"#
+        let decoder = JSONDecoder()
+        func reading(_ data: String) throws -> GameResolution.Pixels? {
+            try decoder.decode(IOSBridge.Event.self, from: Data(data.utf8)).gameOutput
+        }
+        try require(try reading(json) == size, "valid iPhone output dropped")
+        for item in ["{}", #"{"gameOutputWidth":2122,"gameOutputHeight":976}"#, #"{"pid":52,"gameOutputHeight":976}"#,
+                     json.replacingOccurrences(of: "2122", with: "0"), json.replacingOccurrences(of: "976", with: "65535"),
+                     json.dropLast() + #","traceLosses":1}"#, json.dropLast() + #","recovering":true}"#] {
+            try require(try reading(String(item)) == nil, "invalid or incomplete iPhone size")
+        }
+        let key = "iosMeasureGameOutput"
+        let old = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(old, forKey: key) }
+        for enabled in [false, true] {
+            UserDefaults.standard.set(enabled, forKey: key)
+            let phone = TestDevice(id: "iphone-output", state: "device", transport: "USB", platform: .iPhone)
+            let monitor = Monitor(device: phone, adb: nil, ios: ios, catalog: nil)
+            monitor.package = "com.example.output"
+            monitor.start()
+            defer { monitor.stop() }
+            for _ in 0..<80 where monitor.history.isEmpty { try await Task.sleep(for: .milliseconds(25)) }
+            guard let sample = monitor.history.last else { throw Failed("missing iOS sample") }
+            try require(sample.gameOutput == nil && sample.fps.value == 120,
+                        "iPhone recorded hidden output data or lost FPS")
+            var legacy = sample
+            legacy.gameOutput = size
+            let saved = try decoder.decode(Sample.self, from: JSONEncoder().encode(legacy))
+            try require(saved.gameOutput == size, "existing recording lost its measured dimensions")
+            monitor.resetRecording()
+            for _ in 0..<80 where monitor.history.isEmpty { try await Task.sleep(for: .milliseconds(25)) }
+            try require(monitor.history.last?.applicationPID == 53 && monitor.history.last?.gameOutput == nil,
+                        "stale size after resetting iPhone capture")
+        }
+        print("PASS iPhone FPS without an output trace, reset and compatibility with saved dimensions")
+    }
+
     static func harmonyHistory(_ work: URL, tool: URL) async throws {
         for mode in ["usb", "shared", "port", "auth", "changed", "occupied", "wireless", "busy"] {
             let dir = work.appendingPathComponent("history-harmony-" + mode)
@@ -553,6 +699,75 @@ struct Regression {
             if mode == "shared" { try require(!log.contains("private-start"), "shared link replaced") }
         }
         print("PASS: Android USB IP recovery, shared transport, open port, explicit restart only")
+    }
+
+    static func sidebarDiscovery(_ work: URL) async throws {
+        let dir = work.appendingPathComponent("sidebar")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tool = dir.appendingPathComponent("adb")
+        let script = """
+        #!/bin/bash
+        cd "$(dirname "$0")" || exit 1
+        if [[ "$1" == devices ]]; then
+            echo '192.168.2.3:5555 device product:myron model:25102RKBEC transport_id:12'
+        elif [[ "$1 $2 $3" == "-t 12 shell" ]]; then
+            if [[ ! -e ready ]]; then echo 'error: closed' >&2; exit 1; fi
+            echo "XPIN_SERIAL=redmi"
+        else
+            echo "$*" >> unexpected
+            exit 1
+        fi
+        """
+        try script.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let suite = "XPinPerfTest.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = TestDevice(id: "192.168.2.3:5555", state: "device", model: "REDMI K90 Pro Max",
+                               transport: "Wi-Fi", hardwareSerial: "redmi", modelCode: "25102RKBEC")
+        let peer = WirelessPeer(phone)!
+        defaults.set(try JSONEncoder().encode([peer]), forKey: "wirelessPeers.v1")
+        let center = DeviceCenter(adb: ADB(executable: tool), ios: nil, catalog: nil)
+        center.loadHistory(defaults)
+        await center.refreshDevices()
+        guard let closed = center.pendingDevices.first else { throw Failed("lost listing") }
+        try require(closed.hardwareSerial == nil && closed.name == "25102RKBEC" &&
+                    center.sidebarPending.isEmpty && center.sidebarPeers == [peer] &&
+                    center.availabilityFor(peer) == .unverified && center.devices.isEmpty,
+                    "an unreadable Wi-Fi shell duplicated the saved REDMI or inherited its identity")
+        await center.connectPending(closed)
+        try require(center.devices.isEmpty && center.remembered == [peer], "unverified listing accepted")
+        let forgotten = DeviceCenter(adb: nil, ios: nil, hdc: nil, catalog: nil)
+        forgotten.loadHistory(defaults)
+        forgotten.reconcile(.init(devices: [closed]), admitNew: false)
+        forgotten.forget(peer)
+        try require(forgotten.sidebarPending.isEmpty && forgotten.sidebarPeers.isEmpty, "forgotten listing reappeared")
+        forgotten.reconcile(.init(devices: [closed]), admitNew: false)
+        try require(forgotten.sidebarPending == [closed], "new explicit search did not restore a listing")
+        await forgotten.beginShutdown().value
+        try Data().write(to: dir.appendingPathComponent("ready"))
+        await center.refreshDevices()
+        try require(center.sidebarPending.map(\.name) == [phone.name] && center.sidebarPeers.isEmpty,
+                    "verified serial with only an ADB model code missed its saved name")
+        let usb = TestDevice(id: "redmi", state: "device", model: phone.model, transport: "USB", hardwareSerial: "redmi")
+        center.reconcile(.init(devices: [usb, phone]), admitNew: false)
+        try require(center.pendingDevices.count == 2 && center.sidebarPending == [phone], "USB and Wi-Fi aliases")
+        center.reconcile(.init(devices: [phone]), only: .android, onlyAddress: phone.id)
+        try require(center.sidebarMonitors.count == 1 && center.sidebarPending.isEmpty && center.sidebarPeers.isEmpty,
+                    "USB alias of an active Wi-Fi phone")
+        let apple = TestDevice(id: "one", state: "device", model: "iPhone19,7", transport: "USB",
+                               platform: .iPhone, modelCode: "iPhone19,7")
+        let wifi = TestDevice(id: "wifi:one", state: "device", model: "iPhone", transport: "Wi-Fi", platform: .iPhone)
+        var other = TestDevice(id: "wifi:two", state: "device", model: "iPhone", transport: "Wi-Fi", platform: .iPhone)
+        other.modelCode = "iPhone19,2"
+        center.reconcile(.init(devices: [apple, wifi, other]), admitNew: false)
+        try require(center.sidebarPending.map(\.id) == [wifi.id, other.id] &&
+                    center.sidebarPending.map(\.modelCode) == [apple.modelCode, other.modelCode],
+                    "USB model dropped when merging the same iPhone's Wi-Fi row")
+        try require(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("unexpected").path),
+                    "discovery changed the transport")
+        await center.beginShutdown().value
+        print("PASS: closed Wi-Fi shell, verified name recovery, USB and Wi-Fi sidebar deduplication")
     }
 
     static func historyLinks(_ work: URL) async throws {
@@ -674,7 +889,12 @@ struct Regression {
         try require(apple.devices.isEmpty && !apple.hasSearched, "unexpected launch scan")
         await apple.refreshDevices()
         let discoveryArgs = try String(contentsOf: dir.appendingPathComponent("apple-args"), encoding: .utf8)
-        try require(discoveryArgs == "--list-only" && apple.connected.isEmpty, "discovery inspected iPhone")
+        try require(discoveryArgs == "--list-only --models" && apple.connected.isEmpty &&
+                    apple.sidebarPending.count == 2 && apple.sidebarPending.allSatisfy(\.isWireless),
+                    "iPhone discovery opened a session or duplicated a transport")
+        _ = try await IOSBridge(executable: bridgeURL).devices(inspect: [])
+        let passiveArgs = try String(contentsOf: dir.appendingPathComponent("apple-args"), encoding: .utf8)
+        try require(passiveArgs == "--list-only", "passive watch requested iPhone models")
         let conversion = DeviceCenter(adb: nil, ios: IOSBridge(executable: bridgeURL), catalog: nil)
         await conversion.refreshDevices()
         guard let cable = conversion.pendingDevices.first(where: { !$0.isWireless }) else { throw Failed("missing Apple USB") }
@@ -1257,7 +1477,15 @@ struct Regression {
                     apple.activeApp?.matchesSearch("相册") == true && apple.activeApp?.matchesSearch("photos") == true,
                     "iPhone Photos selection or search aliases missing")
         apple.package = "com.example.my-game"
-        try require(apple.canStart && !apple.packages.isEmpty, "hyphenated bundle ID")
+        try require(apple.canStart && apple.packages.count == 3 && apple.applicationProgress?.contains("图标") == true &&
+                    apple.activeApp?.name == "A&B 游戏", "iPhone lost the name or blocked start during icon loading")
+        for _ in 0..<100 where apple.applicationProgress != nil { try await Task.sleep(for: .milliseconds(20)) }
+        try require(apple.activeApp?.icon == Data("com.example.my-game".utf8) && apple.applicationProgress == nil,
+                    "late iPhone icon overwrote the selected game")
+        apple.package = "com.apple.Preferences"
+        apple.package = "com.example.my-game"
+        try require(apple.applicationProgress == nil && apple.activeApp?.icon == Data(apple.package.utf8),
+                    "cached iPhone icon was lost on reselection")
         android.package = "org.test.app"
         let delayed = Task { await android.refreshForegroundApp(select: true) }
         try await Task.sleep(for: .milliseconds(80))

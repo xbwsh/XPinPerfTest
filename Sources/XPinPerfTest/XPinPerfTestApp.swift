@@ -9,7 +9,7 @@ struct XPinPerfTestApp: App {
     @NSApplicationDelegateAdaptor(AppLifecycle.self) private var lifecycle
 
     var body: some Scene {
-        Window("XPinPerfTest", id: "dashboard") {
+        Window("XPin PerfTest", id: "dashboard") {
             Dashboard(center: lifecycle.center, requestInstall: lifecycle.requestInstall)
                 .background(CaptureWindowHandler())
                 .frame(minWidth: 980, minHeight: 700)
@@ -18,7 +18,7 @@ struct XPinPerfTestApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .help) {
-                Link("XPinPerfTest 使用说明", destination: URL(string: "https://github.com/\(UpdateService.repository)#readme")!)
+                Link("XPin PerfTest 使用说明", destination: URL(string: "https://github.com/\(UpdateService.repository)#readme")!)
                 if let license = Bundle.main.url(forResource: "LICENSE", withExtension: "txt") {
                     Button("开源协议 · GPL 3.0") { NSWorkspace.shared.open(license) }
                 }
@@ -35,6 +35,8 @@ struct Dashboard: View {
     @Environment(\.colorScheme) private var scheme
     @AppStorage("appAppearance") private var appearance = AppAppearance.system
     @ObservedObject var center: DeviceCenter
+    @StateObject private var analysis = AnalysisWorkspace(.performance)
+    @ViewState private var showAnalysis = false
     var automaticTasks = true
     var requestInstall: ((PreparedUpdate) -> Void)?
     @ViewState private var checkingUpdate = false
@@ -52,7 +54,7 @@ struct Dashboard: View {
             VStack(spacing: 0) {
                 HStack(spacing: 9) {
                     appIcon.frame(width: 44, height: 44).accessibilityHidden(true)
-                    Text("XPinPerfTest")
+                    Text("XPin PerfTest")
                         .font(.system(size: 23, weight: .bold, design: .rounded))
                         .lineLimit(1).minimumScaleFactor(0.86)
                     Spacer(minLength: 0)
@@ -61,7 +63,7 @@ struct Dashboard: View {
                 .padding(.top, 28)
                 .padding(.bottom, 14)
 
-                DeviceSidebar(center: center, search: search)
+                DeviceSidebar(center: center, search: search, analysis: analysis, showAnalysis: $showAnalysis)
                 HStack(spacing: 8) {
                     SidebarSettings(checking: checkingUpdate || preparingUpdate) {
                         Task { await checkForUpdates(manual: true) }
@@ -120,19 +122,19 @@ struct Dashboard: View {
             }
             .xpinSidebar()
             ZStack {
-                if let monitor = center.selected {
+                if showAnalysis {
+                    AnalysisPane(analysis)
+                } else if let monitor = center.selected {
                     if monitor.unloaded != nil {
                         ProgressView("正在载入测试记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        SessionPane(center: center, monitor: monitor)
-                            .id(monitor.id)
-                            .transition(.opacity)
+                        DeviceWorkspace(center: center, selected: monitor)
                     }
                 } else {
                     ConnectionGuide(center: center, search: search)
                 }
             }
-            .motion(center.selection)
+            .motion(showAnalysis)
         }
         .background(canvas.ignoresSafeArea())
         .tint(accent)
@@ -367,7 +369,7 @@ struct Dashboard: View {
     private func presentInstallNotice(for prepared: PreparedUpdate) {
         updateNotice = UpdateNotice(
             title: "安装 v\(prepared.release.version)",
-            message: "新版本已下载并校验完成。重启时会断开 XPinPerfTest 建立的无线连接，保留共享 ADB 连接。",
+            message: "新版本已下载并校验完成。重启时会断开 XPin PerfTest 建立的无线连接，保留共享 ADB 连接。",
             action: .install(prepared)
         )
     }
@@ -422,7 +424,7 @@ struct Dashboard: View {
 
     private func chooseLocalUpdate() {
         let panel = NSOpenPanel()
-        panel.title = "选择 XPinPerfTest 更新包"
+        panel.title = "选择 XPin PerfTest 更新包"
         panel.message = "请选择已下载的 XPinPerfTest-版本-架构.zip，并确保同目录下存在同名 .sig 签名文件"
         panel.prompt = "选择"
         panel.allowedContentTypes = [.zip]

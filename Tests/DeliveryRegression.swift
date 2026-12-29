@@ -1,7 +1,30 @@
 import Foundation
 
 extension Regression {
+    static func inboxChecks() throws {
+        let inbox = SampleInbox<Int>()
+        for i in 0...10 { inbox.send(i, acquired: Double(i), now: 10) }
+        for i in 0...10 {
+            let item = inbox.next(now: 10)
+            try require(item?.sequence == i && item?.value == i && item?.lost == 0, "burst reordered")
+        }
+        for i in 0...124 { inbox.send(i, acquired: Double(i) + 20, now: Double(i) + 20) }
+        let oldest = inbox.next(now: 144)
+        try require(oldest?.value == 5 && oldest?.lost == 5 && inbox.next(now: 144)?.lost == 0,
+                    "120 s expiry missed or counted twice")
+        inbox.send(10, acquired: nil, reset: true, now: 145)
+        inbox.send(99, acquired: 145, now: 145)
+        try require(inbox.next(now: 145)?.value == 10 && inbox.next(now: 145)?.sequence == 0 &&
+                    inbox.next(now: 145) == nil, "reset let an old batch through")
+        for i in 0...120 { inbox.send(i, acquired: 200 + Double(i)/10, now: 212) }
+        try require(inbox.next(now: 212)?.value == 1 && inbox.next(now: 332) == nil, "count/time limits")
+        inbox.finish()
+        try require(!inbox.send(20, acquired: 333, now: 333), "write after shutdown")
+        print("PASS: 10s backlog, 120s expiry and row limit, ordered reset and shutdown")
+    }
+
     static func deliveryChecks() throws {
+        try inboxChecks()
         var tracker = IOSPowerTracker()
         func power(_ json: String, _ time: Double) throws -> Double? {
             let event = try JSONDecoder().decode(IOSBridge.Event.self, from: Data(json.utf8))
@@ -24,6 +47,11 @@ extension Regression {
                           delivery: DeliveryInfo(source: "HDC"))
         }
         var queue = DeliveryQueue()
+        var report = TransportReport()
+        var late = make(5)
+        late.delivery?.missing = 5
+        report.add(late, after: nil)
+        try require(report.missing == 5, "initial backlog loss ignored")
         try require(queue.offer(make(25)).count == 1 && queue.offer(make(27)).isEmpty, "late window not held")
         let ordered = queue.offer(make(26))
         try require(ordered.map(\.id) == [26,27] && ordered.first?.delivery?.recovered == true,

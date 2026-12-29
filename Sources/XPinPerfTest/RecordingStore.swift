@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import XPinCore
 
 /// The index is sufficient for the sidebar and the quit prompt. No IPs, serial
 /// numbers, pairing data, or application catalogs are written to the database.
@@ -25,8 +26,10 @@ final class RecordingStore: @unchecked Sendable {
     }
     private let queue = DispatchQueue(label: "XPinPerfTest.records", qos: .utility)
     private let db: OpaquePointer
+    let directoryURL: URL
 
     init(directory: URL) throws {
+        directoryURL = directory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let url = directory.appendingPathComponent("history-v1.sqlite")
@@ -142,6 +145,8 @@ final class RecordingStore: @unchecked Sendable {
 
     func remove(_ id: UUID) throws {
         try queue.sync { try execute("DELETE FROM records WHERE id=?1", id: id) }
+        do { try ThermalRecord.remove(in: directoryURL, id: id) }
+        catch { NSLog("性能记录已删除，未能清理关联热像 %@", error.localizedDescription) }
     }
 
     func flush() { queue.sync {} }

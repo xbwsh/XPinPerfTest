@@ -42,7 +42,7 @@ struct Release {
         }
         version = first.hasPrefix("v") ? String(first.dropFirst()) : first
         arch = machine
-        notes = positional.count == 2 && !positional[1].isEmpty ? positional[1] : "XPinPerfTest \(version)"
+        notes = positional.count == 2 && !positional[1].isEmpty ? positional[1] : "XPin PerfTest \(version)"
         attach = upload
         check = validate
     }
@@ -90,7 +90,9 @@ struct Release {
             info["CFBundleShortVersionString"] as? String == version,
             info["XPinBuildChannel"] as? String == "release",
             info["CFBundleIdentifier"] as? String == "local.xpinperftest.monitor",
-            info["CFBundleName"] as? String == "XPinPerfTest",
+            let appName = info["CFBundleName"] as? String,
+            ["XPin PerfTest", "XPinPerfTest"].contains(appName),
+            info["CFBundleDisplayName"] as? String == appName,
             info["CFBundleExecutable"] as? String == "XPinPerfTest"
         else {
             throw ReleaseError("更新包内的应用渠道、版本、名称或标识不符")
@@ -110,7 +112,7 @@ struct Release {
         try run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-noautoopen",
                                      "-mountpoint", mount.path, files[0].path])
         do {
-            let imageApp = mount.appendingPathComponent("XPinPerfTest.app")
+            let imageApp = mount.appendingPathComponent("\(appName).app")
             try run("/usr/bin/codesign", ["--verify", "--strict", "--deep", imageApp.path])
             try run("/usr/bin/diff", ["-qr", app.path, imageApp.path])
         } catch {

@@ -130,17 +130,7 @@ enum PerfettoFrames {
             }
         }
 
-        // Android games using SurfaceView may omit application FrameTimeline
-        // slices. Pair the target layer's latch with its enclosing SF commit
-        // on the compositor's own thread. Only a completed actual display
-        // slice for that very token can supply a presentation timestamp.
-        func latched(_ layer: String) throws -> Set<UInt64> {
-            guard displayPIDs.count == 1, let sf = displayPIDs.first,
-                  layer.range(of: "#[0-9]+$", options: .regularExpression) != nil else { return [] }
-            enum Marker { case begin(UInt64?), end, latch }
-            var markers: [(UInt64, Marker)] = []
-            let begin = "B|\(sf)|", commit = begin + "commit ", end = "E|\(sf)"
-            let latch = "I|\(sf)|latchBuffer \(layer) - "
+        func prints(thread: UInt64? = nil, _ visit: (UInt64, UInt64, String) throws -> Void) throws {
             for bytes in ftrace {
                 try Task.checkCancellation()
                 var bundle = Wire(data: bytes)
@@ -155,22 +145,38 @@ enum PerfettoFrames {
                         if field == 2 { tid = number }
                         if field == 3 { printData = bytes }
                     }
-                    guard tid == sf, ts > 0, let printData else { continue }
+                    guard thread == nil || tid == thread, ts > 0, tid > 0, let printData else { continue }
                     var printEvent = Wire(data: printData)
                     while let (id, _, name) = try printEvent.next() {
                         guard id == 2, name.count <= 4096,
                               let text = String(bytes: name, encoding: .utf8)?.trimmingCharacters(in: .newlines) else { continue }
-                        if text.hasPrefix(begin) {
-                            let token = text.hasPrefix(commit) ? UInt64(text.dropFirst(commit.count)) : nil
-                            markers.append((ts, .begin(token)))
-                        } else if text == end || text == "E" {
-                            markers.append((ts, .end))
-                        } else if text.hasPrefix(latch), UInt64(text.dropFirst(latch.count)) != nil {
-                            markers.append((ts, .latch))
-                        }
-                        guard markers.count < 300_000 else { throw malformed }
+                        try visit(ts, tid, text)
                     }
                 }
+            }
+        }
+
+        // Android games using SurfaceView may omit application FrameTimeline
+        // slices. Pair the target layer's latch with its enclosing SF commit
+        // on the compositor's own thread. Only a completed actual display
+        // slice for that very token can supply a presentation timestamp.
+        func latched(_ layer: String) throws -> Set<UInt64> {
+            guard displayPIDs.count == 1, let sf = displayPIDs.first,
+                  layer.range(of: "#[0-9]+$", options: .regularExpression) != nil else { return [] }
+            enum Marker { case begin(UInt64?), end, latch }
+            var markers: [(UInt64, Marker)] = []
+            let begin = "B|\(sf)|", commit = begin + "commit ", end = "E|\(sf)"
+            let latch = "I|\(sf)|latchBuffer \(layer) - "
+            try prints(thread: sf) { ts, _, text in
+                if text.hasPrefix(begin) {
+                    let token = text.hasPrefix(commit) ? UInt64(text.dropFirst(commit.count)) : nil
+                    markers.append((ts, .begin(token)))
+                } else if text == end || text == "E" {
+                    markers.append((ts, .end))
+                } else if text.hasPrefix(latch), UInt64(text.dropFirst(latch.count)) != nil {
+                    markers.append((ts, .latch))
+                }
+                guard markers.count < 300_000 else { throw malformed }
             }
             var tokens = Set<UInt64>()
             var stack: [(token: UInt64?, latched: Bool)] = []
@@ -187,6 +193,18 @@ enum PerfettoFrames {
             }
             return tokens
         }
+    }
+
+    /// Only for a bounded, on-device filtered graphics trace. Reuse the
+    /// frame verification decoder and the same lost-event rejection.
+    static func graphicsMarkers(_ data: Data, visit: (UInt64, UInt64, String) throws -> Void) throws {
+        guard !data.isEmpty, data.count <= 384 * 1024 else { throw malformed }
+        var trace = Wire(data: Array(data)[...])
+        var decoder = Decoder(pid: 0)
+        while let (field, _, bytes) = try trace.next() {
+            if field == 1 { try decoder.packet(bytes) }
+        }
+        try decoder.prints(visit)
     }
 
     /// Android BatteryCounters uses microamps and microvolts. Only combine

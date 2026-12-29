@@ -1,14 +1,15 @@
 [package]
 name = "xpin-ios"
-version = "0.0.14"
+version = "0.0.15"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 idevice = { version = "=0.1.68", default-features = false, features = [
-    "ring", "usbmuxd", "tcp", "heartbeat", "installation_proxy", "diagnostics_relay",
+    "ring", "usbmuxd", "tcp", "heartbeat", "installation_proxy", "springboardservices", "diagnostics_relay",
     "core_device_proxy", "tunnel_tcp_stack", "rsd", "mobile_image_mounter", "tss", "cryptexd",
 ] }
 plist = "1.8"

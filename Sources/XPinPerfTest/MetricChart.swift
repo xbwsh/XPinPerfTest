@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MetricChart: View {
     let height: CGFloat
+    let compact: Bool
     let title: String
     let symbol: String
     let unit: String
@@ -25,7 +26,8 @@ struct MetricChart: View {
                               metric: metric, revision: revision, axis: axis, visible: visible, ticks: ticks)
         let intervalLow = selection != nil && metric == \.lowFPS
         let displayValue: Double? = intervalLow ? selectedLow : (selection != nil ? stats?.average : reading?.value)
-        let detailText: String = {
+        let detailText: String? = {
+            guard !compact else { return nil }
             if intervalLow {
                 return selectedLow == nil ? "区间需至少 100 个有效帧间隔" : "区间最慢 1% · 曲线为累计读数"
             }
@@ -34,10 +36,10 @@ struct MetricChart: View {
                 guard let low = stats.minimum, let high = stats.maximum else { return "选区内无有效读数" }
                 return "选区均值 · 范围 \(plot.format(low))–\(plot.format(high))"
             }
-            return reading?.detail ?? "等待开始采集"
+            return reading?.detail
         }()
 
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: height < 190 ? 5 : 9) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
@@ -58,8 +60,10 @@ struct MetricChart: View {
                                 .help(cadence.explanation)
                         }
                     }
-                    Text(detailText).font(.caption).foregroundStyle(muted)
-                        .lineLimit(1).truncationMode(.tail).help(detailText)
+                    if let detailText {
+                        Text(detailText).font(.caption).foregroundStyle(muted)
+                            .lineLimit(1).truncationMode(.tail).help(detailText)
+                    }
                 }
                 Spacer(minLength: 0)
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -68,7 +72,7 @@ struct MetricChart: View {
                         .monospacedDigit().foregroundStyle(color)
                     Text(unit).font(.caption).foregroundStyle(muted)
                 }.fixedSize()
-            }.frame(height: 41)
+            }.frame(height: detailText == nil ? 32 : 41)
             GeometryReader { space in
                 let width = max(1, space.size.width - MetricPlot.leading - MetricPlot.trailing)
                 let height = max(1, space.size.height - 44)
@@ -89,7 +93,7 @@ struct MetricChart: View {
             }
             .allowsHitTesting(!samples.isEmpty)
         }
-        .padding(.vertical, 14)
+        .padding(.vertical, height < 190 ? 8 : 14)
         .padding(.horizontal, 16)
         .transaction { $0.animation = nil }
         .frame(height: height)

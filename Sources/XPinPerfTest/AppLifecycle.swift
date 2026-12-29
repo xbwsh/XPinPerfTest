@@ -117,7 +117,7 @@ private struct PerformanceRow: View {
     @ObservedObject var monitor: Monitor
     var body: some View {
         let fps = monitor.currentFPS?.value.map { String(format: "%.1f", $0) } ?? "—"
-        let watts = monitor.history.last?.power.value.map { String(format: "%.2f", $0) } ?? "—"
+        let watts = monitor.metricIndex.displayedPower?.value.map { String(format: "%.2f", $0) } ?? "—"
         CaptureMenuRow(monitor.device.name,
                        detail: "\(fps) fps · \(watts) W · \(elapsedTimeText(monitor.recordingDuration))",
                        stop: monitor.stop)

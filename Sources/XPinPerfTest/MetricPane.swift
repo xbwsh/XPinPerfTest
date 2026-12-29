@@ -1,10 +1,20 @@
 import XPinCore
 import SwiftUI
 
+/// Size the three default plots to the shortest viewport so adjacent tracks stay aligned.
+struct CompactChartHeight: PreferenceKey {
+    static let defaultValue: CGFloat = .infinity
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = min(value, nextValue())
+    }
+}
+
 struct MetricPane: View {
     @ObservedObject var monitor: Monitor
     @ObservedObject var interaction: ChartInteraction
     let panelInset: CGFloat
+    var compactHeight: CGFloat?
+    private var compact: Bool { compactHeight != nil }
     @AppStorage("metricColumns") private var metricColumns = 2
 
     @ViewState private var analysis = false
@@ -32,14 +42,56 @@ struct MetricPane: View {
         let window = interaction.selection.map { monitor.history.samples(in: $0) }
         let stats = window.map { monitor.metricIndex.summary($0) }
         VStack(alignment: .leading, spacing: 10) {
-            selectionSummary(window, stats: stats ?? monitor.metricIndex.all)
-                .contextMenu { chartMenu }
-                .padding(.horizontal, panelInset)
-            metricToolbar
-                .padding(.horizontal, panelInset)
-                .padding(.top, 8)
-            metricGrid(stats)
+            if compact {
+                compactSummary(window, stats: stats ?? monitor.metricIndex.all)
+                    .contextMenu { chartMenu }
+                HStack(spacing: 8) {
+                    metricMenu
+                    Button { analysis = true } label: { Label("流畅度", systemImage: "waveform.path") }
+                        .xpinToolButton().controlSize(.small)
+                    Spacer(minLength: 0)
+                    if interaction.viewport != ChartViewport() {
+                        Button { interaction.viewport = ChartViewport() } label: {
+                            Image(systemName: "arrow.left.and.right")
+                        }.buttonStyle(.plain).help("恢复全程视图").accessibilityLabel("恢复全程视图")
+                    }
+                    Label(elapsedTimeText(monitor.recordingDuration), systemImage: "timer")
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .monospacedDigit().foregroundStyle(accent).fixedSize()
+                }
+                let spacing: CGFloat = 9
+                let inset: CGFloat = 1
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: spacing) {
+                        ForEach(cards, id: \.self) { item in
+                            card(item, height: compactHeight ?? 194, stats: stats)
+                        }
+                    }
+                    .modifier(EditFeedback(revision: monitor.editRevision))
+                    .allowsHitTesting(!monitor.editing)
+                    .contextMenu { chartMenu }
+                    .padding(inset)
+                }
+                .background {
+                    GeometryReader { viewport in
+                        let usable = viewport.size.height - 2 * inset - 2 * spacing
+                        Color.clear.preference(key: CompactChartHeight.self, value: max(164, floor(usable / 3)))
+                    }
+                }
                 .environmentObject(interaction.cursor)
+            } else {
+                selectionSummary(window, stats: stats ?? monitor.metricIndex.all)
+                    .contextMenu { chartMenu }
+                    .padding(.horizontal, panelInset)
+                metricToolbar
+                    .padding(.horizontal, panelInset)
+                    .padding(.top, 8)
+                metricGrid(stats)
+                    .environmentObject(interaction.cursor)
+            }
+        }
+        .sheet(isPresented: $analysis) {
+            FrameAnalysisPane(monitor: monitor, range: interaction.selection)
         }
         .task(id: lowKey) {
             guard let window, let key = lowKey else { lowResult = nil; return }
@@ -106,6 +158,16 @@ struct MetricPane: View {
             Section("由逐帧数据计算") {
                 ForEach(OptionalMetric.allCases.filter { $0 != .cpu && $0 != .temperature }, id: \.self) { metric in option(metric) }
             }
+            if !monitor.isArchived && OnePlusGraphics.supports(monitor.device) {
+                Section("图形增强") {
+                    Toggle("插帧时实测原生帧率", isOn: $monitor.measureNativeFPS)
+                        .help("每隔约 6 秒追踪 0.76 秒，会增加少量负载。关闭后仍自动识别插帧方式。")
+                }
+            }
+            if compact {
+                Toggle("双电芯 ×2", isOn: $monitor.dualCell).disabled(monitor.exporting)
+                if monitor.canUndoDeletion { undoDeletion }
+            }
             Button("恢复默认三项") { monitor.optionalMetrics.removeAll() }
                 .disabled(monitor.optionalMetrics.isEmpty)
         } label: {
@@ -136,9 +198,6 @@ struct MetricPane: View {
                 metricActions
                 layoutControls
             }
-        }
-        .sheet(isPresented: $analysis) {
-            FrameAnalysisPane(monitor: monitor, range: interaction.selection)
         }
     }
 
@@ -271,7 +330,7 @@ struct MetricPane: View {
         }
         let stats = interaction.selection.map { MetricSummary(monitor.history.samples(in: $0), metric: key) }
         let peak = monitor.history.lazy.compactMap { $0[keyPath: key].value }.max() ?? 60
-        return MetricChart(height: height, title: metric.rawValue,
+        return MetricChart(height: height, compact: compact, title: metric.rawValue,
                     symbol: metric == .temperature ? "thermometer.medium" : "waveform.path",
                     unit: unit, color: metric == .temperature ? .pink : .orange,
                     samples: monitor.history, metric: key, reading: monitor.history.last?[keyPath: key],
@@ -280,32 +339,79 @@ struct MetricPane: View {
     }
 
     private func fpsChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, title: "帧率", symbol: "waveform.path.ecg", unit: "fps", color: accent,
+        MetricChart(height: height, compact: compact, title: "帧率", symbol: "waveform.path.ecg", unit: "fps", color: accent,
                     samples: monitor.history, metric: \.fps, reading: monitor.currentFPS,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.frameAxis, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport)
     }
 
     private func lowFPSChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, title: "1% Low", symbol: "arrow.down.to.line", unit: "fps", color: lowColor,
+        MetricChart(height: height, compact: compact, title: "1% Low", symbol: "arrow.down.to.line", unit: "fps", color: lowColor,
                     samples: monitor.history, metric: \.lowFPS, reading: monitor.history.last?.lowFPS,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.frameAxis, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport, selectedLow: selectedLow)
     }
 
     private func powerChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, title: "整机功耗", symbol: "bolt.fill", unit: "W", color: powerColor,
-                    samples: monitor.history, metric: \.power, reading: monitor.history.last?.power,
+        MetricChart(height: height, compact: compact, title: "整机功耗", symbol: "bolt.fill", unit: "W", color: powerColor,
+                    samples: monitor.history, metric: \.power, reading: monitor.metricIndex.displayedPower,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.powerAxis, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport,
                     powerCadence: monitor.metricIndex.powerCadence)
     }
 
     private func cpuChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, title: "CPU", symbol: "cpu", unit: "%", color: cpuColor,
+        MetricChart(height: height, compact: compact, title: "CPU", symbol: "cpu", unit: "%", color: cpuColor,
                     samples: monitor.history, metric: \.cpu, reading: monitor.history.last?.cpu,
                     revision: monitor.sampleRevision, axis: .cpu, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport)
+    }
+
+    private func compactSummary(_ window: ArraySlice<Sample>?, stats: MetricSummaries) -> some View {
+        func value(_ number: Double?, digits: Int = 1) -> String {
+            number.map { String(format: "%.*f", digits, $0) } ?? "—"
+        }
+        let low = window == nil ? monitor.summaryLowFPS?.value : selectedLow
+        return VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Text(window == nil ? "全程统计" : "选区统计").font(.body.weight(.semibold))
+                if monitor.dualCell { Text("双电芯 ×2").foregroundStyle(powerColor) }
+                Spacer(minLength: 0)
+                if let window {
+                    Text("\(window.count) 条采样").foregroundStyle(muted)
+                    Button { monitor.selectedRange = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).help("清除选区").accessibilityLabel("清除选区")
+                } else if stats.fps.minimum != nil, stats.fps.maximum != nil {
+                    Text("帧率 \(value(stats.fps.minimum)) – \(value(stats.fps.maximum))")
+                        .monospacedDigit().foregroundStyle(muted)
+                }
+            }
+            .font(.callout).lineLimit(1)
+            HStack(spacing: 0) {
+                compactStat("平均帧率", value(stats.fps.average), "fps", accent)
+                Divider().frame(height: 30)
+                compactStat("1% Low", value(low), "fps", lowColor)
+                Divider().frame(height: 30)
+                compactStat("平均功耗", value(stats.power.average, digits: 2), "W", powerColor)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(panel, in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke(hairline))
+    }
+
+    private func compactStat(_ label: String, _ value: String, _ unit: String, _ tint: Color) -> some View {
+        VStack(spacing: 4) {
+            Text(label).font(.callout).foregroundStyle(muted)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value).font(.system(size: 19, weight: .semibold, design: .rounded))
+                    .monospacedDigit().foregroundStyle(tint)
+                Text(unit).font(.caption).foregroundStyle(muted)
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(0.8)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 
     private func selectionSummary(_ window: ArraySlice<Sample>?, stats: MetricSummaries) -> some View {

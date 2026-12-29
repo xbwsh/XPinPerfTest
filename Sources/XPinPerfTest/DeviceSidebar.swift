@@ -11,11 +11,15 @@ extension MonitorButtonStyle {
 struct DeviceSidebar: View {
     @ObservedObject var center: DeviceCenter
     let search: () -> Void
+    let analysis: AnalysisWorkspace
+    @Binding var showAnalysis: Bool
     @ViewState private var showHistory = false
 
     var body: some View {
         let devices = center.sidebarMonitors
-        let visible = devices.map(\.device) + center.sidebarPending
+        let pending = center.sidebarPending
+        let visible = devices.map(\.device) + pending
+        let peers = center.sidebarPeers
         let checking = devices.filter { $0.connection == .checking || center.checkingLinks.contains($0.device) || center.missingLinks.contains($0.device) }.count
         let selection = center.selection
         let live = center.monitoring
@@ -30,19 +34,22 @@ struct DeviceSidebar: View {
         let saved = records.map { monitor in
             SidebarRecord(monitor, id: monitor.id, date: monitor.recordedAt,
                           devices: [center.displayName(for: monitor.device)], status: monitor.sidebarStatus,
-                          keywords: [monitor.sidebarTitle(labels), monitor.recordedBundleID])
+                          keywords: [monitor.sidebarTitle(labels), monitor.recordedBundleID, monitor.device.name])
         }
-        DeviceSections(connected: devices.count - checking, checking: checking, pending: center.sidebarPending.count,
-                       peers: center.sidebarPeers, live: live.count, saved: saved,
+        DeviceSections(connected: devices.count - checking, checking: checking, pending: pending.count,
+                       peers: peers, live: live.count, saved: saved,
                        selection: selection, message: center.deviceMessage,
-                       showHistory: $showHistory) {
+                       showHistory: $showHistory, showAnalysis: $showAnalysis,
+                       analysis: AnalysisSidebar(analysis, records: records.map {
+                           $0.analysisRecord(displayName: center.displayName(for: $0.device))
+                       })) {
             rows(devices, among: visible)
-            ForEach(center.sidebarPending, id: \.self) { device in
+            ForEach(pending, id: \.self) { device in
                 PerformancePendingCard(center: center, device: device, visible: visible)
                     .disabled(center.refreshing || center.wirelessBusy).sidebarTransition()
             }
         } peer: { peer in
-            WirelessHistoryRow(center: center, peer: peer)
+            WirelessHistoryRow(center: center, peer: peer, peers: peers)
         } browser: {
             HistoryBrowser(center: center)
         } monitoring: {
@@ -114,7 +121,9 @@ private struct PerformancePendingCard: View {
             }
             if let id = ConnectionHistory.sidebarIdentity(device),
                let peer = center.remembered.first(where: { $0.id == id }) ?? WirelessPeer.verified(device) {
-                ForgetDeviceButton(peer, blocked: center.wirelessBusy || center.refreshing) { center.forget(peer) }
+                ForgetDeviceButton(peer, title: device.cardName(among: visible), blocked: center.wirelessBusy || center.refreshing) {
+                    center.forget(peer)
+                }
             }
         }
         .alert("开启 5555 端口并重启手机调试服务？", isPresented: Binding(
@@ -146,8 +155,10 @@ extension Monitor {
     }
 
     fileprivate var sidebarIcon: some View {
-        ApplicationIcon(app: packages.first { $0.id == recordedBundleID }
-                        ?? InstalledApp(id: recordedBundleID, name: recordedApp), size: 21)
+        let app = (activeApp?.id == recordedBundleID ? activeApp : nil)
+                        ?? packages.first { $0.id == recordedBundleID }
+                        ?? InstalledApp(id: recordedBundleID, name: recordedApp)
+        return ApplicationIcon(app: displayApp(app), size: 21)
     }
 }
 
@@ -160,7 +171,8 @@ private struct SavedPerformanceRow: View {
     @ViewState private var deletion: UUID?
 
     var body: some View {
-        SidebarRecordRow(title: title, subtitle: name,
+        let detail = monitor.thermal.record.map { name + " · 热像 \($0.regionNames.count) 框" } ?? name
+        SidebarRecordRow(title: title, subtitle: detail,
                          duration: elapsedTimeText(monitor.recordingDuration), date: monitor.recordedAt,
                          status: monitor.sidebarStatus, selected: selected,
                          select: { center.select(monitor) }) {
@@ -210,9 +222,10 @@ private struct HistoryBrowser: View {
     @ViewState private var visible = Set<String>()
 
     var body: some View {
+        let peers = center.sidebarPeers
         VStack(alignment: .leading, spacing: 12) {
-            DeviceHistorySearch(peers: center.sidebarPeers) { peer in
-                WirelessHistoryRow(center: center, peer: peer)
+            DeviceHistorySearch(peers: peers) { peer in
+                WirelessHistoryRow(center: center, peer: peer, peers: peers)
                     .onAppear { visible.insert(peer.id) }
                     .onDisappear { visible.remove(peer.id) }
             }
@@ -231,9 +244,11 @@ private struct HistoryBrowser: View {
 private struct WirelessHistoryRow: View {
     @ObservedObject var center: DeviceCenter
     let peer: WirelessPeer
+    let peers: [WirelessPeer]
     var body: some View {
         let status = center.availabilityFor(peer)
-        HistoryCard(peer, status: status, usbStatus: center.localLinks.usbLabel(peer), blocked: center.wirelessBusy || center.refreshing,
+        HistoryCard(peer, among: peers, status: status, usbStatus: center.localLinks.usbLabel(peer),
+                    blocked: center.wirelessBusy || center.refreshing,
                     perform: { action in Task { await center.historyAction(peer, action: action) } }, forget: { center.forget(peer) })
     }
 }
@@ -267,6 +282,7 @@ struct ConnectionGuide: View {
                         .frame(width: 102)
                 }.buttonStyle(MonitorButtonStyle(tint: accent))
                 ManualConnectionButton(center: center, edge: .bottom).frame(width: 126)
+                ThermalLayoutButton()
             }
             .disabled(center.refreshing || center.wirelessBusy)
             .padding(.top, 24)

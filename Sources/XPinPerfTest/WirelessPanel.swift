@@ -79,7 +79,7 @@ struct WirelessPanel: View {
         // Match the Android pairing page, including while waiting or retrying.
         .frame(width: 412, height: 296, alignment: .topLeading)
         .xpinPanelSurface()
-        .alert("重启 XPinPerfTest 的无线 ADB 服务？", isPresented: Binding(
+        .alert("重启 XPin PerfTest 的无线 ADB 服务？", isPresented: Binding(
             get: { restartConfirmation != nil }, set: { if !$0 { restartConfirmation = nil } }
         ), presenting: restartConfirmation) { retry in
             Button("取消", role: .cancel) {}
@@ -88,7 +88,7 @@ struct WirelessPanel: View {
                 Task { await center.restartADBAndReconnect(retry) }
             }
         } message: { retry in
-            Text("XPinPerfTest 会断开自己建立的无线连接并重连 \(retry.address)，其他无线设备可能需要手动重连。USB 和共享 ADB 连接会保留。")
+            Text("XPin PerfTest 会断开自己建立的无线连接并重连 \(retry.address)，其他无线设备可能需要手动重连。USB 和共享 ADB 连接会保留。")
         }
     }
 

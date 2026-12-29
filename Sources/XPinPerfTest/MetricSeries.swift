@@ -12,11 +12,16 @@ struct ChartPoint: Identifiable, Sendable {
 }
 
 extension Sample {
-    var waitingForPowerRefresh: Bool {
-        guard let stamp = powerUpdatedAt, stamp > 0, power.value == nil, power.batteryFlowWatts == nil,
+    fileprivate var repeatsDischarge: Bool {
+        guard power.value == nil, power.batteryFlowWatts == nil,
               wirelessGap != true, delivery?.disconnected != true, delivery?.frameOnly != true,
               (delivery?.missing ?? 0) == 0 else { return false }
-        return power.unchangedDischarge ?? power.detail.hasPrefix("电池未刷新")
+        return power.unchangedDischarge ?? ((powerUpdatedAt ?? 0) > 0 && power.detail.hasPrefix("电池未刷新"))
+    }
+
+    // Only a device timestamp can establish continuity for the chart.
+    var waitingForPowerRefresh: Bool {
+        (powerUpdatedAt ?? 0) > 0 && repeatsDischarge
     }
 }
 
@@ -24,7 +29,7 @@ extension Array where Element == Sample {
     /// A dashed line is a visual link between measured endpoints only. Every
     /// intervening tick must explicitly confirm the same discharge snapshot.
     /// Do not assume a fixed iPhone refresh period or connect arbitrary gaps.
-    private func continuousDischarge(from first: Int, through last: Int) -> Bool {
+    func continuousDischarge(from first: Int, through last: Int) -> Bool {
         let start = self[first], end = self[last]
         guard let t = start.powerUpdatedAt, t > 0, let next = end.powerUpdatedAt, next > t,
               start.power.batteryFlowWatts == nil, end.power.batteryFlowWatts == nil,
@@ -190,11 +195,22 @@ struct MetricIndex: Sendable {
     private var blocks: [MetricSummaries] = []
     private(set) var all = MetricSummaries()
     private(set) var powerCadence = PowerCadence()
+    private(set) var displayedPower: Reading?
+    private var displayedPowerStamp: UInt64?
 
     var frameAxis: MetricAxis { .frames(peak: max(all.fps.maximum ?? 0, all.lowFPS.maximum ?? 0)) }
     var powerAxis: MetricAxis { .power(peak: all.power.maximum ?? 0) }
 
     mutating func append(_ sample: Sample) {
+        // Hold only the displayed watts while iOS repeats the same discharge
+        // snapshot. Keep the current wait message and the original sample gap.
+        var power = sample.power
+        if sample.repeatsDischarge, !sample.followsCut, sample.powerUpdatedAt == displayedPowerStamp {
+            power.value = displayedPower?.value
+        }
+        displayedPower = power
+        displayedPowerStamp = sample.powerUpdatedAt
+
         if all.fps.total.isMultiple(of: Self.blockSize) { blocks.append(MetricSummaries()) }
         blocks[blocks.count - 1].append(sample)
         powerCadence.add(sample)

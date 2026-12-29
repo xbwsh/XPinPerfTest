@@ -1,11 +1,13 @@
 use crate::{Provider, bonjour};
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use idevice::{
     IdeviceService,
     heartbeat::HeartbeatClient,
     installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
     provider::TcpProvider,
+    springboardservices::SpringBoardServicesClient,
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice},
 };
 use serde_json::{Value, json};
@@ -27,6 +29,7 @@ pub struct Phone {
     pub provider: Provider,
     pub version: String,
     pub lockdown: LockdownClient,
+    legacy: bool,
     heartbeat: Option<JoinHandle<()>>,
 }
 
@@ -42,7 +45,7 @@ impl Phone {
     async fn trust(provider: Provider, serial: &str) -> Result<Self> {
         let mut lockdown = LockdownClient::connect(&*provider).await?;
         let pair = provider.get_pairing_file().await.context(TRUST)?;
-        lockdown.start_session(&pair).await.context(TRUST)?;
+        let legacy = lockdown.start_session(&pair).await.context(TRUST)?;
         let id = lockdown.get_value(Some("UniqueDeviceID"), None).await?;
         ensure!(
             id.as_string() == Some(serial),
@@ -57,6 +60,7 @@ impl Phone {
             provider,
             version,
             lockdown,
+            legacy,
             heartbeat: None,
         })
     }
@@ -81,10 +85,22 @@ impl Phone {
         ))
     }
 
+    // Start short-lived services on the already authenticated session. Using
+    // S::connect here opens a separate lockdown session for every small request.
+    async fn service<S: IdeviceService>(&mut self) -> Result<S> {
+        let (port, ssl) = self.lockdown.start_service(S::service_name()).await?;
+        let mut connection = self.provider.connect(port).await?;
+        if ssl {
+            let pair = self.provider.get_pairing_file().await?;
+            connection.start_session(&pair, self.legacy).await?;
+        }
+        Ok(S::from_stream(connection).await?)
+    }
+
     // usbmuxd handles its own heartbeats. Start just one for a direct LAN
     // session, never for background discovery or for each auxiliary service.
     async fn keep_alive(&mut self) -> Result<()> {
-        let mut client = HeartbeatClient::connect(&*self.provider).await?;
+        let mut client = self.service::<HeartbeatClient>().await?;
         self.heartbeat = Some(tokio::spawn(async move {
             let mut interval = 15;
             while let Ok(next) = client.get_marco(interval).await {
@@ -213,6 +229,7 @@ pub async fn open(target: &str) -> Result<Phone> {
 #[derive(Default)]
 struct Options {
     listing: bool,
+    models: bool,
     inspect: BTreeSet<String>,
     only: Option<String>,
     known: BTreeSet<String>,
@@ -233,6 +250,8 @@ impl Options {
         while let Some(arg) = it.next() {
             if arg == "--list-only" {
                 opts.listing = true;
+            } else if arg == "--models" {
+                opts.models = true;
             } else if arg == "--inspect" {
                 let id = it.next().context("缺少设备标识")?;
                 opts.inspect.insert(id.to_owned());
@@ -357,9 +376,15 @@ pub async fn devices(args: &[&str]) -> Result<Value> {
                 continue;
             }
             if opts.listing && !opts.inspect.contains(&id) {
-                let transport = if id.starts_with("wifi:") { "Wi-Fi" } else { "USB" };
-                scan.found.insert(id.clone(), json!({"id":id, "state":"device",
-                    "model":"iPhone", "platform":"iPhone", "transport":transport}));
+                if opts.models {
+                    jobs.spawn(async move {
+                        let model = crate::listed::model(&d, LABEL).await;
+                        let row = crate::listed::row(&id, model);
+                        (id, Ok(Some(row)))
+                    });
+                } else {
+                    scan.found.insert(id.clone(), crate::listed::row(&id, None));
+                }
                 continue;
             }
             if !opts.listing {
@@ -408,19 +433,101 @@ pub async fn devices(args: &[&str]) -> Result<Value> {
     Ok(scan.finish())
 }
 
-pub async fn apps(target: &str) -> Result<Value> {
-    let phone = open(target).await?;
-    let mut service = InstallationProxyClient::connect(&*phone.provider).await?;
-    // Match the unrestricted lookup used when starting a recording. Some
-    // older services only support a narrower application type.
-    let entries = match service.get_apps(Some("Any"), None).await {
+// The library's get_apps requests every Info.plist in full. Ask for only the
+// fields consumed by app_list, including the visibility checks for system apps.
+fn picker_request(bundle: Option<&str>) -> Value {
+    let mut options = json!({
+        "ApplicationType": "Any",
+        "ReturnAttributes": [
+            "CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName",
+            "CFBundleShortVersionString", "CFBundleVersion", "CFBundlePackageType",
+            "IsPlaceholder", "IsLaunchProhibited", "SBAppIsHidden", "SBAppTags"
+        ]
+    });
+    if let Some(id) = bundle {
+        options["BundleIDs"] = json!([id]);
+    }
+    json!({"Command":"Lookup","ClientOptions":options})
+}
+
+async fn picker_entries(
+    service: &mut InstallationProxyClient,
+    bundle: Option<&str>,
+) -> Result<std::collections::HashMap<String, plist::Value>> {
+    let mut data = vec![0; 4];
+    plist::to_writer_xml(&mut data, &picker_request(bundle))?;
+    let length = u32::try_from(data.len() - 4)?;
+    data[..4].copy_from_slice(&length.to_be_bytes());
+    let channel = &mut service.idevice;
+    channel.send_raw(&data).await?;
+    let header = channel.read_raw(4).await?;
+    let length = u32::from_be_bytes(header.try_into().ok().context("Lookup length")?);
+    ensure!((1..=16 * 1024 * 1024).contains(&length), "invalid Lookup size");
+    let mut result: plist::Dictionary = plist::from_bytes(&channel.read_raw(length as usize).await?)?;
+    ensure!(!result.contains_key("Error"), "Lookup not supported");
+    let entries = result.remove("LookupResult").and_then(plist::Value::into_dictionary)
+        .context("missing LookupResult")?;
+    ensure!(bundle.is_some() || !entries.is_empty(), "empty LookupResult");
+    Ok(entries.into_iter().collect())
+}
+
+pub async fn apps(target: &str, bundle: Option<&str>) -> Result<Value> {
+    if let Some(id) = bundle {
+        ensure!(!id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control), "无效的应用标识");
+    }
+    // A stalled socket can strand a complete list behind a single read.
+    // Retry once with a new, independently verified session on the same
+    // transport. The command's outer deadline covers both attempts.
+    if target.starts_with("wifi:") {
+        match timeout(Duration::from_secs(6), read_apps(target, bundle)).await {
+            Ok(Err(error)) if socket_failed(&error) => (),
+            Ok(result) => return result,
+            Err(_) => (),
+        }
+    }
+    read_apps(target, bundle).await
+}
+
+fn socket_failed(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<idevice::IdeviceError>(), Some(idevice::IdeviceError::Socket(_)))
+}
+
+async fn read_apps(target: &str, bundle: Option<&str>) -> Result<Value> {
+    let mut phone = open(target).await?;
+    let mut service = phone.service::<InstallationProxyClient>().await?;
+    let mut entries = match picker_entries(&mut service, bundle).await {
         Ok(entries) => entries,
+        Err(error) if socket_failed(&error) => return Err(error),
         Err(_) => {
+            // Preserve support for services without attribute projection.
             let mut legacy = InstallationProxyClient::connect(&*phone.provider).await?;
-            legacy.get_apps(Some("User"), None).await?
+            let ids = bundle.map(|id| vec![id.to_owned()]);
+            match legacy.get_apps(Some("Any"), ids.clone()).await {
+                Ok(entries) => entries,
+                Err(_) => {
+                    let mut user = InstallationProxyClient::connect(&*phone.provider).await?;
+                    user.get_apps(Some("User"), ids).await?
+                }
+            }
         }
     };
-    Ok(app_list(entries))
+    let Some(id) = bundle else { return Ok(app_list(entries)) };
+    entries.retain(|key, _| key == id);
+    let mut result = app_list(entries);
+    // Never fetch a whole phone's icons. A missing icon is optional and
+    // should not delay selection or discard the localized name and version.
+    if let Some(app) = result.get_mut(0) {
+        let read_icon = async {
+            let mut board = phone.service::<SpringBoardServicesClient>().await?;
+            Ok::<_, anyhow::Error>(board.get_icon_pngdata(id.to_owned()).await?)
+        };
+        if let Ok(Ok(png)) = timeout(Duration::from_millis(1500), read_icon).await
+            && png.len() <= 512 * 1024 && png.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            app["icon"] = STANDARD.encode(png).into();
+        }
+    }
+    Ok(result)
 }
 
 fn app_list(entries: std::collections::HashMap<String, plist::Value>) -> Value {
@@ -462,6 +569,26 @@ fn app_list(entries: std::collections::HashMap<String, plist::Value>) -> Value {
 mod tests {
     use super::*;
     #[test]
+    fn picker_retries_socket_errors_only() {
+        let lost: idevice::IdeviceError = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
+        assert!(socket_failed(&anyhow::Error::new(lost)));
+        assert!(!socket_failed(&anyhow::anyhow!(TRUST)));
+        assert!(!socket_failed(&anyhow::anyhow!("device identity mismatch")));
+    }
+
+    #[test]
+    fn picker_limits_metadata_and_only_targets_the_selected_app() {
+        let all = picker_request(None);
+        assert!(all["ClientOptions"].get("BundleIDs").is_none());
+        let fields = all["ClientOptions"]["ReturnAttributes"].as_array().unwrap();
+        for field in ["CFBundleName", "CFBundleShortVersionString", "IsPlaceholder", "SBAppTags", "SBAppIsHidden"] {
+            assert!(fields.iter().any(|s| s == field));
+        }
+        let one = picker_request(Some("com.example.a-b"));
+        assert_eq!(one["ClientOptions"]["BundleIDs"], json!(["com.example.a-b"]));
+        assert_eq!(one["ClientOptions"]["ReturnAttributes"], all["ClientOptions"]["ReturnAttributes"]);
+    }
+    #[test]
     fn app_picker_keeps_real_system_and_user_apps() {
         let entries = [
             ("com.apple.Preferences", json!({"ApplicationType":"System","CFBundleName":"Settings","CFBundlePackageType":"APPL"})),
@@ -494,7 +621,9 @@ mod tests {
     #[test]
     fn listing_only_probes_explicit_wireless_targets() {
         let list = Options::parse(&["--list-only"]).unwrap();
-        assert!(list.listing && list.inspect.is_empty() && list.known.is_empty());
+        assert!(list.listing && !list.models && list.inspect.is_empty() && list.known.is_empty());
+        let search = Options::parse(&["--list-only", "--models"]).unwrap();
+        assert!(search.listing && search.models && search.inspect.is_empty() && search.known.is_empty());
         let selected = Options::parse(&["--list-only", "--inspect", "A", "--inspect", "wifi:B"]).unwrap();
         assert_eq!(selected.known, BTreeSet::from(["B".to_string()]));
         assert!(!selected.inspect.contains("wifi:A"));
@@ -559,18 +688,16 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
         assert!(!known.is_empty());
-        let mut jobs = lan_jobs(known).await.unwrap();
-        while let Some(result) = jobs.join_next().await {
-            if let Ok(Ok(Some((id, mut phone)))) = result {
-                let device = phone
-                    .describe(&format!("wifi:{id}"))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(device["transport"], "Wi-Fi");
-                return;
-            }
-        }
-        panic!("No trusted iPhone found through Bonjour");
+        // Exercise the production deadlines, including a stalled description
+        // after successful identity verification on a weak wireless link.
+        let mut scan = Scan::default();
+        timeout(Duration::from_millis(4100), scan.discover_wifi(known.clone()))
+            .await.expect("Bonjour discovery timed out").unwrap();
+        assert!(known.iter().any(|serial| {
+            let key = format!("wifi:{serial}");
+            scan.found.get(&key).is_some_and(|device| {
+                device["id"] == key && device["transport"] == "Wi-Fi" && device["state"] == "device"
+            })
+        }), "No trusted iPhone found through Bonjour");
     }
 }

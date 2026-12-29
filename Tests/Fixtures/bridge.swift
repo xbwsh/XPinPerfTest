@@ -29,11 +29,29 @@ case "devices":
     if args.contains("--only") { items = items.filter { $0["id"] == args.last } }
     try emit(["devices": items.filter { !excluded.contains($0["id"]!) }, "usbComplete": true, "wifiComplete": wifi])
 case "apps":
-    try emit([["id": "com.example.my-game", "name": "A&B 游戏"],
-              ["id": "com.apple.Preferences", "name": "Settings"],
-              ["id": "com.apple.mobileslideshow", "name": "Photos", "version": "1.0"]])
+    let all = [["id": "com.example.my-game", "name": "A&B 游戏"],
+               ["id": "com.apple.Preferences", "name": "Settings"],
+               ["id": "com.apple.mobileslideshow", "name": "Photos", "version": "1.0"]]
+    if args.count == 3 {
+        Thread.sleep(forTimeInterval: 0.09)
+        let one = all.filter { $0["id"] == args[2] }
+        try emit(one.map { $0.merging(["icon": Data(args[2].utf8).base64EncodedString()]) { _, b in b } })
+    } else {
+        try emit(all)
+    }
 case "sample":
     precondition(args.contains("--frame-batches"))
+    if args.contains("com.example.output") {
+        precondition(!args.contains("--game-output"))
+        try emit(["elapsed": 0, "gameFPS": 120, "gameSegment": 1,
+                  "pid": 52, "applicationExecutable": "Game"])
+        while let line = readLine() {
+            guard line.hasPrefix("reset "), let number = Int(line.dropFirst(6)) else { continue }
+            try emit(["resetID": number])
+            try emit(["elapsed": 0, "gameSegment": 2, "pid": 53, "gameFPS": 60])
+        }
+        exit(0)
+    }
     if args.contains("com.example.recovery") {
         try emit(["recovering": true, "status": "恢复通道"])
         let resume = root.appendingPathComponent("resume-ios")

@@ -16,6 +16,8 @@ struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
     // Transport IDs are only unique within a particular ADB server.
     var adbSessionID: UUID? = nil
     var hdcOwned: Bool? = nil
+    var manufacturer: String? = nil
+    var displayICVersion: String? = nil
 
     var isWireless: Bool { transport == "Wi-Fi" }
     var disconnectsLocally: Bool {
@@ -71,17 +73,6 @@ struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
         return "iOS " + model[split.upperBound...]
     }
 
-    func withSavedName(in history: [WirelessPeer]) -> Self {
-        guard let saved = ConnectionHistory.savedName(self, in: history) else { return self }
-        var copy = self
-        if platform == .iPhone {
-            if appleName?.isEmpty != false { copy.appleName = saved }
-        } else if model == nil || model == modelCode || name == platform.rawValue {
-            copy.model = saved
-        }
-        return copy
-    }
-
     var name: String {
         if platform == .iPhone, let appleName, !appleName.isEmpty { return appleName }
         let base = displayModel
@@ -131,7 +122,7 @@ struct ADB: Sendable, AndroidLink {
     init(executable: URL, checkSharedServer: Bool = false) {
         sharedCheck = checkSharedServer ? SharedADBCheck() : nil
         self.executable = executable
-        wireless = WirelessADBServer(executable: executable, application: "XPinPerfTest")
+        wireless = WirelessADBServer(executable: executable, application: "XPin PerfTest")
     }
 
     /// Use a specific transport while recording. Reusing an IP should never
@@ -214,7 +205,7 @@ struct ADB: Sendable, AndroidLink {
             let wireless = Self.isWirelessSerial(serial)
             let product = wireless ? nil : usbNames.product(for: serial)
             return TestDevice(id: serial, state: String(fields[1]), model: product ?? model,
-                              transport: wireless ? "Wi-Fi" : "USB", modelCode: product == nil ? nil : model,
+                              transport: wireless ? "Wi-Fi" : "USB", modelCode: model,
                               transportID: transportID, adbSessionID: sessionID)
         }
     }
@@ -273,6 +264,8 @@ struct ADB: Sendable, AndroidLink {
                     result[index].hardwareSerial = identity.serial
                     if let code = identity.modelCode { result[index].modelCode = code }
                     result[index].osVersion = identity.osVersion
+                    result[index].manufacturer = identity.manufacturer
+                    result[index].displayICVersion = identity.displayICVersion
                 }
             }
         }
@@ -285,12 +278,16 @@ struct ADB: Sendable, AndroidLink {
         var serial: String?
         var modelCode: String?
         var osVersion: String?
+        var manufacturer: String?
+        var displayICVersion: String?
     }
 
     private func lookupIdentity(device: String) async -> DeviceIdentity {
         let command = """
             printf 'XPIN_SERIAL=%s\\n' "$(getprop ro.serialno 2>/dev/null)"
             printf 'XPIN_MODEL=%s\\n' "$(getprop ro.product.model 2>/dev/null)"
+            printf 'XPIN_OEM=%s\\n' "$(getprop ro.product.manufacturer 2>/dev/null)"
+            printf 'XPIN_DPIC=%s\\n' "$(getprop persist.vivo.displayic.ver 2>/dev/null)"
             printf 'XPIN_OS=%s\\n' "$(getprop ro.build.version.release 2>/dev/null)"
             printf 'XPIN_BUILD=%s\\n' "$(getprop ro.build.display.id 2>/dev/null)"
             printf 'XPIN_INCREMENTAL=%s\\n' "$(getprop ro.build.version.incremental 2>/dev/null)"
@@ -316,7 +313,9 @@ struct ADB: Sendable, AndroidLink {
             name: Self.marketingName(from: output),
             serial: Self.hardwareSerial(from: output),
             modelCode: Self.marketingName(from: output, key: "XPIN_MODEL"),
-            osVersion: osVersion
+            osVersion: osVersion,
+            manufacturer: Self.marketingName(from: output, key: "XPIN_OEM"),
+            displayICVersion: Self.marketingName(from: output, key: "XPIN_DPIC")
         )
     }
 
@@ -342,7 +341,7 @@ struct ADB: Sendable, AndroidLink {
     struct Unreachable: LocalizedError {
         let address: String
         var errorDescription: String? {
-            "无法访问 \(address)（No route to host）。请检查手机和 Mac 是否在同一网络，并允许 XPinPerfTest 访问本地网络。"
+            "无法访问 \(address)（No route to host）。请检查手机和 Mac 是否在同一网络，并允许 XPin PerfTest 访问本地网络。"
         }
     }
 
@@ -514,6 +513,19 @@ struct ADB: Sendable, AndroidLink {
 
     func applications(device: String, catalog: URL?) async throws -> ApplicationList {
         let packages = try await packageList(device: device)
+        return try await describeApplications(packages, device: device, catalog: catalog)
+    }
+
+    // A foreground lookup needs one icon. Do not enumerate and render every
+    // installed app before making the selected target usable.
+    func application(_ package: String, device: String, catalog: URL) async throws -> InstalledApp? {
+        guard package.utf8.count <= 255,
+              package.range(of: #"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$"#, options: .regularExpression) != nil else { return nil }
+        let result = try await describeApplications([package], device: device, catalog: catalog)
+        return result.complete ? result.apps.first : nil
+    }
+
+    private func describeApplications(_ packages: [String], device: String, catalog: URL?) async throws -> ApplicationList {
         let fallback = packages.sorted().map { InstalledApp(id: $0, name: $0) }
         guard let catalog, !packages.isEmpty else {
             return ApplicationList(apps: fallback, catalogError: nil)
@@ -598,11 +610,16 @@ struct ADB: Sendable, AndroidLink {
         if let sessionID {
             return try await wireless.run(on: sessionID, arguments, timeout: timeout, input: input)
         }
-        if let sharedCheck, try await !sharedCheck.validate(executable, discovery: discovery) { return "" }
+        guard let environment = try await sharedEnvironment(discovery) else { return "" }
+        return try await Subprocess.run(executable, arguments, timeout: timeout, input: input, environment: environment)
+    }
+
+    private func sharedEnvironment(_ discovery: DebugDiscovery) async throws -> [String: String]? {
+        if let sharedCheck, try await !sharedCheck.validate(executable, discovery: discovery) { return nil }
         // If our client has to launch a server, do not request paired Wi-Fi connections.
         var environment = ProcessInfo.processInfo.environment
         environment["ADB_MDNS_AUTO_CONNECT"] = "0"
-        return try await Subprocess.run(executable, arguments, timeout: timeout, input: input, environment: environment)
+        return environment
     }
 }
 

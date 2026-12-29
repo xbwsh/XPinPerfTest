@@ -4,19 +4,114 @@ import XPinCore
 /// Read only the selected application's RenderService buffers. A screen's
 /// VSYNC rate can be much higher than the number of new frames from the game.
 actor HarmonySampler: PollingSampler {
+    struct Geometry: Equatable, Sendable {
+        let output: GameResolution.Pixels?
+        let display: GameResolution.Pixels
+    }
+
     struct Surface: Equatable, Sendable {
         let name: String
         let node: UInt64
         var nameIsUnique = true
+        var geometry: Geometry?
     }
 
-    private enum Lookup {
+    /// A RenderService dump contains pool defaults, recycled buffers, damage
+    /// rectangles and the visible layer. Only inspect the current node's block.
+    private struct SurfaceDetails {
+        typealias Pixels = GameResolution.Pixels
+        var display: Pixels?
+        var crop: Pixels?
+        var defaultSize: Pixels?
+        var acquired: Pixels?
+        var conflict = false
+
+        mutating func read(_ line: String) {
+            if line.hasPrefix("layerRect = ") {
+                guard display == nil, Self.rectangle("visibleRegions[0]", in: line) != nil else {
+                    conflict = true
+                    return
+                }
+                display = Self.rectangle("layerRect", in: line)
+                crop = Self.rectangle("cropRect", in: line, requireOrigin: true)
+            } else if line.hasPrefix("default-size = ") {
+                defaultSize = Self.size("default-size", in: line)
+            } else if line.hasPrefix("sequence = "), line.contains(", state = 3,") {
+                // BUFFER_STATE_ACQUIRED. Never pick the first/last allocation
+                // in the pool. Two frames may be acquired during a resize.
+                guard let size = Self.size("config", in: line), acquired == nil || acquired == size else {
+                    conflict = true
+                    return
+                }
+                acquired = size
+            }
+        }
+
+        private static func rectangle(_ name: String, in line: String, requireOrigin: Bool = false) -> Pixels? {
+            guard let key = line.range(of: name + " = ["),
+                  let end = line[key.upperBound...].firstIndex(of: "]") else { return nil }
+            let fields = line[key.upperBound..<end].split(separator: ",", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard fields.count == 4, let x = Int(fields[0]), let y = Int(fields[1]),
+                  !requireOrigin || (x == 0 && y == 0) else { return nil }
+            return Pixels(fields[2][...], fields[3][...])
+        }
+
+        private static func size(_ name: String, in line: String) -> Pixels? {
+            guard let key = line.range(of: name + " = ["),
+                  let end = line[key.upperBound...].firstIndex(where: { $0 == "," || $0 == "]" }) else { return nil }
+            let xy = line[key.upperBound..<end].split(separator: "x", omittingEmptySubsequences: false)
+            return xy.count == 2 ? Pixels(xy[0], xy[1]) : nil
+        }
+
+        var geometry: Geometry? {
+            guard let display else { return nil }
+            // Some landscape producers pre-rotate into a portrait buffer.
+            // A matching queue default can tell us the orientation only.
+            let rotated = defaultSize?.width == display.height && defaultSize?.height == display.width
+            let area = rotated ? Pixels(width: display.height, height: display.width) ?? display : display
+            guard !conflict, let crop, let acquired, acquired == crop else {
+                return Geometry(output: nil, display: area)
+            }
+            let swap = (area.width > area.height) != (crop.width > crop.height)
+            let output = swap ? Pixels(width: crop.height, height: crop.width) : crop
+            return Geometry(output: output, display: area)
+        }
+    }
+
+    enum Lookup: Sendable {
         case node, name
 
         func command(for surface: Surface) -> String {
             let argument = self == .node ? "fps -id \(surface.node)" : "fps \(surface.name)"
             return "hidumper -s 10 -a " + ADB.quote(argument)
         }
+    }
+
+    struct StreamTarget: Sendable {
+        let surface: Surface
+        let lookup: Lookup
+        let nodes: Set<UInt64>
+    }
+
+    func streamTarget() async -> StreamTarget? {
+        _ = await readFrames()
+        guard let source else { return nil }
+        return StreamTarget(surface: source.surface, lookup: source.lookup, nodes: previousNodes)
+    }
+
+    private var surfaceQuery: String { "echo XPIN_PID\npidof \(package)\nhidumper -s 10 -a surface\necho" }
+
+    func foregroundPackage() async -> String? {
+        guard !Task.isCancelled, !device.isWireless || device.hardwareSerial != nil else { return nil }
+        let raw = (try? await checkedShell("aa dump -a", timeout: shellTimeout)) ?? ""
+        var pages = HDC.foregroundPages(from: raw)
+        if pages.isEmpty, !Task.isCancelled,
+           let fallback = try? await checkedShell("hidumper -s AbilityManagerService -a \"-a\"", timeout: shellTimeout) {
+            pages = HDC.foregroundPages(from: fallback)
+        }
+        // Split screen can report foreground pages from different apps.
+        return !Task.isCancelled && Set(pages).count == 1 ? pages.first : nil
     }
 
     private let hdc: HDC
@@ -45,10 +140,8 @@ actor HarmonySampler: PollingSampler {
 
     private var shellTimeout: Double { device.isWireless ? HDC.wirelessReadTimeout : 2.5 }
     private var readingCounters = false
-    // The first frame query also resolves the layer and warms up HDC.
-    // Measure this link once before scheduling any extra battery work.
-    private var singlePollTicks = 1
-    private var pollDelay = 0.18
+    // Both transports take one battery observation per one-second tick.
+    static let batteryCommand = "hidumper -s 3302 -a \"-i\""
     private var readingFrames = false
 
     // A slow HDC command may overlap the next tick. Each lane owns at most one
@@ -73,8 +166,7 @@ actor HarmonySampler: PollingSampler {
     private func readCounters(cpu: Bool) async -> (cpu: Reading, power: Reading) {
         // A slow previous request may finish a little past the tick. Let
         // this tick take a fresh reading instead of reusing its predecessor.
-        let waitingForPrior = readingCounters
-        if waitingForPrior {
+        if readingCounters {
             for _ in 0..<10 where readingCounters && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(25))
             }
@@ -87,36 +179,13 @@ actor HarmonySampler: PollingSampler {
         defer { readingCounters = false }
         if !cpu { cpuBaseline = nil }
         do {
-            // One HDC round trip. Space the battery reads within this tick, on
-            // the device, without stalling the independent frame lane. Older
-            // shells without fractional sleep still return the first reading.
-            let pair = !waitingForPrior && singlePollTicks == 0
-            if singlePollTicks > 0 { singlePollTicks -= 1 }
-            let pause = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), pollDelay)
-            let battery = "hidumper -s 3302 -a \"-i\""
             let command = (cpu ? "head -n 1 /proc/stat\n" : "") +
-                "echo XPIN_ZONE=$(date +%z 2>/dev/null)\n" + battery +
-                (pair ? "\nif sleep \(pause) 2>/dev/null; then echo XPIN_BATTERY_NEXT; \(battery); fi" : "")
-            let started = ProcessInfo.processInfo.systemUptime
+                "echo XPIN_ZONE=$(date +%z 2>/dev/null)\n" + Self.batteryCommand
             let output = try await checkedShell(command, timeout: shellTimeout)
-            let elapsed = ProcessInfo.processInfo.systemUptime - started
-            if pair {
-                // Budget for HDC transport and serial validation as well as
-                // hidumper. Leave margin for the next one-second frame tick.
-                pollDelay = min(0.32, max(0.08, pollDelay + 0.5 * (0.74 - elapsed)))
-                if !output.contains("XPIN_BATTERY_NEXT") { singlePollTicks = 30 }
-                else if elapsed > 0.9 { singlePollTicks = 3 }
-            } else if elapsed > 0.7 {
-                singlePollTicks = max(singlePollTicks, 3)
-            }
             let load = cpu ? CPUCounters.reading(output, baseline: &cpuBaseline) : Reading.disabled
             let power = Self.powerBatch(output, units: &batteryUnits)
-            // A second poll only contributes to a discharge average. Avoid
-            // competing with the charging reader for an unused second dump.
-            if power.rawPower?.external == true { singlePollTicks = max(singlePollTicks, 1) }
             return (load, power)
         } catch {
-            singlePollTicks = 5
             cpuBaseline = nil
             let missing = Reading(detail: "设备计数 · " + error.localizedDescription)
             return (cpu ? missing : .disabled, missing)
@@ -132,7 +201,7 @@ actor HarmonySampler: PollingSampler {
         let deadline = ProcessInfo.processInfo.systemUptime + shellTimeout + 0.3
         do {
             guard HDC.validBundle(package) else { throw CommandError.failed("无效的 Harmony 应用包名") }
-            var command = "echo XPIN_PID\npidof \(package)\nhidumper -s 10 -a surface\necho"
+            var command = surfaceQuery
             if let source { command += "\necho XPIN_FRAMES\n" + source.lookup.command(for: source.surface) }
             let output = try await checkedShell(command, timeout: shellTimeout)
             let sections = ("\n" + output).components(separatedBy: "\nXPIN_FRAMES\n")
@@ -150,26 +219,42 @@ actor HarmonySampler: PollingSampler {
 
     static func surfaces(_ output: String) -> [Surface] {
         guard let marker = output.range(of: "\nXPIN_PID\n") else { return [] }
-        let lines = output[marker.upperBound...].split(whereSeparator: \.isNewline)
-        guard let first = lines.first else { return [] }
-        let pids = Set(first.split(whereSeparator: \.isWhitespace).compactMap { UInt64($0) }.filter { $0 > 0 })
+        let payload = output[marker.upperBound...]
+        guard let end = payload.firstIndex(where: \.isNewline) else { return [] }
+        var pids = Set<UInt64>()
+        for token in payload[..<end].split(whereSeparator: \.isWhitespace) {
+            guard let pid = UInt32(token), pid > 0 else { return [] }
+            pids.insert(UInt64(pid))
+        }
         guard !pids.isEmpty else { return [] }
         var names: [String: Set<UInt64>] = [:]
         var surfaces: [Surface] = []
-        for line in lines.dropFirst() {
+        var details: SurfaceDetails?
+        for line in payload[end...].split(whereSeparator: \.isNewline) {
             let text = line.trimmingCharacters(in: .whitespaces)
-            guard text.hasPrefix("surface ["), let split = text.range(of: "] NodeId["),
+            guard text.hasPrefix("surface [") else {
+                details?.read(text)
+                continue
+            }
+            if let details { surfaces[surfaces.count - 1].geometry = details.geometry }
+            details = nil
+            guard let split = text.range(of: "] NodeId["),
                   let end = text[split.upperBound...].firstIndex(of: "]"),
                   let node = UInt64(text[split.upperBound..<end]) else { continue }
             let name = String(text[..<split.lowerBound].dropFirst("surface [".count))
             guard !name.isEmpty, name.utf8.count <= 256,
                   name.rangeOfCharacter(from: .controlCharacters) == nil else { continue }
-            guard names[name, default: []].insert(node).inserted else { continue }
+            guard names[name, default: []].insert(node).inserted else {
+                if let index = surfaces.firstIndex(where: { $0.node == node }) { surfaces[index].geometry = nil }
+                continue
+            }
             // RenderService encodes the process id in the high 32 bits.
             if pids.contains(node >> 32) {
                 surfaces.append(Surface(name: name, node: node))
+                details = SurfaceDetails()
             }
         }
+        if let details { surfaces[surfaces.count - 1].geometry = details.geometry }
         // Duplicates are safe to query by node, never by name. The service
         // may also know about hidden nodes absent from this listing.
         for i in surfaces.indices {
@@ -258,10 +343,9 @@ actor HarmonySampler: PollingSampler {
             // Confirm PID and identity again; do not reuse the cached FPS reply.
             if retry, options.isEmpty, retriesRemaining > 0, !Task.isCancelled {
                 retriesRemaining -= 1
-                let query = "echo XPIN_PID\npidof \(package)\nhidumper -s 10 -a surface\necho"
                 if (try? await Task.sleep(for: .milliseconds(120))) != nil,
                    deadline - ProcessInfo.processInfo.systemUptime > 0.05,
-                   let fresh = try? await checkedShell(query, timeout: min(1, deadline - ProcessInfo.processInfo.systemUptime)),
+                   let fresh = try? await checkedShell(surfaceQuery, timeout: min(1, deadline - ProcessInfo.processInfo.systemUptime)),
                    !Task.isCancelled {
                     return await frames(info: "\n" + fresh, data: nil, retry: false, deadline: deadline)
                 }
@@ -277,6 +361,10 @@ actor HarmonySampler: PollingSampler {
         }
         retriesRemaining = 3
         source = (current, lookup, latest)
+        return Self.frameReading(current, times: times, frameWindow: &frameWindow)
+    }
+
+    static func frameReading(_ current: Surface, times: [Int64], frameWindow: inout FrameWindow) -> FrameReadings {
         let previousSegment = frameWindow.segment
         let intervals = frameWindow.add(times, layer: "\(current.node)/\(current.name)")
         let fps: Reading
@@ -292,10 +380,12 @@ actor HarmonySampler: PollingSampler {
         var info = frameWindow.info
         info.surfaceNode = current.node
         info.uniqueSurfaceName = current.nameIsUnique
-        return FrameReadings(fps: fps, intervals: intervals, segment: frameWindow.segment, info: info)
+        return FrameReadings(fps: fps, intervals: intervals, segment: frameWindow.segment, info: info,
+                             geometry: intervals.isEmpty ? nil : current.geometry)
     }
 
     static func powerBatch(_ output: String, units: inout BatteryUnits) -> Reading {
+        // Keep decoding paired reports from older collectors.
         let chunks = output.components(separatedBy: "XPIN_BATTERY_NEXT")
         let zone = output.split(whereSeparator: \.isNewline).first { $0.hasPrefix("XPIN_ZONE=") }
             .map { String($0.dropFirst("XPIN_ZONE=".count)).trimmingCharacters(in: .whitespaces) }

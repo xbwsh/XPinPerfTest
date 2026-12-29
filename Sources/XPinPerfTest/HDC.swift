@@ -1,7 +1,61 @@
 import XPinCore
 import Foundation
+import ImageIO
 
 typealias HDC = HarmonyClient<TestDevice>
+
+/// Some Harmony versions only list a bundle name and a label. Reuse artwork
+/// already available locally, without importing any other app metadata.
+struct HarmonyAppIcons {
+    private struct Key: Hashable {
+        let bundle: String
+        let label: String
+        var platform: DevicePlatform = .android
+    }
+    private var icons: [Key: Data] = [:]
+
+    mutating func remember(_ apps: [InstalledApp], from platform: DevicePlatform = .android) -> Bool {
+        guard platform == .android || platform == .iPhone else { return false }
+        var changed = false
+        for app in apps {
+            guard let data = app.icon, data.count <= 256 * 1024, !data.isEmpty,
+                  !app.name.isEmpty, app.name != app.id else { continue }
+            let key = Key(bundle: app.id, label: app.name, platform: platform)
+            if icons[key] != data {
+                icons[key] = data
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    func decorate(_ app: InstalledApp) -> InstalledApp {
+        guard app.icon == nil else { return app }
+        var result = app
+        result.icon = icons[Key(bundle: app.id, label: app.name)] ??
+            icons[Key(bundle: app.id, label: app.name, platform: .iPhone)]
+        // Only this verified game has channel-specific bundle IDs. Never
+        // strip a suffix from unrelated packages or match on the label alone.
+        if result.icon == nil, app.id == "com.tencent.tmgp.sgame.hw", app.name == "王者荣耀" {
+            result.icon = icons[Key(bundle: "com.tencent.tmgp.sgame", label: app.name)] ??
+                icons[Key(bundle: "com.tencent.smoba", label: app.name, platform: .iPhone)]
+        }
+        return result
+    }
+
+    static func embeddedPNG(_ value: Any?) -> Data? {
+        guard var text = value as? String, text.utf8.count <= 350_000 else { return nil }
+        let prefix = "data:image/png;base64,"
+        if text.hasPrefix(prefix) { text.removeFirst(prefix.count) }
+        guard text.hasPrefix("iVBORw0KGgo"), let data = Data(base64Encoded: text),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let fields = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = fields[kCGImagePropertyPixelWidth] as? Int, let h = fields[kCGImagePropertyPixelHeight] as? Int,
+              (1...1024).contains(w), (1...1024).contains(h),
+              CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else { return nil }
+        return data
+    }
+}
 
 extension TestDevice: HarmonyDevice {
     init(hdcKey: String, state: String, wireless: Bool) {
@@ -11,7 +65,7 @@ extension TestDevice: HarmonyDevice {
 }
 
 extension HarmonyClient where Row == TestDevice {
-    static var missingToolMessage: String { "未找到可用的 HDC。请重新安装完整的 XPinPerfTest，或用 XPIN_HDC 指定本机工具。" }
+    static var missingToolMessage: String { "未找到可用的 HDC。请重新安装完整的 XPin PerfTest，或用 XPIN_HDC 指定本机工具。" }
 
     static func locate(resources: URL? = Bundle.main.resourceURL,
                        environment env: [String: String] = ProcessInfo.processInfo.environment) -> HDC? {
@@ -24,20 +78,22 @@ extension HarmonyClient where Row == TestDevice {
     }
 
     static func apps(from output: String) -> [InstalledApp] {
-        var names: [String: String] = [:]
+        var apps: [String: InstalledApp] = [:]
         if let list = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [[String: Any]] {
             for item in list {
                 guard let id = item["bundleName"] as? String, validBundle(id) else { continue }
                 let label = (item["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                names[id] = label.isEmpty || label.hasPrefix("$") ? id : label
+                let name = label.isEmpty || label.hasPrefix("$") ? id : label
+                let icon = HarmonyAppIcons.embeddedPNG(item["iconBase64"] ?? item["icon"])
+                apps[id] = InstalledApp(id: id, name: name, icon: icon)
             }
         } else {
             for line in output.split(whereSeparator: \.isNewline) {
                 let id = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if id.contains("."), validBundle(id) { names[id] = id }
+                if id.contains("."), validBundle(id) { apps[id] = InstalledApp(id: id, name: id) }
             }
         }
-        return names.map { InstalledApp(id: $0.key, name: $0.value) }.sorted {
+        return apps.values.sorted {
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
@@ -65,7 +121,8 @@ extension HarmonyClient where Row == TestDevice {
         return app["versionName"] as? String
     }
 
-    static func foregroundPackage(from output: String) -> String? {
+    static func foregroundPages(from output: String) -> [String] {
+        var result: [String] = []
         var bundle: String?
         var page = false
         for row in output.split(whereSeparator: \.isNewline) {
@@ -78,19 +135,11 @@ extension HarmonyClient where Row == TestDevice {
                 bundle = validBundle(id) ? id : nil
             } else if line.hasPrefix("ability type ") {
                 page = line.contains("[PAGE]")
-            } else if line.hasPrefix("state #FOREGROUND"), page, let bundle {
-                return bundle
+            } else if page, let bundle, line.hasPrefix("state "),
+                      line.dropFirst("state ".count).prefix(while: { !$0.isWhitespace }) == "#FOREGROUND" {
+                result.append(bundle)
             }
         }
-        return nil
-    }
-
-    nonisolated func foregroundPackage(device: String) async -> String? {
-        for cmd in ["aa dump -a", "hidumper -s AbilityManagerService -a \"-a\""] {
-            if let output = try? await shell(device, cmd), let package = Self.foregroundPackage(from: output) {
-                return package
-            }
-        }
-        return nil
+        return result
     }
 }

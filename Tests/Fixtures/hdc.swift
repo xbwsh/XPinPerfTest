@@ -92,6 +92,23 @@ if args == ["list", "targets", "-v"] {
     }
     var id = String(repeating: key == wifi && flag("replacement") ? "d" : "a", count: 64)
     if flag("unidentified") || (flag("unidentified-wifi") && key == wifi) { id = "" }
+    let primary = command.hasPrefix("aa dump -a")
+    let fallback = command.hasPrefix("hidumper -s AbilityManagerService")
+    if primary || fallback {
+        let front = flag("focus-other") ? "com.example.empty" : game
+        if flag("focus-slow") { touch("focus-started"); Thread.sleep(forTimeInterval: 0.35) }
+        print("  AbilityRecord ID #1\n    bundle name [com.example.other]\n    ability type [PAGE]\n    state #BACKGROUND")
+        print("  AbilityRecord ID #2\n    bundle name [com.example.helper]\n    ability type [SERVICE]\n    app state #FOREGROUND")
+        print("  AbilityRecord ID #3\n    bundle name [com.example.starting]\n    ability type [PAGE]\n    state #FOREGROUNDING")
+        if !flag("focus-none") && !(primary && flag("focus-legacy")) {
+            print("  AbilityRecord ID #4\n    bundle name [\(front)]\n    ability type [PAGE]\n    state #FOREGROUND  start time [123]")
+            if flag("focus-multiple") {
+                print("  AbilityRecord ID #5\n    bundle name [com.example.split]\n    ability type [PAGE]\n    state #FOREGROUND")
+            }
+        }
+        if command.contains("bm get -u") { print("udid of current device is :\n" + id) }
+        exit(0)
+    }
     if command.contains("param get") && !command.contains("ifconfig wlan0") {
         print("const.product.name=华为 测试机 ")
         print("const.product.model=DEV-01")
@@ -116,16 +133,6 @@ if args == ["list", "targets", "-v"] {
     } else if command == "bm dump -n \(game)" {
         print(game + ":")
         print(#"{"applicationInfo":{"bundleName":"com.example.game.hw","versionName":"1.2.3"}}"#)
-    } else if command == "aa dump -a" {
-        print(
-            "  AbilityRecord ID #1\n    bundle name [com.example.other]\n    ability type [PAGE]\n    state #BACKGROUND"
-        )
-        print(
-            "  AbilityRecord ID #2\n    bundle name [com.example.helper]\n    ability type [SERVICE]\n    app state #FOREGROUND"
-        )
-        print(
-            "  AbilityRecord ID #3\n    bundle name [\(game)]\n    ability type [PAGE]\n    state #FOREGROUND  start time [123]"
-        )
     } else if command.contains("3302") {
         if flag("delayed-wireless") { Thread.sleep(forTimeInterval: 2.72) }
         if flag("slow-battery") { touch("battery-busy"); Thread.sleep(forTimeInterval: 1.4) }
@@ -140,6 +147,11 @@ if args == ["list", "targets", "-v"] {
     {
         var tick = Int((try? String(contentsOfFile: "tick", encoding: .utf8)) ?? "") ?? 0
         if command.contains("XPIN_PID") {
+            if command.contains("pidof com.example.empty") {
+                print("XPIN_PID\n")
+                if command.contains("bm get -u") { print("udid of current device is :\n" + id) }
+                exit(0)
+            }
             if !command.contains("pidof \(game)") { fail() }
             if flag("slow-frames") { touch("frames-busy"); Thread.sleep(forTimeInterval: 1.4) }
             if flag("fail-frames") { fail() }
@@ -150,6 +162,14 @@ if args == ["list", "targets", "-v"] {
             print(" surface [OtherWindow] NodeId[4294967297] LayerId[4294967297]:")
             if !flag("background") && !transient {
                 print(" surface [UnityPlayerSurface] NodeId[\(node)] LayerId[\(node)]:")
+                print("""
+                 layerRect = [0, 0, 1320, 2848], cropRect = [0, 0, 786, 1692],visibleRegions[0] = [0, 0, 1320, 2848],
+                   BufferQueue:
+                    default-size = [2848x1320], FIFO = 5, name = UnityPlayerSurface
+                    bufferQueueCache:
+                      sequence = 8, bufferId = 45, state = 0, timestamp = 0, config = [1320x2848, 8, 12, 0]
+                      sequence = 7, bufferId = 44, state = 3, timestamp = 0, config = [786x1692, 8, 12, 0]
+                """)
                 if flag("other-unity") {
                     print(" surface [UnityPlayerSurface] NodeId[8589934593] LayerId[8589934593]:")
                 }

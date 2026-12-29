@@ -39,6 +39,99 @@ fn series(frames: &mut Frames, pid: u64, start: f64, hz: u32, arrival: f64) {
     }
 }
 
+fn metal_frame(id: u64, w: u64, h: u64) -> [[u8; 64]; 4] {
+    let surface = 72 + id % 3;
+    let mut events = [[0u8; 64]; 4];
+    for (i, (code, args)) in [
+        (output::PASS, [501, 502, 503, (w << 48) | (h << 32) | surface]),
+        (output::SUBMIT, [surface, 0, 0, 0]),
+        (output::DRAWABLE, [surface, id, id, 0]),
+        (PRESENTED_FRAME, [id, 2, (100. + id as f64 / 100.).to_bits(), 0]),
+    ].into_iter().enumerate() {
+        let e = &mut events[i];
+        e[..8].copy_from_slice(&(id * 10 + i as u64).to_le_bytes());
+        for (field, arg) in e[8..40].chunks_exact_mut(8).zip(args) {
+            field.copy_from_slice(&arg.to_le_bytes());
+        }
+        e[40..48].copy_from_slice(&17u64.to_le_bytes());
+        e[48..52].copy_from_slice(&code.to_le_bytes());
+    }
+    events
+}
+
+#[test]
+fn metal_output_belongs_to_presented_frames_in_this_window_only() {
+    let mut frames = Frames::new(true, true);
+    frames.select(Some(7));
+    let mut trace = Trace::default();
+    assert_eq!(frames.config(None)["tc"][0]["kdf2"].as_array().unwrap().len(), 3);
+    assert!(!frames.tracks_output());
+    assert_eq!(frames.config(Some(0.001))["tc"][0]["kdf2"][3], output::METAL);
+    trace.feed(&mut frames, &header(), 0.).unwrap();
+    let mut bytes = Vec::new();
+    for id in 1..=200 {
+        let (w, h) = if id <= 100 { (2122, 976) } else { (1792, 828) };
+        let rows = metal_frame(id, w, h);
+        bytes.extend_from_slice(&rows[0]);
+        // A larger, unpresented render target must never win.
+        let mut offscreen = metal_frame(id, 4096, 2048)[0];
+        offscreen[32..36].fill(0);
+        bytes.extend_from_slice(&offscreen);
+        for e in &rows[1..] { bytes.extend_from_slice(e); }
+    }
+    for data in bytes.chunks(113) { trace.feed(&mut frames, data, 2.).unwrap(); }
+    for (end, w, h) in [(101., 2122, 976), (102., 1792, 828)] {
+        let row = frames.sample(2., Some(end));
+        assert_eq!(row["gameOutputWidth"], w);
+        assert_eq!(row["gameOutputHeight"], h);
+        assert!((row["gameFPS"].as_f64().unwrap() - 100.).abs() < 0.001);
+    }
+    assert!(frames.sample(3., Some(103.))["gameOutputWidth"].is_null());
+    for id in 201..=202 {
+        for e in metal_frame(id, 1200, 900) { trace.event(&mut frames, &e, 3.); }
+    }
+    assert!(frames.sample(3., None)["gameOutputHeight"].is_null());
+    let fallback = frames.fallback_config().unwrap();
+    assert_eq!(fallback["tc"][0]["kdf2"], json!([0x31ca0000, 0x07000000, 0x07020000]));
+    assert!(!frames.tracks_output() && frames.fallback_config().is_none());
+    series(&mut frames, 7, 104., 60, 5.);
+    assert_eq!(frames.sample(5., None)["gameFPS"], 60.);
+}
+
+#[test]
+fn metal_rejects_cross_process_stale_missing_and_malformed_chains() {
+    for scenario in 0..12 {
+        let mut f = Frames::new(true, true);
+        f.select(Some(7));
+        let mut trace = Trace::default();
+        trace.feed(&mut f, &header(), 0.).unwrap();
+        f.config((scenario != 0).then_some(0.001));
+        for id in 1..=6 {
+            let mut rows = metal_frame(id, 2122, 976);
+            match scenario {
+                1 => rows[0][40] = 28, // other process
+                2 => rows[0][32..36].fill(0),
+                3 => rows[1][8] = 99,
+                4 => rows[2][24] = 88,
+                5 => rows[3][16] = 1,
+                6 => rows[3][..8].copy_from_slice(&1000u64.to_le_bytes()),
+                7 => rows[0][38..40].fill(0xff),
+                8 => rows[0][36..38].fill(0),
+                9 => rows[2][48..52].fill(0),
+                _ => (),
+            }
+            for (i, row) in rows.iter().enumerate() {
+                if i == 3 && scenario == 10 { f.select(Some(8)); f.select(Some(7)); }
+                if i == 3 && scenario == 11 { f.reset_at(Some(99.)); }
+                trace.event(&mut f, row, 1.);
+            }
+        }
+        let row = f.sample(1., None);
+        assert!(row["gameOutputWidth"].is_null(), "case {scenario}");
+        if scenario < 10 { assert_eq!(row["gameIntervalsNS"].as_array().unwrap().len(), 5); }
+    }
+}
+
 #[test]
 fn v2_only_selected_game_counts_even_when_events_are_fragmented() {
     let mut frames = Frames::new(true, true);

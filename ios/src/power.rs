@@ -2,7 +2,7 @@
 use idevice::{IdeviceService, diagnostics_relay::DiagnosticsRelayClient};
 use plist::{Dictionary, Value as P};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{collections::VecDeque, time::{Duration, Instant}};
 use tokio::{
     sync::watch,
     time::{MissedTickBehavior, interval, timeout},
@@ -77,13 +77,24 @@ fn measurement(info: Option<&Dictionary>) -> Value {
     }
 }
 
+// Diagnostics Relay and Instruments are independent. A delayed Sysmontap
+// row must never receive a battery reading taken after its sample time.
 #[derive(Default)]
-pub struct Power(Option<(Instant, Value)>);
+pub struct Power(VecDeque<(Instant, Value)>);
 impl Power {
+    fn push(&mut self, at: Instant, value: Value) {
+        while self.0.len() >= 120 || self.0.front().is_some_and(|(t, _)| {
+            at.saturating_duration_since(*t) >= Duration::from_secs(120)
+        }) {
+            self.0.pop_front();
+        }
+        self.0.push_back((at, value));
+    }
+
     pub fn sample(&self, now: Instant, since: Instant) -> Value {
-        match &self.0 {
+        match self.0.iter().rev().find(|(start, _)| *start <= now) {
             Some((start, value))
-                if *start >= since && *start <= now && now.duration_since(*start) <= Duration::from_secs(6) =>
+                if *start >= since && now.duration_since(*start) <= Duration::from_secs(6) =>
             {
                 value.clone()
             }
@@ -106,7 +117,6 @@ pub async fn track(provider: crate::Provider, output: watch::Sender<Power>) {
     let mut ticks = polling_clock();
     loop {
         ticks.tick().await;
-        let started = Instant::now();
         let result = timeout(Duration::from_secs(5), async {
             if client.is_none() {
                 client = Some(DiagnosticsRelayClient::connect(&*provider).await?);
@@ -127,9 +137,12 @@ pub async fn track(provider: crate::Provider, output: watch::Sender<Power>) {
         };
         sequence += 1;
         data["powerSequence"] = sequence.into();
-        if output.send(Power(Some((started, data)))).is_err() {
+        if output.is_closed() {
             break;
         }
+        // A query that hung across an outage cannot date a live snapshot
+        // back to the instant when the request was issued.
+        output.send_modify(|history| history.push(Instant::now(), data));
     }
 }
 
@@ -180,7 +193,8 @@ mod tests {
         info.insert("InstantAmperage".into(), true.into());
         assert!(reading(Some(&info))["deviceWatts"].is_null());
         let t = Instant::now();
-        let power = Power(Some((t, v)));
+        let mut power = Power::default();
+        power.push(t, v);
         assert_eq!(
             power.sample(t + Duration::from_secs(6), t)["deviceWatts"],
             6.15
@@ -190,5 +204,28 @@ mod tests {
             power.sample(t + Duration::from_secs(2), t + Duration::from_secs(1)),
             json!({})
         );
+    }
+
+    #[test]
+    fn delayed_rows_use_historical_battery_only_and_expire_on_time_and_reset() {
+        let mut power = Power::default();
+        let origin = Instant::now();
+        let at = |s| origin + Duration::from_secs(s);
+        for s in 0..=130 {
+            power.push(at(s), json!({"powerSequence":s}));
+        }
+        assert_eq!(power.0.len(), 120);
+        assert_eq!(power.sample(at(10), origin), json!({}));
+        for s in 120..=130 {
+            assert_eq!(power.sample(at(s), origin)["powerSequence"], s);
+        }
+        assert_eq!(power.sample(at(128), at(129)), json!({}));
+        let delayed = at(130) + Duration::from_millis(200);
+        power.push(delayed, json!({"powerSequence":131}));
+        assert_eq!(power.sample(delayed - Duration::from_millis(1), origin)["powerSequence"], 130);
+        assert_eq!(power.sample(delayed, origin)["powerSequence"], 131);
+        power.push(at(300), json!({"powerSequence":132}));
+        assert_eq!(power.0.len(), 1);
+        assert_eq!(power.sample(at(140), origin), json!({}));
     }
 }

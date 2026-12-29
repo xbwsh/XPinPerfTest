@@ -2,15 +2,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ! -f ../XPinCore/build-output.sh || ! -f ../XPinCore/Sources/XPinCore/DebugHostLauncher.swift ||
-      ! -f ../XPinCore/Sources/XPinCore/HarmonyClient.swift || ! -f ../XPinCore/Sources/XPinCore/HarmonyBattery.swift ]]; then
-    echo "需要同级 XPinCore v0.0.8 或兼容源码，须包含 HarmonyClient.swift 和 HarmonyBattery.swift。" >&2
+      ! -f ../XPinCore/Sources/XPinCore/HarmonyClient.swift || ! -f ../XPinCore/Sources/XPinCore/HarmonyBattery.swift ||
+      ! -f ../XPinCore/Sources/XPinCore/AnalysisWorkspace.swift ||
+      ! -f ../XPinCore/Sources/XPinCore/Thermal/ThermalSession.swift ]]; then
+    echo "需要同级 XPinCore 源码，须包含鸿蒙采集、本地分析和热像模块。请同步更新 XPinCore。" >&2
     exit 1
 fi
 
 case "${1:-}" in
-    --dev|--sync-dev) channel=development ;;
+    --dev|--sync-dev|--local-dev) channel=development ;;
     "") channel=release ;;
-    *) echo "用法：$0 [--dev|--sync-dev]" >&2; exit 1 ;;
+    *) echo "用法：$0 [--dev|--sync-dev|--local-dev]" >&2; exit 1 ;;
 esac
 ./scripts/build-app-catalog.sh
 source ../XPinCore/build-output.sh
@@ -73,19 +75,21 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key><string>local.xpinperftest.monitor</string>
-    <key>CFBundleName</key><string>XPinPerfTest</string>
-    <key>CFBundleDisplayName</key><string>XPinPerfTest</string>
+    <key>CFBundleName</key><string>XPin PerfTest</string>
+    <key>CFBundleDisplayName</key><string>XPin PerfTest</string>
     <key>NSHumanReadableCopyright</key><string>Copyright © 2026 xbwsh · GNU GPL v3.0</string>
     <key>CFBundleExecutable</key><string>XPinPerfTest</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>XPinBrandColor</key><string>blue</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.0.14</string>
-    <key>CFBundleVersion</key><string>14</string>
+    <key>CFBundleShortVersionString</key><string>0.0.15</string>
+    <key>CFBundleVersion</key><string>15</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSCameraUsageDescription</key>
+    <string>仅在启用热像预览或同步录制时读取 InfiRay C200 Pro，用于保存测试期间的热像与各测温框的表面温度。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>XPinPerfTest 需要访问本地网络，通过 Wi-Fi 发现并连接手机，并通过 Bonjour 检测其他 XPin 应用的采集状态。</string>
+    <string>XPin PerfTest 需要访问本地网络，通过 Wi-Fi 发现并连接手机，并通过 Bonjour 检测其他 XPin 应用的采集状态。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_adb._tcp</string>
@@ -103,6 +107,12 @@ PLIST
 bash ../XPinCore/version-resource.sh "$app"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
+# Build an independently testable app without replacing an installed app or release.
+if [[ "${1:-}" == --local-dev ]]; then
+    mkdir -p "$PWD/.build/Local.noindex"
+    xcrun swift "$core_dir/install-dev.swift" "$app" "$PWD/.build/Local.noindex"
+    exit 0
+fi
 # After publishing, install from staging and keep the release bundle and symbols intact.
 if [[ "${1:-}" == --sync-dev ]]; then
     xcrun swift "$core_dir/install-dev.swift" "$app"

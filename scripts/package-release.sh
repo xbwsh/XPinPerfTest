@@ -15,7 +15,7 @@ if [[ "$(plutil -extract XPinBuildChannel raw "$app/Contents/Info.plist")" != re
 fi
 core_version=$(plutil -extract Version raw "$app/Contents/Resources/XPinCoreVersion.plist")
 if [[ "$core_version" != "v$(cat ../XPinCore/VERSION)" ]]; then
-    echo "应用使用的核心版本为 $core_version，请使用对应正式版本的 XPinCore 重新构建。" >&2
+    echo "应用使用的核心版本为 ${core_version}，请使用对应正式版本的 XPinCore 重新构建。" >&2
     exit 1
 fi
 arch=$(uname -m)
@@ -55,23 +55,23 @@ signed_archive() {
 }
 signed_archive "$app" "$zip"
 
-/usr/bin/ditto "$app" "$work/image/XPinPerfTest.app"
+/usr/bin/ditto "$app" "$work/image/XPin PerfTest.app"
 install -m 644 LICENSE "$work/image/LICENSE.txt"
 cat > "$work/image/使用说明.txt" <<TXT
-XPinPerfTest ${version}（${arch}，macOS 13 及以上）
+XPin PerfTest ${version}（${arch}，macOS 13 及以上）
 
 安装与首次打开
 本应用使用本地签名，未经 Apple 公证。请确认安装包来自以下项目的发布页：
 https://github.com/xbwsh/XPinPerfTest/releases
 https://gitee.com/xbwsh/XPinPerfTest/releases
 
-1. 将 XPinPerfTest 拖到本窗口中的 Applications（应用程序）快捷方式，复制完成后在「应用程序」中双击打开。
+1. 将 XPin PerfTest 拖到本窗口中的 Applications（应用程序）快捷方式，复制完成后在「应用程序」中双击打开。
    如果安装在默认位置，也可以在「终端」复制执行以下命令启动：
-   open "/Applications/XPinPerfTest.app"
+   open "/Applications/XPin PerfTest.app"
 2. 如果 macOS 提示无法验证开发者，且你已核实来源并信任此版本，请打开「系统设置」→「隐私与安全性」，向下滚动到「安全性」。
    也可以在「终端」执行以下命令打开设置页：
    open "x-apple.systempreferences:com.apple.preference.security"
-3. 核对被阻止的应用名称为 XPinPerfTest，点击「仍要打开」，再按系统提示确认「打开」。
+3. 核对被阻止的应用名称为 XPin PerfTest，点击「仍要打开」，再按系统提示确认「打开」。
 
 如果系统提示应用「已损坏」或「将损坏你的电脑」，请停止安装，从项目发布页重新下载并核实文件。不要关闭系统安全保护。
 Apple 说明：https://support.apple.com/zh-cn/102445
@@ -95,7 +95,7 @@ Harmony
 - 点击「查找设备」，手动连接目标手机，再选择应用并开始采集。切换 USB 和 Wi-Fi 前请先停止该手机的采集。
 - 在 Android、Harmony 的 USB 设备卡片上点「转无线」，必要时经确认后开启手机的 5555 调试端口。已有无线连接时可点「切换」。
 - 点设备卡片的「…」确认断开。手动断开后需手动重新连接，采集中意外掉线会尝试恢复原设备。
-- 测试记录自动保存，采集中退出时会提醒。退出时会清理 XPinPerfTest 新建的无线连接，保留共享 ADB 和已有的 HDC 连接。
+- 测试记录自动保存，采集中退出时会提醒。退出时会清理 XPin PerfTest 新建的无线连接，保留共享 ADB 和已有的 HDC 连接。
 - 默认采集帧率、1% Low 和整机功耗。请在电池放电时核对功耗。功耗卡片显示有效率，未刷新或缺测的值保留为空。
 - iPhone 每秒检查电池。等待正常刷新期间，虚线只连接前后两个实测点，均值和导出仅使用真实读数。
 - 在「流畅度 → 采集核验」可短时核对三项指标。核验会增加设备负载。iPhone 停止采集后可导入同机同进程的 Instruments 轨迹，导入时需完整 Xcode。
@@ -105,11 +105,11 @@ Harmony
 - 在图表拖出选区后右键删除，换局大厅等时段会从记录中移除。可逐次撤销删除。
 
 更新
-- 把 XPinPerfTest 放到「应用程序」或 ~/Applications 后，可在应用内通过「检查更新」自动下载、校验并重启安装（同版本优先 Gitee，失败回退 GitHub）。
+- 把 XPin PerfTest 放到「应用程序」或 ~/Applications 后，可在应用内通过「检查更新」自动下载、校验并重启安装（同版本优先 Gitee，失败回退 GitHub）。
 - 从 DMG 直接运行或位于桌面/文稿/下载目录时，macOS 不允许自动替换，请先拖入「应用程序」。
 TXT
 ln -s /Applications "$work/image/Applications"
-/usr/bin/hdiutil create -volname "XPinPerfTest" -srcfolder "$work/image" -ov -format UDZO "$dmg" >/dev/null
+/usr/bin/hdiutil create -volname "XPin PerfTest" -srcfolder "$work/image" -ov -format UDZO "$dmg" >/dev/null
 checker="$PWD/scripts/publish-gitee.sh"
 ( cd "$work" && "$checker" "$version" --arch "$arch" --check )
 

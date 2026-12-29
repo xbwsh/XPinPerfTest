@@ -74,8 +74,21 @@ final class DeviceCenter: ObservableObject {
 
     var onMonitoringChange: (() -> Void)?
 
+    private var harmonyIcons = HarmonyAppIcons()
+
     private func configure(_ monitor: Monitor) {
         monitor.store = store
+        if monitor.selectedPlatform == .harmonyOS {
+            monitor.harmonyIcons = harmonyIcons
+        } else {
+            let platform = monitor.selectedPlatform
+            monitor.onAppArtwork = { [weak self] apps in
+                guard let self, self.harmonyIcons.remember(apps, from: platform) else { return }
+                for target in self.monitors where target.selectedPlatform == .harmonyOS {
+                    target.harmonyIcons = self.harmonyIcons
+                }
+            }
+        }
         monitor.shouldUnload = { [weak self] record in self?.selected !== record }
         monitor.onSaveFailure = { [weak self] reason in self?.storageWarning(reason) }
         monitor.onStateChange = { [weak self] in
@@ -112,7 +125,7 @@ final class DeviceCenter: ObservableObject {
         }
         return ConnectionDiagnostics(adb: adb?.executable, hdc: hdc?.executable, helper: ios?.executable,
                                      wireless: adb?.diagnosticServer, scanned: lastDiscovery?.devices,
-                                     visible: devices + pendingDevices, incomplete: incomplete)
+                                     visible: sidebarMonitors.map(\.device) + sidebarPending, incomplete: incomplete)
     }
 
     private let adb: ADB?
@@ -157,9 +170,11 @@ final class DeviceCenter: ObservableObject {
     var writingRecords: Bool { monitors.contains { $0.exporting || $0.editing } }
 
     func displayName(for device: TestDevice) -> String {
-        guard let numbers = modelNumbers[device.name], numbers.count > 1,
-              let number = numbers[device.physicalID] else { return device.name }
-        return "\(device.name) #\(number)"
+        if device.state == "offline" { return device.name }
+        let title = device.modelName
+        guard let numbers = modelNumbers[title], numbers.count > 1,
+              let number = numbers[device.physicalID] else { return title }
+        return "\(title) #\(number)"
     }
 
     func displayLabel(for device: TestDevice) -> String {
@@ -247,7 +262,8 @@ final class DeviceCenter: ObservableObject {
         let rows = pendingDevices.filter { row in
             !missingLinks.contains(row) && localLinks.candidate(row, in: peers) == nil
         }
-        return rows + peers.map { $0.device }
+        let active = monitors.filter { $0.connection != .offline }.map(\.device)
+        return ConnectionHistory.sidebarCandidates(rows + peers.map { $0.device }, active: active, history: remembered)
     }
 
     func watchLocalLinks() async {
@@ -364,6 +380,8 @@ final class DeviceCenter: ObservableObject {
     private var preferences: UserDefaults?
     @Published private(set) var remembered: [WirelessPeer] = [] {
         didSet {
+            let stale = ConnectionHistory.forgottenListings(pendingDevices, previous: oldValue, current: remembered)
+            if !stale.isEmpty { pendingDevices.removeAll { stale.contains($0) } }
             if let data = try? JSONEncoder().encode(remembered) {
                 preferences?.set(data, forKey: "wirelessPeers.v1")
             }
@@ -521,9 +539,8 @@ final class DeviceCenter: ObservableObject {
     }
 
     func availabilityFor(_ peer: WirelessPeer) -> LinkAvailability {
-        let last = availability[peer.id]
-        let listed = listedPeers.contains(peer.id) && last != .connecting && last != .changed && last != .authorization
-        return ConnectionHistory.status(peer, last: listed ? .reachable : last, detached: false)
+        ConnectionHistory.sidebarStatus(peer, last: availability[peer.id], listed: listedPeers.contains(peer.id),
+                                        detached: false, visible: pendingDevices.filter { !missingLinks.contains($0) } + devices)
     }
 
     func historyAction(_ peer: WirelessPeer, action: HistoryAction) async {
@@ -536,7 +553,7 @@ final class DeviceCenter: ObservableObject {
         if let usb = detachedUSB.removeValue(forKey: peer.id) { detached[peer.platform]?.remove(usb) }
         await refreshDevices(checking: peer)
         if offlinePeers.contains(peer), availability[peer.id] != .reachable, !shuttingDown {
-            notice = Notice(title: "未连接「\(peer.name)」", message: peer.connectionGuide)
+            notice = Notice(title: "未连接「\(peer.cardTitle)」", message: peer.connectionGuide)
         }
     }
 
@@ -576,12 +593,16 @@ final class DeviceCenter: ObservableObject {
         if !wirelessSuccess {
             availability[peer.id] = .failed
             if peer.platform == .android { wirelessRetry = nil }
-            notice = Notice(title: "无法重连「\(peer.name)」", message: wirelessMessage + "\n" + peer.connectionGuide)
+            notice = Notice(title: "无法重连「\(peer.cardTitle)」", message: wirelessMessage + "\n" + peer.connectionGuide)
         }
     }
 
-    private func acceptWireless(_ device: TestDevice) throws -> String {
+    private func acceptWireless(_ incoming: TestDevice) throws -> String {
+        let device = incoming.withSavedName(in: remembered)
         guard !shuttingDown, device.isWireless, device.state == "device" else { throw CancellationError() }
+        guard device.platform != .android || WirelessPeer.verified(device) != nil else {
+            throw CommandError.failed("无法核实无线设备身份，请解锁手机并重新查找。")
+        }
         detached[device.platform]?.remove(device.id)
         reconcile(Scan(devices: [device]), only: device.platform, onlyAddress: device.id)
         guard let match = connected.first(where: { $0.device == device }) else {
@@ -611,7 +632,11 @@ final class DeviceCenter: ObservableObject {
             throw CommandError.failed("设备已被忘记，请重新查找。")
         }
         if let message = connectionLock(for: device) { throw CommandError.failed(message) }
-        return device
+        // HDC can finish identifying an attached row later, with capture disabled.
+        guard device.platform != .android || !device.isWireless || WirelessPeer.verified(device) != nil else {
+            throw CommandError.failed("无法核实无线设备身份，请解锁手机并重新查找。")
+        }
+        return device.withSavedName(in: remembered)
     }
 
     func connectPending(_ row: TestDevice) async {
@@ -691,7 +716,7 @@ final class DeviceCenter: ObservableObject {
         let appleIDs = live.filter { $0.selectedPlatform == .iPhone && $0.running }.map(\.selectedDevice)
         let skip = background ? Array(detached[.iPhone] ?? []) : []
         async let android = Self.androidScan(adb: adb, discovery: discovery, excludingUSB: [], inspect: background ? androidIDs : nil)
-        async let apple = Self.iosScan(ios, known: appleIDs, excluding: skip)
+        async let apple = Self.iosScan(ios, known: appleIDs, excluding: skip, includeModels: !background)
         async let harmony = Self.harmonyScan(hdc, discovery: discovery, excluding: [], inspect: background ? harmonyIDs : nil, includeNames: !background)
         let (a, i, firstHarmony) = await (android, apple, harmony)
         guard !shuttingDown, !Task.isCancelled else { return }
@@ -714,7 +739,8 @@ final class DeviceCenter: ObservableObject {
         guard background, running, !wirelessBusy, !refreshing else { return }
         if h.harmonyComplete, let hdc {
             for monitor in monitoring where monitor.selectedPlatform == .harmonyOS && monitor.device.isWireless &&
-                monitor.connection == .checking && [1, 3, 5].contains(monitor.misses) {
+                monitor.connection == .checking && ([1, 3, 5].contains(monitor.misses) ||
+                    (monitor.awaitingHarmonyStream && monitor.misses > 5 && monitor.misses % 4 == 1)) {
                 await recoverHarmony(monitor, hdc: hdc, visible: h.devices)
             }
         }
@@ -783,12 +809,13 @@ final class DeviceCenter: ObservableObject {
         }
     }
 
-    nonisolated private static func iosScan(_ ios: IOSBridge?, known: [String], excluding skipped: [String]) async -> Scan {
+    nonisolated private static func iosScan(_ ios: IOSBridge?, known: [String], excluding skipped: [String],
+                                           includeModels: Bool) async -> Scan {
         guard let ios else {
-            return Scan(issues: ["内置 iPhone 采集组件缺失，请重新安装 XPinPerfTest"], usbComplete: false, wifiComplete: false)
+            return Scan(issues: ["内置 iPhone 采集组件缺失，请重新安装 XPin PerfTest"], usbComplete: false, wifiComplete: false)
         }
         do {
-            let list = try await ios.devices(excluding: skipped, inspect: known)
+            let list = try await ios.devices(excluding: skipped, inspect: known, includeModels: includeModels)
             return Scan(devices: list.devices, usbComplete: list.usbComplete, wifiComplete: list.wifiComplete)
         } catch {
             return Scan(issues: ["iPhone · \(error.localizedDescription)"], usbComplete: false, wifiComplete: false)
@@ -869,6 +896,7 @@ final class DeviceCenter: ObservableObject {
                 matched.insert(existing.id)
                 continue
             }
+            device = device.withSavedName(in: remembered)
             var protection = existing?.historyProtection
             if let store = sharedHistory, let identity = ConnectionHistory.sidebarIdentity(device),
                protection?.id != identity {
@@ -879,9 +907,10 @@ final class DeviceCenter: ObservableObject {
                     continue
                 }
             }
-            if modelNumbers[device.name]?[device.physicalID] == nil {
-                let next = (modelNumbers[device.name]?.count ?? 0) + 1
-                modelNumbers[device.name, default: [:]][device.physicalID] = next
+            let title = device.modelName
+            if modelNumbers[title]?[device.physicalID] == nil {
+                let next = (modelNumbers[title]?.count ?? 0) + 1
+                modelNumbers[title, default: [:]][device.physicalID] = next
             }
             if let existing {
                 let old = existing.device
@@ -953,7 +982,7 @@ final class DeviceCenter: ObservableObject {
         prune()
         let attached = monitors.filter { $0.connection != .offline }.map(\.device)
         if !admitNew && !background && platform == nil {
-            pendingDevices = uniqueDevices(scan.devices).map { $0.withSavedName(in: remembered) }
+            pendingDevices = uniqueDevices(scan.devices).map { $0.withSavedName(in: remembered, aliases: scan.devices) }
         }
         pendingDevices.removeAll { row in
             attached.contains { $0.platform == row.platform && $0.id == row.id }

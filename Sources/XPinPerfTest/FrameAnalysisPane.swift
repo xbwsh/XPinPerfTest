@@ -88,6 +88,11 @@ struct FrameAnalysisPane: View {
             ForEach(reports, id: \.kind) { item in
                 if item.kind == .game {
                     Text("1% Low · XPin \(number(item.recordingLowFPS)) FPS（\(item.recordingCount ?? 0) 个间隔）  Game Performance \(number(item.lowFPS)) FPS（\(item.count) 个间隔）")
+                    if let outputs = item.outputs {
+                        let labels = outputs.prefix(3).map { "\($0.size.label)（\($0.frames) 帧）" }
+                        let more = outputs.count > 3 ? "等 \(outputs.count) 种" : ""
+                        Text("轨迹中的游戏输出分辨率 · \(labels.joined(separator: "、"))\(more)")
+                    }
                 } else {
                     Text("整机功耗 · XPin \(number(item.recordingWatts)) W（\(item.recordingCount ?? 0) 次）  Power Profiler \(number(item.percentPerHour)) %/h（\(number(item.coveredSeconds)) 秒）")
                     Text("功率与每小时耗电百分比单位不同，不计算瓦数差。").font(.caption).foregroundStyle(.secondary)
