@@ -158,12 +158,6 @@ struct MetricPane: View {
             Section("由逐帧数据计算") {
                 ForEach(OptionalMetric.allCases.filter { $0 != .cpu && $0 != .temperature }, id: \.self) { metric in option(metric) }
             }
-            if !monitor.isArchived && OnePlusGraphics.supports(monitor.device) {
-                Section("图形增强") {
-                    Toggle("插帧时实测原生帧率", isOn: $monitor.measureNativeFPS)
-                        .help("每隔约 6 秒追踪 0.76 秒，会增加少量负载。关闭后仍自动识别插帧方式。")
-                }
-            }
             if compact {
                 Toggle("双电芯 ×2", isOn: $monitor.dualCell).disabled(monitor.exporting)
                 if monitor.canUndoDeletion { undoDeletion }

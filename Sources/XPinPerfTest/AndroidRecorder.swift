@@ -20,7 +20,7 @@ actor AndroidRecorder {
         let flags = Self.flags(metrics)
         _ = try await adb.shell(device, "umask 077; mkdir \(path)")
         do {
-            _ = try await adb.run(adb.selector(device) + ["push", archive.path, path + "/worker.zip"], timeout: 8)
+            try await adb.pushArchive(archive, to: path + "/worker.zip", device: device)
             let command = """
                 cd \(path) || exit 1
                 umask 077
@@ -32,13 +32,15 @@ actor AndroidRecorder {
                 done
                 cat ready
                 """
-            let ready = try await adb.shell(device, command, timeout: 6).split(whereSeparator: \.isWhitespace)
-            guard ready.count == 3, UUID(uuidString: String(ready[2])) != nil, ready[0] == token, let start = Int64(ready[1]), start > 0 else {
+            // Bind the worker's per-session token to the phone that actually launched it.
+            let ready = try await adb.samplingShell(device, command, timeout: 6).split(whereSeparator: \.isWhitespace)
+            guard ready.count == 3, let channel = UUID(uuidString: String(ready[2])), ready[0] == token,
+                  let start = Int64(ready[1]), start > 0 else {
                 throw CommandError.failed("设备未提供本地缓存")
             }
-            target = "localabstract:xpin-" + ready[2]
-            try await open(adb, device)
-            guard try await request("ping") == "OK\n" else { throw CommandError.failed("设备缓存握手失败") }
+            self.channel = channel
+            if !adb.usesSharedHost { try await open(adb, device) }
+            guard try await request("ping", adb, device) == "OK\n" else { throw CommandError.failed("设备缓存握手失败") }
             return start
         } catch {
             await Task.detached { await self.stop(adb, device) }.value
@@ -47,7 +49,8 @@ actor AndroidRecorder {
     }
 
     private var port: UInt16?
-    private var target = ""
+    private var channel: UUID?
+    private var target: String { "localabstract:xpin-" + (channel?.uuidString.lowercased() ?? "") }
     private var selector: [String] = []
 
     private func open(_ adb: ADB, _ device: String) async throws {
@@ -88,10 +91,11 @@ actor AndroidRecorder {
         if selector != adb.selector(device) { await close(adb) }
         for _ in 0..<2 {
             try Task.checkCancellation()
-            if port == nil { try await open(adb, device) }
+            if !adb.usesSharedHost, port == nil { try await open(adb, device) }
             do {
-                return try await request("\(Self.flags(metrics)) \(from)")
+                return try await request("\(Self.flags(metrics)) \(from)", adb, device)
             } catch {
+                try Task.checkCancellation()
                 await close(adb)
                 if let status = try? await adb.shell(device, "[ -f \(path)/ready ] || echo EXPIRED"),
                    status.contains("EXPIRED") { return "EXPIRED" }
@@ -100,9 +104,13 @@ actor AndroidRecorder {
         throw CommandError.failed("缓存通道中断")
     }
 
-    private func request(_ command: String) async throws -> String {
+    private func request(_ command: String, _ adb: ADB, _ device: String) async throws -> String {
+        let request = "\(token) \(command)\n"
+        if adb.usesSharedHost, let channel {
+            return try await adb.sharedDevice(device).recorder(channel: channel, message: request)
+        }
         guard let port else { throw CommandError.failed("缓存通道未建立") }
-        let message = Array("\(token) \(command)\n".utf8)
+        let message = Array(request.utf8)
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 continuation.resume(with: Result { try Self.exchange(port, message) })

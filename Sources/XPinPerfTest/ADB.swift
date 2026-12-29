@@ -1,6 +1,7 @@
 import XPinCore
 import Foundation
 import Darwin
+import AppKit
 
 struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
     let id: String
@@ -15,6 +16,7 @@ struct TestDevice: Identifiable, Hashable, Decodable, Sendable {
     var transportID: Int? = nil
     // Transport IDs are only unique within a particular ADB server.
     var adbSessionID: UUID? = nil
+    var sharedADBProtocol: Int? = nil
     var hdcOwned: Bool? = nil
     var manufacturer: String? = nil
     var displayICVersion: String? = nil
@@ -114,11 +116,15 @@ struct ADB: Sendable, AndroidLink {
     let executable: URL
     private let identityCache = IdentityCache()
     private let wireless: WirelessADBServer
+    let activeRecorders = DispatchGroup()
     var diagnosticServer: WirelessADBServer { wireless }
     private var sessionID: UUID?
     private var pinnedTransport: Int?
+    private var pinnedProtocol: Int?
+    private var pinnedSerial: String?
 
     private let sharedCheck: SharedADBCheck?
+    var usesSharedHost: Bool { sessionID == nil && sharedCheck != nil }
     init(executable: URL, checkSharedServer: Bool = false) {
         sharedCheck = checkSharedServer ? SharedADBCheck() : nil
         self.executable = executable
@@ -130,6 +136,8 @@ struct ADB: Sendable, AndroidLink {
     func pinned(to device: TestDevice) -> ADB {
         var copy = scoped(to: device.adbSessionID)
         copy.pinnedTransport = device.transportID
+        copy.pinnedProtocol = device.sharedADBProtocol
+        copy.pinnedSerial = device.hardwareSerial
         return copy
     }
 
@@ -137,6 +145,8 @@ struct ADB: Sendable, AndroidLink {
         var copy = self
         copy.sessionID = sessionID
         copy.pinnedTransport = nil
+        copy.pinnedProtocol = nil
+        copy.pinnedSerial = nil
         return copy
     }
 
@@ -147,10 +157,12 @@ struct ADB: Sendable, AndroidLink {
     private actor IdentityCache {
         struct Key: Hashable {
             let session: UUID?
+            let sharedProtocol: Int?
             let serial: String
 
             init(_ device: TestDevice) {
                 session = device.adbSessionID
+                sharedProtocol = device.sharedADBProtocol
                 serial = device.id
             }
         }
@@ -192,7 +204,15 @@ struct ADB: Sendable, AndroidLink {
     }
 
     private func transports(discovery: DebugDiscovery = .explicit) async throws -> [TestDevice] {
-        let output = try await run(["devices", "-l"], discovery: discovery)
+        let output: String
+        var sharedProtocol: Int?
+        if let sharedCheck, sessionID == nil {
+            guard let host = try await sharedCheck.direct(executable, discovery: discovery) else { return [] }
+            sharedProtocol = host.version
+            output = try await host.devices()
+        } else {
+            output = try await run(["devices", "-l"])
+        }
         lazy var usbNames = AndroidUSBNames()
         return output.split(separator: "\n").compactMap { line in
             guard !line.hasPrefix("List of devices"), !line.hasPrefix("*") else { return nil }
@@ -206,7 +226,7 @@ struct ADB: Sendable, AndroidLink {
             let product = wireless ? nil : usbNames.product(for: serial)
             return TestDevice(id: serial, state: String(fields[1]), model: product ?? model,
                               transport: wireless ? "Wi-Fi" : "USB", modelCode: model,
-                              transportID: transportID, adbSessionID: sessionID)
+                              transportID: transportID, adbSessionID: sessionID, sharedADBProtocol: sharedProtocol)
         }
     }
 
@@ -214,9 +234,9 @@ struct ADB: Sendable, AndroidLink {
         await wireless.retry(link)
     }
 
-    func privateDevices(inspect: Set<String>? = nil) async -> [TestDevice] {
+    func privateDevices(inspect: Set<String>? = nil, verifying address: String? = nil) async throws -> [TestDevice] {
         guard let id = await wireless.runningID else { return [] }
-        return (try? await devices(onlySession: id, inspect: inspect)) ?? []
+        return try await devices(verifyWireless: address != nil, onlySession: id, onlyAddress: address, inspect: inspect)
     }
 
     // Listing for the sidebar must neither inspect phones nor prune the sampling identity cache.
@@ -251,11 +271,14 @@ struct ADB: Sendable, AndroidLink {
                 for index in indices[start...].prefix(4) {
                     let device = result[index]
                     group.addTask {
-                        if !(verifyWireless && device.isWireless), let cached = await identityCache.get(device) {
+                        // Only an owned Wi-Fi daemon has a stable session UUID.
+                        // A protocol number cannot distinguish consecutive public daemons.
+                        let cacheable = !device.isWireless || device.adbSessionID != nil
+                        if cacheable, !(verifyWireless && device.isWireless), let cached = await identityCache.get(device) {
                             return (index, cached)
                         }
                         let identity = await pinned(to: device).lookupIdentity(device: device.id)
-                        await identityCache.store(identity, for: device)
+                        if cacheable { await identityCache.store(identity, for: device) }
                         return (index, identity)
                     }
                 }
@@ -346,16 +369,21 @@ struct ADB: Sendable, AndroidLink {
     }
 
     func connect(address rawAddress: String) async throws -> String {
+        try await connectWithSession(address: rawAddress).message
+    }
+
+    func connectWithSession(address rawAddress: String) async throws -> (message: String, session: UUID?) {
         let address = Self.normalizedConnectAddress(rawAddress)
         guard !address.isEmpty else { throw CommandError.failed("请输入连接地址（IP:端口）") }
         do {
             // Share a pre-existing connection without taking ownership of it.
             if let list = try? await scoped(to: nil).transports(discovery: .existingOnly),
                list.contains(where: { $0.isWireless && $0.id == address && $0.state == "device" }) {
-                return "already connected to \(address)"
+                return ("already connected to \(address)", nil)
             }
+            try Task.checkCancellation()
             let id = try await wireless.start()
-            return try await scoped(to: id).connectOnce(address: address)
+            return (try await scoped(to: id).connectOnce(address: address), id)
         } catch let error as CommandError where error.localizedDescription.localizedCaseInsensitiveContains("no route to host") {
             // adb can report this on stdout with a zero exit code or on stderr.
             throw Unreachable(address: address)
@@ -363,18 +391,29 @@ struct ADB: Sendable, AndroidLink {
     }
 
     func historyServices() async -> String {
-        (try? await run(["mdns", "services"], timeout: 3, discovery: .existingOnly)) ?? ""
+        await advertisedServices()
     }
 
     func advertisedServices() async -> String {
-        (try? await run(["mdns", "services"], timeout: 3)) ?? ""
+        guard let sharedCheck else { return (try? await run(["mdns", "services"], timeout: 3)) ?? "" }
+        if let host = try? await sharedCheck.direct(executable),
+           let services = try? await host.mdnsServices(), !services.isEmpty { return services }
+        // Older daemons do not browse Android's TLS services. Resolve them on
+        // macOS, without starting another shared daemon or claiming any USB link.
+        return await AndroidBonjour.services()
     }
 
     typealias PortClosed = WirelessPortClosed
 
-    func sharedTransports() async throws -> [TestDevice] { try await scoped(to: nil).transports() }
+    // These are hints for a targeted Wi-Fi reconnect. A failed public listing
+    // must not block verification of the user's private phone connection.
+    func sharedTransports() async throws -> [TestDevice] {
+        do { return try await scoped(to: nil).transports(discovery: .existingOnly) }
+        catch is CommandError { return [] }
+    }
     func verifiedTransports(_ address: String) async throws -> [TestDevice] {
-        try await devices(verifyWireless: true, onlyAddress: address)
+        do { return try await devices(verifyWireless: true, onlyAddress: address, discovery: .existingOnly) }
+        catch is CommandError { return try await privateDevices(verifying: address) }
     }
     func usbInfo(_ source: TestDevice, command: String) async throws -> String {
         try await pinned(to: source).shell(source.id, command)
@@ -395,6 +434,14 @@ struct ADB: Sendable, AndroidLink {
     }
 
     func closeWirelessSession() async {
+        // stopAll() cancels the samplers. Let their session-specific stop
+        // commands finish before closing either transport, even on app quit.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                _ = activeRecorders.wait(timeout: .now() + 1.5)
+                continuation.resume()
+            }
+        }
         await sharedCheck?.close()
         await wireless.stop(permanently: true)
     }
@@ -417,31 +464,32 @@ struct ADB: Sendable, AndroidLink {
         return try await scoped(to: id).pairOnce(address: address, code: code)
     }
 
-    func connectDiscoveredWireless(retries: Int = 1, excluding: Set<String> = [], host: String) async throws -> [String] {
+    func connectDiscoveredWireless(retries: Int = 1, excluding: Set<String> = [], host: String) async throws
+        -> (address: String, session: UUID?)? {
         var unreachable: Unreachable?
         for attempt in 0..<max(1, retries) {
             if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
-            guard let output = try? await run(["mdns", "services"], timeout: 5) else { continue }
-            let existing = (try? await scoped(to: nil).transports(discovery: .existingOnly)) ?? []
-            let shared = existing.filter { $0.isWireless && $0.state == "device" }.map(\.id)
-            var batch: [String] = []
-            for address in Self.mdnsWirelessAddresses(output, excluding: excluding.union(shared), requireTLS: true) {
+            let output = await advertisedServices()
+            let existing = try await sharedTransports()
+            let shared = Set(existing.filter { $0.isWireless && $0.state == "device" }.map(\.id))
+            for (name, address) in Self.mdnsWirelessServices(output, excluding: excluding, requireTLS: true) {
                 guard host == Self.hostPart(address) else { continue }
+                // adb devices may expose a TLS service name instead of its IP.
+                if shared.contains(name) { return (name, nil) }
+                if shared.contains(address) { return (address, nil) }
                 do {
-                    _ = try await connect(address: address)
-                    batch.append(address)
-                    break
+                    let link = try await connectWithSession(address: address)
+                    return (address, link.session)
                 } catch let error as Unreachable {
                     unreachable = error
                 } catch {
                     try Task.checkCancellation()
                 }
             }
-            if !batch.isEmpty { return batch }
         }
         // Offer recovery only for a phone the user explicitly paired.
         if let unreachable { throw unreachable }
-        return []
+        return nil
     }
 
     // Never issue disconnect on the public ADB server. Only release the
@@ -490,6 +538,23 @@ struct ADB: Sendable, AndroidLink {
         return Set(targets.map { Self.hostPart($0.id) })
     }
 
+    @MainActor private static var perfDogRunning: Bool {
+        NSWorkspace.shared.runningApplications.contains { app in
+            let name = app.bundleURL?.deletingPathExtension().lastPathComponent ?? app.localizedName ?? ""
+            return name.lowercased().hasPrefix("perfdog") || name.hasPrefix("性能狗")
+        }
+    }
+
+    // Unlike listing, shell and file sync, tcpip would restart adbd on the
+    // handset, including when PerfDog started second on XPin's newer daemon.
+    func checkPortRestart() async throws {
+        guard usesSharedHost, let sharedCheck else { return }
+        guard let host = try await sharedCheck.direct(executable),
+              host.version == 41, !(await Self.perfDogRunning) else {
+            throw CommandError.failed("为保留其他工具的测试连接，未重启手机调试服务。请继续使用有线连接，或在手机开启无线调试并用配对码连接。")
+        }
+    }
+
     func openConfirmedPort(_ source: TestDevice, serial: String) async throws -> TestDevice {
         let address = try await usbEndpoint(source, serial: serial, fallback: 5555)
         guard address.hasSuffix(":5555"), source.transportID != nil else {
@@ -501,7 +566,12 @@ struct ADB: Sendable, AndroidLink {
             let phone = try DeviceLease("android:" + serial, exclusive: true)
             let endpoint = try DeviceLease("wifi:" + Self.hostPart(address), exclusive: true)
             defer { withExtendedLifetime((phone, endpoint)) {} }
-            _ = try await client.run(client.selector(source.id) + ["tcpip", "5555"], timeout: 10)
+            if client.usesSharedHost {
+                try await client.checkPortRestart()
+                try await client.sharedDevice(source.id).openConfirmedPort()
+            } else {
+                _ = try await client.run(client.selector(source.id) + ["tcpip", "5555"], timeout: 10)
+            }
         }
         for attempt in 0..<5 {
             try await Task.sleep(for: .milliseconds(800))
@@ -541,8 +611,8 @@ struct ADB: Sendable, AndroidLink {
             CLASSPATH=\(Self.quote(remote)) app_process /system/bin XPinAppCatalog \(packages.map(Self.quote).joined(separator: " "))
             """
         do {
-            _ = try await run(selector(device) + ["push", catalog.path, remote], timeout: 8)
-            let output = try await run(selector(device) + ["shell", command], timeout: 20)
+            try await pushArchive(catalog, to: remote, device: device)
+            let output = try await shell(device, command, timeout: 20)
             let decoder = JSONDecoder()
             let entries = output.split(separator: "\n").compactMap { line -> InstalledApp? in
                 guard line.hasPrefix("XPIN_APP ") else { return nil }
@@ -602,24 +672,47 @@ struct ADB: Sendable, AndroidLink {
     }
 
     func shell(_ device: String, _ command: String, timeout: Double = 4) async throws -> String {
-        try await run(selector(device) + ["shell", command], timeout: timeout)
+        if usesSharedHost { return try await sharedDevice(device).shell(command, timeout: timeout) }
+        return try await run(selector(device) + ["shell", command], timeout: timeout)
     }
 
-    func run(_ arguments: [String], timeout: Double = 6, input: URL? = nil,
-                     discovery: DebugDiscovery = .explicit) async throws -> String {
+    func samplingShell(_ device: String, _ command: String, timeout: Double) async throws -> String {
+        guard sessionID == nil, Self.isWirelessSerial(device) else {
+            return try await shell(device, command, timeout: timeout)
+        }
+        return try await Self.verifiedRead(command, serial: pinnedSerial) {
+            try await shell(device, $0, timeout: timeout)
+        }
+    }
+
+    func pushArchive(_ file: URL, to path: String, device: String) async throws {
+        if usesSharedHost {
+            try await sharedDevice(device).pushArchive(file, to: path)
+        } else {
+            _ = try await run(selector(device) + ["push", file.path, path], timeout: 8)
+        }
+    }
+
+    func sharedDevice(_ serial: String) async throws -> SharedADBHost.Device {
+        guard sessionID == nil, let host = try await sharedCheck?.direct(executable) else {
+            throw CommandError.failed("共享 ADB 已停止，请重新查找设备。")
+        }
+        guard pinnedProtocol == nil || pinnedProtocol == host.version else {
+            throw CommandError.failed("共享 ADB 已更换，正在重新核对设备身份。")
+        }
+        return host.device(serial, transportID: pinnedTransport)
+    }
+
+    // Only owned sockets and isolated command fixtures use the executable.
+    // A newer CLI can send host:kill to a perfectly usable older daemon.
+    func run(_ arguments: [String], timeout: Double = 6, input: URL? = nil) async throws -> String {
         if let sessionID {
             return try await wireless.run(on: sessionID, arguments, timeout: timeout, input: input)
         }
-        guard let environment = try await sharedEnvironment(discovery) else { return "" }
-        return try await Subprocess.run(executable, arguments, timeout: timeout, input: input, environment: environment)
-    }
-
-    private func sharedEnvironment(_ discovery: DebugDiscovery) async throws -> [String: String]? {
-        if let sharedCheck, try await !sharedCheck.validate(executable, discovery: discovery) { return nil }
-        // If our client has to launch a server, do not request paired Wi-Fi connections.
+        guard sharedCheck == nil else { throw CommandError.failed("已阻止直接调用共享 ADB 客户端。") }
         var environment = ProcessInfo.processInfo.environment
         environment["ADB_MDNS_AUTO_CONNECT"] = "0"
-        return environment
+        return try await Subprocess.run(executable, arguments, timeout: timeout, input: input, environment: environment)
     }
 }
 

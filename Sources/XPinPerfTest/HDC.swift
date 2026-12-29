@@ -4,6 +4,18 @@ import ImageIO
 
 typealias HDC = HarmonyClient<TestDevice>
 
+enum HarmonyAppIssue: LocalizedError {
+    case identity, multiplePages, noCatalog
+
+    var errorDescription: String? {
+        switch self {
+        case .identity: "无法核对鸿蒙设备身份，请重新查找设备。"
+        case .multiplePages: "有多个前台应用，请从列表选择。"
+        case .noCatalog: "未读到应用列表，请检查调试授权后重试。"
+        }
+    }
+}
+
 /// Some Harmony versions only list a bundle name and a label. Reuse artwork
 /// already available locally, without importing any other app metadata.
 struct HarmonyAppIcons {
@@ -99,14 +111,52 @@ extension HarmonyClient where Row == TestDevice {
         }
     }
 
-    nonisolated func apps(device: String) async throws -> [InstalledApp] {
-        if let raw = try? await shell(device, "bm dump -a -l", timeout: 10) {
-            let list = Self.apps(from: raw)
-            if !list.isEmpty { return list }
+    // A compatibility command gets only the time left by the first command.
+    // Read the ID in the same session and keep it out of the JSON parser.
+    private nonisolated func appOutput(_ command: String, on device: TestDevice,
+                                       until deadline: ContinuousClock.Instant) async throws -> String {
+        try Task.checkCancellation()
+        let remaining = ContinuousClock.now.duration(to: deadline) / .seconds(1)
+        guard remaining > 0 else { throw CommandError.timeout }
+        guard let serial = device.hardwareSerial else {
+            guard !device.isWireless else { throw HarmonyAppIssue.identity }
+            return try await shell(device.id, command, timeout: remaining)
         }
-        let list = try Self.apps(from: await shell(device, "bm dump -a", timeout: 10))
-        guard !list.isEmpty else { throw CommandError.failed("Harmony 设备未返回应用列表，请确认调试授权。") }
+        let output = try await shell(device.id, command + "\necho\necho XPIN_APP_ID\nbm get -u", timeout: remaining)
+        try Task.checkCancellation()
+        guard let marker = output.range(of: "\nXPIN_APP_ID\n", options: .backwards),
+              Self.identity(from: String(output[marker.upperBound...])) == serial else {
+            throw HarmonyAppIssue.identity
+        }
+        return String(output[..<marker.lowerBound])
+    }
+
+    nonisolated func apps(on device: TestDevice) async throws -> [InstalledApp] {
+        let deadline = ContinuousClock.now + .seconds(Self.wirelessReadTimeout)
+        let raw: String
+        do { raw = try await appOutput("bm dump -a -l", on: device, until: deadline) }
+        catch CommandError.failed { raw = "" } // Older bm versions reject -l.
+        let labeled = Self.apps(from: raw)
+        if !labeled.isEmpty { return labeled }
+        let list = try Self.apps(from: await appOutput("bm dump -a", on: device, until: deadline))
+        guard !list.isEmpty else { throw HarmonyAppIssue.noCatalog }
         return list
+    }
+
+    nonisolated func foregroundApplication(on device: TestDevice) async throws -> String? {
+        let deadline = ContinuousClock.now + .seconds(device.isWireless ? Self.wirelessReadTimeout : 2.5)
+        let raw: String
+        do { raw = try await appOutput("aa dump -a", on: device, until: deadline) }
+        catch CommandError.failed { raw = "" }
+        var state = Self.foregroundState(from: raw)
+        // SceneBoard can be in the foreground without a user PAGE (e.g. Home).
+        // Older dumps can omit page records and need the legacy interface.
+        if state.pages.isEmpty && !state.sceneBoard {
+            let legacy = try await appOutput("hidumper -s AbilityManagerService -a \"-a\"", on: device, until: deadline)
+            state = Self.foregroundState(from: legacy)
+        }
+        guard state.pages.count <= 1 else { throw HarmonyAppIssue.multiplePages }
+        return state.pages.first
     }
 
     // bm dump -a -l supplies labels only. Look up details once for the
@@ -121,8 +171,10 @@ extension HarmonyClient where Row == TestDevice {
         return app["versionName"] as? String
     }
 
-    static func foregroundPages(from output: String) -> [String] {
-        var result: [String] = []
+    private static func foregroundState(from output: String) -> (pages: Set<String>, sceneBoard: Bool) {
+        var pages = Set<String>()
+        var sceneBoard = false
+        var foregroundRecord = false
         var bundle: String?
         var page = false
         for row in output.split(whereSeparator: \.isNewline) {
@@ -130,16 +182,20 @@ extension HarmonyClient where Row == TestDevice {
             if line.hasPrefix("AbilityRecord ") || line.hasPrefix("Mission ID ") {
                 bundle = nil
                 page = false
+                foregroundRecord = line.hasPrefix("AbilityRecord ") && line.split(separator: " ").contains("#FOREGROUND")
             } else if line.hasPrefix("bundle name ["), let end = line.firstIndex(of: "]") {
                 let id = String(line[..<end].dropFirst("bundle name [".count))
                 bundle = validBundle(id) ? id : nil
             } else if line.hasPrefix("ability type ") {
                 page = line.contains("[PAGE]")
+                if foregroundRecord, bundle == "com.ohos.sceneboard", line.contains("[UIEXTENSION]") {
+                    sceneBoard = true
+                }
             } else if page, let bundle, line.hasPrefix("state "),
                       line.dropFirst("state ".count).prefix(while: { !$0.isWhitespace }) == "#FOREGROUND" {
-                result.append(bundle)
+                pages.insert(bundle)
             }
         }
-        return result
+        return (pages, sceneBoard)
     }
 }

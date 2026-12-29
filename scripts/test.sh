@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ! -f ../XPinCore/build-output.sh || ! -f ../XPinCore/Sources/XPinCore/DebugHostLauncher.swift ||
       ! -f ../XPinCore/Sources/XPinCore/HarmonyClient.swift || ! -f ../XPinCore/Sources/XPinCore/HarmonyBattery.swift ||
-      ! -f ../XPinCore/Sources/XPinCore/AnalysisWorkspace.swift ||
+      ! -f ../XPinCore/Sources/XPinCore/SharedADBHost.swift || ! -f ../XPinCore/Sources/XPinCore/AnalysisWorkspace.swift ||
       ! -f ../XPinCore/Sources/XPinCore/Thermal/ThermalSession.swift ]]; then
-    echo "需要同级 XPinCore 源码，须包含鸿蒙采集、本地分析和热像模块。请同步更新 XPinCore。" >&2
+    echo "需要同级 XPinCore 源码，须包含共享 ADB 直连、鸿蒙采集、本地分析和热像模块。请同步更新 XPinCore。" >&2
     exit 1
 fi
 work=$(mktemp -d)
@@ -30,5 +30,9 @@ source scripts/test-sources.sh
 xcrun swiftc "${core_flags[@]}" -swift-version 5 -target "$(uname -m)-apple-macosx13.0" \
   -module-cache-path "$PWD/.build/module-cache" -strict-concurrency=complete \
   "${sources[@]}" \
-  Tests/{Regression,HarmonyRegression,RedmiRegression,ExportRegression,DeliveryRegression,FrameVerificationRegression,MeasurementRegression}.swift -o "$work/check"
+  Tests/{Regression,SharedADBRegression,HarmonyRegression,RedmiRegression,ExportRegression,DeliveryRegression,FrameVerificationRegression,MeasurementRegression}.swift -o "$work/check"
+python3 Tests/Fixtures/shared_adb.py "$work/check"
+if [[ -n "${XPIN_TEST_ADB:-}" ]]; then
+    python3 -B Tests/Fixtures/isolated_adbd.py "$XPIN_TEST_ADB" "$work/check"
+fi
 "$work/check" "$work"

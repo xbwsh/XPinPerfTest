@@ -80,6 +80,12 @@ final class DeviceCenter: ObservableObject {
         monitor.store = store
         if monitor.selectedPlatform == .harmonyOS {
             monitor.harmonyIcons = harmonyIcons
+            if let source = monitors.first(where: {
+                $0.connection == .online && !$0.isArchived && !$0.packages.isEmpty &&
+                $0.device.samePhone(as: monitor.device)
+            }) {
+                monitor.reuseHarmonyPackages(from: source)
+            }
         } else {
             let platform = monitor.selectedPlatform
             monitor.onAppArtwork = { [weak self] apps in
@@ -125,7 +131,8 @@ final class DeviceCenter: ObservableObject {
         }
         return ConnectionDiagnostics(adb: adb?.executable, hdc: hdc?.executable, helper: ios?.executable,
                                      wireless: adb?.diagnosticServer, scanned: lastDiscovery?.devices,
-                                     visible: sidebarMonitors.map(\.device) + sidebarPending, incomplete: incomplete)
+                                     visible: sidebarMonitors.map(\.device) + sidebarPending, incomplete: incomplete,
+                                     directADB: adb?.usesSharedHost == true)
     }
 
     private let adb: ADB?
@@ -617,7 +624,8 @@ final class DeviceCenter: ObservableObject {
         let rows: [TestDevice]
         switch row.platform {
         case .android:
-            rows = try await adb?.devices(verifyWireless: true, onlyAddress: row.id) ?? []
+            rows = try await adb?.devices(verifyWireless: true, onlySession: row.adbSessionID, onlyAddress: row.id,
+                                          discovery: .existingOnly) ?? []
         case .harmonyOS:
             rows = try await hdc?.devices(only: row.id) ?? []
         case .iPhone:
@@ -668,12 +676,15 @@ final class DeviceCenter: ObservableObject {
         var devices: [TestDevice] = []
         var issues: [String] = []
         var androidComplete = true
+        var privateAndroidComplete: Bool?
         var harmonyComplete = true
         var usbComplete = true
         var wifiComplete = true
 
         func complete(for device: TestDevice) -> Bool {
-            if device.platform == .android { return androidComplete }
+            if device.platform == .android {
+                return device.adbSessionID == nil ? androidComplete : (privateAndroidComplete ?? androidComplete)
+            }
             if device.platform == .harmonyOS { return harmonyComplete }
             return device.isWireless ? wifiComplete : usbComplete
         }
@@ -734,7 +745,8 @@ final class DeviceCenter: ObservableObject {
         }
         if !background, h.harmonyComplete { refreshHarmonyAddresses(h.devices, baseline: baseline) }
         reconcile(Scan(devices: a.devices + i.devices + h.devices, issues: a.issues + i.issues + h.issues,
-                       androidComplete: a.androidComplete, harmonyComplete: h.harmonyComplete, usbComplete: i.usbComplete,
+                       androidComplete: a.androidComplete, privateAndroidComplete: a.privateAndroidComplete,
+                       harmonyComplete: h.harmonyComplete, usbComplete: i.usbComplete,
                        wifiComplete: i.wifiComplete), background: background, admitNew: false)
         guard background, running, !wirelessBusy, !refreshing else { return }
         if h.harmonyComplete, let hdc {
@@ -744,9 +756,9 @@ final class DeviceCenter: ObservableObject {
                 await recoverHarmony(monitor, hdc: hdc, visible: h.devices)
             }
         }
-        guard !Task.isCancelled, a.androidComplete, !wirelessBusy, !refreshing, let adb else { return }
+        guard !Task.isCancelled, !wirelessBusy, !refreshing, let adb else { return }
         let retries = monitors.compactMap { monitor -> WirelessRecovery? in
-            guard monitor.running, monitor.connection == .checking, let link = monitor.recovery,
+            guard monitor.running, monitor.connection == .checking, a.complete(for: monitor.device), let link = monitor.recovery,
                   detached[.android]?.contains(link.address) != true,
                   link.shouldRetry(misses: monitor.misses, visible: a.devices) ||
                     monitor.retryCachedLink(link, visible: a.devices) else { return nil }
@@ -804,8 +816,9 @@ final class DeviceCenter: ObservableObject {
         do {
             return Scan(devices: try await adb.devices(excludingUSB: excludingUSB, discovery: discovery, inspect: inspect))
         } catch {
-            let devices = await adb.privateDevices(inspect: inspect)
-            return Scan(devices: devices, issues: ["Android · \(error.localizedDescription)"], androidComplete: false)
+            let devices = try? await adb.privateDevices(inspect: inspect)
+            return Scan(devices: devices ?? [], issues: ["Android · \(error.localizedDescription)"],
+                        androidComplete: false, privateAndroidComplete: devices != nil)
         }
     }
 
@@ -852,6 +865,7 @@ final class DeviceCenter: ObservableObject {
 
     func reconcile(_ scan: Scan, background: Bool = false, only platform: DevicePlatform? = nil,
                    onlyAddress: String? = nil, admitNew: Bool = true) {
+        let previous = selected.flatMap { $0.connection == .offline ? nil : $0 }
         if platform == nil && onlyAddress == nil { lastDiscovery = scan }
         hasSearched = true
         // A scan already in flight at the time of a local detach may still
@@ -882,10 +896,20 @@ final class DeviceCenter: ObservableObject {
             if !admitNew, device.platform == .iPhone, let existing, !existing.running {
                 device = existing.device
             }
+            // A public daemon can restart between two successful scans. Never
+            // carry the old identity across an unverified wireless sample.
+            if device.platform == .android, device.isWireless, device.adbSessionID == nil,
+               device.hardwareSerial == nil, let existing, existing.device.hardwareSerial != nil,
+               existing.running || device.sharedADBProtocol != nil {
+                existing.missedScan(complete: scan.complete(for: device), background: background)
+                matched.insert(existing.id)
+                continue
+            }
             // Only carry identity over a continuous, pinned ADB transport.
             if device.platform == .android, device.hardwareSerial == nil, let old = existing?.device,
                let transport = device.transportID, transport == old.transportID,
-               device.adbSessionID == old.adbSessionID, existing?.connection == .online {
+               device.adbSessionID == old.adbSessionID, device.sharedADBProtocol == old.sharedADBProtocol,
+               existing?.connection == .online {
                 device.hardwareSerial = old.hardwareSerial
             }
             if device.platform == .harmonyOS, let existing, existing.device.hardwareSerial != nil,
@@ -916,6 +940,20 @@ final class DeviceCenter: ObservableObject {
                 let old = existing.device
                 let changedIdentity = old.hardwareSerial != nil && device.hardwareSerial != nil
                     && old.hardwareSerial != device.hardwareSerial
+                // A replacement public daemon can assign new transport IDs, or
+                // reuse old ones. Resume only after an independent serial read.
+                if old.platform == .android, old.sharedADBProtocol != nil, device.sharedADBProtocol != nil,
+                   old.sharedADBProtocol != device.sharedADBProtocol, !changedIdentity {
+                    if let serial = old.hardwareSerial, serial == device.hardwareSerial,
+                       old.transport == device.transport, (device.transportID ?? 0) > 0 {
+                        existing.historyProtection = protection
+                        existing.confirm(device, adb: adb)
+                    } else {
+                        existing.missedScan(complete: scan.complete(for: device), background: background)
+                    }
+                    matched.insert(existing.id)
+                    continue
+                }
                 if changedIdentity && existing.running && old.platform == .harmonyOS && old.isWireless,
                    let serial = old.hardwareSerial,
                    (visible.contains { $0.platform == .harmonyOS && $0.id != old.id && $0.state == "device" &&
@@ -937,7 +975,7 @@ final class DeviceCenter: ObservableObject {
                         continue
                     }
                     if !changedIdentity {
-                        existing.missedScan(complete: scan.androidComplete, background: background)
+                        existing.missedScan(complete: scan.complete(for: device), background: background)
                         matched.insert(existing.id)
                         continue
                     }
@@ -991,6 +1029,13 @@ final class DeviceCenter: ObservableObject {
         rememberConnections()
         // A single-device action cannot clear another platform's discovery failure.
         var messages = platform == nil ? scan.issues : (lastDiscovery?.issues ?? [])
+        // An idle monitor disappears with its picker when the link is gone.
+        // Keep a confirmed wireless disconnect visible in the sidebar.
+        if background, let previous, previous.selectedPlatform == .harmonyOS, previous.device.isWireless,
+           previous.connection == .offline,
+           !attached.contains(where: { $0.samePhone(as: previous.device) }) {
+            messages.append("「\(displayName(for: previous.device))」的 Wi-Fi 连接已断开，请重新连接。")
+        }
         if visible.contains(where: { $0.platform == .harmonyOS && $0.state == "unauthorized" }) {
             messages.append("请解锁 Harmony 设备，允许此电脑进行 HDC 调试。")
         } else if visible.contains(where: { $0.state == "unauthorized" }) {
@@ -1158,6 +1203,7 @@ final class DeviceCenter: ObservableObject {
                 let wifi = try await adb.resolveWireless(serial: serial, usb: source, stored: nil)
                 return try acceptWireless(wifi)
             } catch is ADB.PortClosed {
+                try await adb.checkPortRestart()
                 guard allowPortRestart else { throw ADB.PortClosed() }
                 guard !shuttingDown, !Task.isCancelled else { throw CancellationError() }
                 return try acceptWireless(await adb.openConfirmedPort(source, serial: serial))
@@ -1237,28 +1283,29 @@ final class DeviceCenter: ObservableObject {
 
     func restartADBAndReconnect(_ retry: WirelessRetry) async {
         guard wirelessRetry?.id == retry.id else { return }
-        await performWireless("正在重启 ADB 并重新连接…", target: .restart(retry)) { adb in
+        await performWireless("正在重启独立无线 ADB 并重新连接…", target: .restart(retry)) { adb in
+            let session: UUID?
             do {
                 try await adb.restartWirelessServer()
-                _ = try await adb.connect(address: retry.address)
+                session = try await adb.connectWithSession(address: retry.address).session
             } catch {
                 // Restarting can remove other transports even if the retry fails.
                 await scan()
                 throw error
             }
-            return try await confirmWireless(retry.address, hardware: retry.hardware)
+            return try await confirmWireless(retry.address, hardware: retry.hardware, session: session)
         }
     }
 
-    private func confirmWireless(_ address: String, hardware: String? = nil, paired: Bool = false) async throws -> String {
+    private func confirmWireless(_ address: String, hardware: String? = nil, paired: Bool = false, session: UUID? = nil) async throws -> String {
         let host = ADB.hostPart(address)
         guard let adb else { throw CommandError.failed("未找到 ADB") }
         var endpoints: Set<String> = [address]
         if paired || hardware != nil {
-            let rows = try await adb.devices(inspect: [])
+            let rows = try await adb.devices(onlySession: session, discovery: .existingOnly, inspect: [])
             endpoints.formUnion(rows.filter { $0.isWireless && ADB.hostPart($0.id) == host }.map(\.id))
         }
-        let rows = try await adb.devices(verifyWireless: true, inspect: endpoints)
+        let rows = try await adb.devices(verifyWireless: true, onlySession: session, discovery: .existingOnly, inspect: endpoints)
         let matches = uniqueDevices(rows.filter {
             $0.isWireless && endpoints.contains($0.id) && (hardware == nil || $0.hardwareSerial == hardware)
         })
@@ -1286,8 +1333,8 @@ final class DeviceCenter: ObservableObject {
     func connectAndroidWireless(address: String) async {
         await performWireless("正在连接…", target: .address(address)) { adb in
             let normalized = ADB.normalizedConnectAddress(address)
-            _ = try await adb.connect(address: normalized)
-            return try await confirmWireless(normalized)
+            let link = try await adb.connectWithSession(address: normalized)
+            return try await confirmWireless(normalized, session: link.session)
         }
     }
 
@@ -1301,7 +1348,7 @@ final class DeviceCenter: ObservableObject {
             let host = ADB.hostPart(address)
             wirelessMessage = "配对成功，正在查找目标设备…"
             let found = try await adb.connectDiscoveredWireless(retries: 3, host: host)
-            return try await confirmWireless(found.first ?? address, paired: true)
+            return try await confirmWireless(found?.address ?? address, paired: true, session: found?.session)
         }
     }
 
@@ -1314,7 +1361,7 @@ final class DeviceCenter: ObservableObject {
                                             inspect: Set(devices.filter { $0.platform == .android }.map(\.id)))
         guard !shuttingDown, !Task.isCancelled else { return false }
         reconcile(result, only: .android, admitNew: false)
-        return result.androidComplete
+        return result.privateAndroidComplete ?? result.androidComplete
     }
 
     func disconnectAndroidWireless(_ device: TestDevice) async {

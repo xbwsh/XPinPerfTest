@@ -94,19 +94,30 @@ if args == ["list", "targets", "-v"] {
     if flag("unidentified") || (flag("unidentified-wifi") && key == wifi) { id = "" }
     let primary = command.hasPrefix("aa dump -a")
     let fallback = command.hasPrefix("hidumper -s AbilityManagerService")
+    func appIdentity() {
+        if command.contains("echo XPIN_APP_ID") { print("\nXPIN_APP_ID") }
+        if command.contains("bm get -u") { print("udid of current device is :\n" + id) }
+    }
+    if (primary || fallback || command.hasPrefix("bm dump -a")) && flag("query-timeout") {
+        Thread.sleep(forTimeInterval: 6)
+    }
     if primary || fallback {
         let front = flag("focus-other") ? "com.example.empty" : game
         if flag("focus-slow") { touch("focus-started"); Thread.sleep(forTimeInterval: 0.35) }
         print("  AbilityRecord ID #1\n    bundle name [com.example.other]\n    ability type [PAGE]\n    state #BACKGROUND")
         print("  AbilityRecord ID #2\n    bundle name [com.example.helper]\n    ability type [SERVICE]\n    app state #FOREGROUND")
         print("  AbilityRecord ID #3\n    bundle name [com.example.starting]\n    ability type [PAGE]\n    state #FOREGROUNDING")
-        if !flag("focus-none") && !(primary && flag("focus-legacy")) {
+        if flag("focus-home") {
+            print("  AbilityRecord ID #31 state #FOREGROUND  start time [123]\n    bundle name [com.ohos.sceneboard]\n    ability type [UIEXTENSION]\n    app state #FOREGROUND")
+        } else if primary && flag("focus-legacy") {
+            print("  AbilityRecord ID #3 state #ACTIVE\n    bundle name [com.ohos.sceneboard]\n    ability type [SERVICE]\n    app state #FOREGROUND")
+        } else if !flag("focus-none") {
             print("  AbilityRecord ID #4\n    bundle name [\(front)]\n    ability type [PAGE]\n    state #FOREGROUND  start time [123]")
             if flag("focus-multiple") {
                 print("  AbilityRecord ID #5\n    bundle name [com.example.split]\n    ability type [PAGE]\n    state #FOREGROUND")
             }
         }
-        if command.contains("bm get -u") { print("udid of current device is :\n" + id) }
+        appIdentity()
         exit(0)
     }
     if command.contains("param get") && !command.contains("ifconfig wlan0") {
@@ -126,10 +137,14 @@ if args == ["list", "targets", "-v"] {
     } else if command == "bm get -u" {
         if key != "serial2" && flag("warming") && !flag("warm") { touch("warm"); exit(0) }
         print("udid of current device is :\n" + id)
-    } else if command == "bm dump -a -l" && !flag("legacy") {
+    } else if command.hasPrefix("bm dump -a -l") {
+        if flag("legacy") { fail("[Fail] unsupported option -l") }
+        if flag("slow-catalog") { touch("catalog-started"); Thread.sleep(forTimeInterval: 0.4) }
         print(#"[{"bundleName":"com.example.game.hw","label":"示例游戏"},{"bundleName":"com.example.empty","label":""}]"#)
-    } else if command == "bm dump -a" {
+        appIdentity()
+    } else if command.hasPrefix("bm dump -a") {
         print("ID: 100:\n\t\(game)")
+        appIdentity()
     } else if command == "bm dump -n \(game)" {
         print(game + ":")
         print(#"{"applicationInfo":{"bundleName":"com.example.game.hw","versionName":"1.2.3"}}"#)

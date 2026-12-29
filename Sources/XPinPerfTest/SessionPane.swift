@@ -35,7 +35,11 @@ struct SessionPane: View {
     private let panelInset: CGFloat = 24
     @ViewState private var showResetConfirm = false
     @ViewState private var deletion: UUID?
-    @ViewState private var showApplications = false
+    private enum PickerOrigin: Identifiable {
+        case list, foreground
+        var id: Self { self }
+    }
+    @ViewState private var pickerOrigin: PickerOrigin?
     @ViewState private var applicationSearch = ""
     @ViewState private var showFPSLayers = false
     @ViewState private var detailedFPSLayer: String?
@@ -46,7 +50,7 @@ struct SessionPane: View {
     }
 
     var body: some View {
-        let harmonyTarget = self.harmonyTarget
+        let harmonyTarget = pickerOrigin == nil ? self.harmonyTarget : nil
         Group {
             if compact {
                 VStack(spacing: 10) {
@@ -413,23 +417,26 @@ struct SessionPane: View {
     @ViewBuilder private var applicationButtons: some View {
         Button {
             applicationSearch = ""
-            showApplications.toggle()
+            pickerOrigin = .list
         } label: {
             Label("选择应用", systemImage: "list.bullet")
         }
         .help("选择应用")
         .disabled(monitor.connection != .online || monitor.editing || monitor.exporting)
-        .popover(isPresented: $showApplications, arrowEdge: .bottom) { applicationPicker }
+        .popover(item: $pickerOrigin, arrowEdge: .bottom) { origin in
+            applicationPicker
+                .task { await monitor.prepareApplicationPicker(afterForegroundAttempt: origin == .foreground) }
+        }
 
         if monitor.selectedPlatform != .iPhone {
             Button {
                 let original = monitor.targetPackage
                 Task {
                     let found = await monitor.refreshForegroundApp(select: true)
-                    if !found, !monitor.running, original == monitor.targetPackage,
+                    if !found, pickerOrigin == nil, !monitor.choosingForeground, !monitor.running, original == monitor.targetPackage,
                        (compact || center.selected === monitor), monitor.connection == .online {
                         applicationSearch = ""
-                        showApplications = true
+                        pickerOrigin = .foreground
                     }
                 }
             } label: {
@@ -513,12 +520,15 @@ struct SessionPane: View {
 
     private var applicationPicker: some View {
         let query = applicationSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        let foreground = monitor.foregroundApp.map(monitor.displayApp)
+        let harmony = monitor.selectedPlatform == .harmonyOS
+        let foreground = harmony && monitor.foregroundLoading ? nil : monitor.foregroundApp.map(monitor.displayApp)
         let matching = monitor.packages.filter {
             $0.id != foreground?.id && $0.matchesSearch(query)
         }
         return VStack(alignment: .leading, spacing: 10) {
-            if monitor.selectedPlatform != .iPhone {
+            if let message = monitor.pickerConnectionMessage {
+                Text(message).font(.callout).foregroundStyle(.secondary).padding(.horizontal)
+            } else if monitor.selectedPlatform != .iPhone {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("当前前台应用").font(.caption.weight(.medium)).foregroundStyle(.secondary)
@@ -534,12 +544,15 @@ struct SessionPane: View {
                         .help("重新读取当前前台应用")
                     }
                     Group {
-                        if monitor.foregroundLoading {
+                        if harmony && monitor.foregroundLoading {
+                            Text("正在读取前台应用…").font(.caption).foregroundStyle(.secondary)
+                        } else if monitor.foregroundLoading {
                             ProgressView("正在读取前台应用…").controlSize(.small)
                         } else if let foreground {
                             foregroundAppRow(foreground)
                         } else {
-                            Text("未读取到前台应用").font(.caption).foregroundStyle(.secondary)
+                            Text(monitor.foregroundMessage.isEmpty ? "未读取到前台应用" : monitor.foregroundMessage)
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }.frame(height: 40)
                 }
@@ -549,10 +562,11 @@ struct SessionPane: View {
             XPinSearchField("搜索应用名或标识", text: $applicationSearch)
                 .padding(.horizontal)
             if !monitor.packages.isEmpty {
+                let count = "\(matching.count) 个应用"
+                let status = monitor.packageMessage.isEmpty ? count : monitor.packageMessage
                 HStack {
-                    if monitor.loadingPackages { ProgressView().controlSize(.small) }
-                    Text(monitor.loadingPackages ? "正在刷新应用列表…" :
-                        (monitor.packageMessage.isEmpty ? "\(matching.count) 个应用" : monitor.packageMessage))
+                    if monitor.loadingPackages && !harmony { ProgressView().controlSize(.small) }
+                    Text(monitor.loadingPackages ? (harmony ? count + "，正在后台更新…" : "正在刷新应用列表…") : status)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     Spacer()
                     Button("重新加载") { Task { await monitor.loadPackages(for: monitor.selectedDevice) } }
@@ -579,10 +593,10 @@ struct SessionPane: View {
                 Text(query.isEmpty ? "没有可选应用" : "没有匹配的应用")
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(matching) { app in
+                let rows = ForEach(matching) { app in
                     Button {
                         monitor.package = app.id
-                        showApplications = false
+                        pickerOrigin = nil
                     } label: {
                         HStack(spacing: 10) {
                             ApplicationIcon(app: monitor.displayApp(app), size: 32)
@@ -597,29 +611,34 @@ struct SessionPane: View {
                                 Image(systemName: "checkmark").foregroundStyle(accent)
                             }
                         }
+                        .padding(.vertical, harmony ? 4 : 0)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
+                if harmony {
+                    // A background catalog update during popover layout can
+                    // re-enter NSTableView's delegate with a large List.
+                    ScrollView {
+                        LazyVStack(spacing: 0) { rows }
+                            .padding(.horizontal)
+                    }
+                    .background(Color(nsColor: .textBackgroundColor))
+                } else {
+                    List { rows }
+                }
             }
         }
         .padding(.top, 12)
         .frame(width: 380, height: 360)
-        .task { await monitor.refreshForegroundApp() }
-        .onAppear {
-            if monitor.packages.isEmpty && !monitor.loadingPackages {
-                // The picker can close as soon as the foreground row is chosen.
-                // Finish its catalog request so the selected icon still arrives.
-                Task { await monitor.loadPackages(for: monitor.selectedDevice) }
-            }
-        }
+        .disabled(monitor.connection != .online)
     }
 
     private func foregroundAppRow(_ app: InstalledApp) -> some View {
         Button {
             monitor.package = app.id
-            showApplications = false
+            pickerOrigin = nil
         } label: {
             HStack(spacing: 10) {
                 ApplicationIcon(app: app, size: 32)

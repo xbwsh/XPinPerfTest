@@ -195,18 +195,6 @@ enum PerfettoFrames {
         }
     }
 
-    /// Only for a bounded, on-device filtered graphics trace. Reuse the
-    /// frame verification decoder and the same lost-event rejection.
-    static func graphicsMarkers(_ data: Data, visit: (UInt64, UInt64, String) throws -> Void) throws {
-        guard !data.isEmpty, data.count <= 384 * 1024 else { throw malformed }
-        var trace = Wire(data: Array(data)[...])
-        var decoder = Decoder(pid: 0)
-        while let (field, _, bytes) = try trace.next() {
-            if field == 1 { try decoder.packet(bytes) }
-        }
-        try decoder.prints(visit)
-    }
-
     /// Android BatteryCounters uses microamps and microvolts. Only combine
     /// fields in one aggregate battery packet, preserving its native BOOTTIME.
     static func power(_ trace: Data) throws -> [BatteryPoll] {

@@ -102,18 +102,6 @@ actor HarmonySampler: PollingSampler {
 
     private var surfaceQuery: String { "echo XPIN_PID\npidof \(package)\nhidumper -s 10 -a surface\necho" }
 
-    func foregroundPackage() async -> String? {
-        guard !Task.isCancelled, !device.isWireless || device.hardwareSerial != nil else { return nil }
-        let raw = (try? await checkedShell("aa dump -a", timeout: shellTimeout)) ?? ""
-        var pages = HDC.foregroundPages(from: raw)
-        if pages.isEmpty, !Task.isCancelled,
-           let fallback = try? await checkedShell("hidumper -s AbilityManagerService -a \"-a\"", timeout: shellTimeout) {
-            pages = HDC.foregroundPages(from: fallback)
-        }
-        // Split screen can report foreground pages from different apps.
-        return !Task.isCancelled && Set(pages).count == 1 ? pages.first : nil
-    }
-
     private let hdc: HDC
     private let device: TestDevice
     private let package: String

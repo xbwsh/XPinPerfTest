@@ -82,7 +82,7 @@ extension Regression {
     static func frameAnalytics(_ work: URL) async throws {
         func sample(_ i: Int, _ ms: [Int64]) -> Sample {
             Sample(id: i, seconds: Double(i), fps: Reading(value: 60, detail: ""), fpsRevision: 0,
-                   cpu: Reading(value: 0, detail: ""), frameIntervalsNS: ms.map { $0 * 1_000_000 })
+                   cpu: Reading(value: Double(20 + i), detail: ""), frameIntervalsNS: ms.map { $0 * 1_000_000 })
         }
         func record(_ t: RecordingTimeline) -> SampleRecording {
             SampleRecording(platform: "Android", device: "Test", deviceModel: "", osVersion: "", application: "Test",
@@ -145,6 +145,9 @@ extension Regression {
         try FrameExport.full.write(snapshot, to: phoneFile)
         let imported = try AnalysisImport.read(phoneFile, kind: .performance)
         for run in [original, imported] {
+            try require(AnalysisMetric.cpu.rawValue == "整机 CPU" && run.traces[.appCPU] == nil &&
+                        run.traces[.cpu]?.map(\.value) == [20,21,22,23,24,25,26],
+                        "native and complete Excel analysis must preserve total CPU without inferring app CPU")
             try require(run.traces[.power]?.map(\.value) == [1,4,7] &&
                         run.traces[.power]?.map(\.link) == [.gap,.refresh,.gap],
                         "battery refresh clock, stale snapshots and real gap in analysis")

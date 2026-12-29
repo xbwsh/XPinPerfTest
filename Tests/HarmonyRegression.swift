@@ -518,9 +518,107 @@ extension Regression {
         guard let first = wifi.harmonyForegroundTarget else { throw Failed("missing wireless HDC preview") }
         await wifi.pollHarmonyForeground(for: first)
         try require(wifi.package.isEmpty, "HDC focus accepted a different wireless device")
+        await wifi.loadPackages(for: wireless.id)
+        try require(wifi.packages.isEmpty && wifi.packageMessage.contains("身份"),
+                    "HDC picker accepted another phone at the same address")
         try clear("replacement")
         await wifi.pollHarmonyForeground(for: first)
         try require(wifi.package == game && wifi.followsForeground, "HDC Wi-Fi automatic recovery")
+        for _ in 0..<80 where wifi.packages.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        try require(wifi.packages.count == 2, "HDC focus did not load a verified catalog")
+
+        try mark("focus-home")
+        try mark("focus-slow")
+        try clear("focus-started")
+        let homeStart = try calls().count
+        let auto = Task { await wifi.pollHarmonyForeground(for: first) }
+        for _ in 0..<80 where !fm.fileExists(atPath: file("focus-started").path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let home = await wifi.refreshForegroundApp(select: true)
+        await wifi.prepareApplicationPicker(afterForegroundAttempt: true)
+        await auto.value
+        let homeLog = try calls().dropFirst(homeStart)
+        try require(!home && wifi.foregroundApp == nil && wifi.foregroundMessage.contains("未识别") &&
+                    wifi.targetPackage == game && wifi.pickerConnectionMessage == nil &&
+                    homeLog.filter { $0.contains("aa dump -a") }.count == 1 &&
+                    !homeLog.contains { $0.contains("AbilityManagerService") || $0.contains("bm dump -a") },
+                    "Home polled twice, refreshed a fresh cache or erased the current target")
+        try clear("focus-home")
+        try clear("focus-started")
+        try mark("focus-other")
+        let reopenStart = try calls().count
+        let dismissed = Task { await wifi.prepareApplicationPicker(afterForegroundAttempt: false) }
+        for _ in 0..<80 where !fm.fileExists(atPath: file("focus-started").path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        dismissed.cancel()
+        await wifi.prepareApplicationPicker(afterForegroundAttempt: false)
+        await dismissed.value
+        try require(try calls().dropFirst(reopenStart).filter { $0.contains("aa dump -a") }.count == 1 &&
+                    wifi.foregroundApp?.id == other && !wifi.foregroundLoading, "reopened HDC picker lost the shared read")
+        try clear("focus-other")
+        try clear("focus-slow")
+        try mark("focus-multiple")
+        await wifi.refreshForegroundApp(select: true)
+        try require(wifi.foregroundMessage.contains("多个") && wifi.targetPackage == other, "HDC split screen message")
+        try clear("focus-multiple")
+
+        let center = DeviceCenter(adb: nil, ios: nil, hdc: hdc, catalog: nil)
+        center.reconcile(.init(devices: [wireless]))
+        guard let cold = center.selected else { throw Failed("missing HDC picker target") }
+        try mark("query-timeout")
+        let firstCommand = try calls().count
+        let start = ContinuousClock.now
+        let warm = Task { await wifi.loadPackages(for: wireless.id) }
+        let button = Task { await cold.refreshForegroundApp(select: true) }
+        for _ in 0..<80 where !wifi.loadingPackages || !cold.loadingPackages {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(wifi.loadingPackages && wifi.packages.count == 2 && wifi.applicationProgress == nil &&
+                    cold.loadingPackages && cold.foregroundLoading, "HDC picker blocked the cache or serialized reads")
+        wifi.package = game
+        let found = await button.value
+        await cold.prepareApplicationPicker(afterForegroundAttempt: true)
+        await warm.value
+        for _ in 0..<80 where cold.loadingPackages { try await Task.sleep(for: .milliseconds(10)) }
+        let elapsed = start.duration(to: .now)
+        try clear("query-timeout")
+        let delayedCalls = try calls().dropFirst(firstCommand)
+        try require(!found && elapsed < .seconds(HDC.wirelessReadTimeout + 2) &&
+                    delayedCalls.filter { $0.contains("aa dump -a") }.count == 1 &&
+                    delayedCalls.filter { $0.contains("bm dump -a") }.count == 2 &&
+                    !delayedCalls.contains { $0.contains("AbilityManagerService") || $0.contains("-remove") },
+                    "HDC picker multiplied the timeout or removed Wi-Fi")
+        try require(!cold.loadingPackages && !cold.foregroundLoading && !cold.choosingForeground &&
+                    cold.foregroundMessage.contains("超时") && cold.packageMessage.contains("超时") &&
+                    cold.pickerConnectionMessage == nil && cold.connection == .online &&
+                    wifi.packages.count == 2 && wifi.packageMessage.contains("保留") && wifi.targetPackage == game &&
+                    !wifi.followsForeground && center.deviceMessage.isEmpty,
+                    "HDC timeout lost the selected row, cache or connection")
+        await cold.prepareApplicationPicker(afterForegroundAttempt: false)
+        for _ in 0..<80 where cold.loadingPackages { try await Task.sleep(for: .milliseconds(10)) }
+        try require(cold.foregroundMessage.isEmpty && cold.packageMessage.isEmpty &&
+                    cold.packages.count == 2 && cold.foregroundApp?.id == game, "HDC picker retry failed")
+        try mark("slow-catalog")
+        try mark("focus-slow")
+        let listing = Task { await cold.loadPackages(for: wireless.id) }
+        let focus = Task { await cold.refreshForegroundApp(select: true) }
+        for _ in 0..<80 where !fm.fileExists(atPath: file("catalog-started").path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(cold.loadingPackages && cold.foregroundLoading, "missing in-flight HDC read")
+        center.reconcile(.init(), background: true)
+        try require(cold.pickerConnectionMessage?.contains("核对") == true && center.deviceMessage.isEmpty,
+                    "HDC transient scan reported a disconnect")
+        center.reconcile(.init(), background: true)
+        await listing.value
+        _ = await focus.value
+        try require(cold.pickerConnectionMessage?.contains("断开") == true && !cold.loadingPackages &&
+                    !cold.foregroundLoading && cold.foregroundMessage.isEmpty && cold.packages.isEmpty &&
+                    center.selected == nil && center.deviceMessage.contains("Wi-Fi 连接已断开"),
+                    "HDC disconnect was hidden or a late read repopulated the picker")
+        print("PASS: HDC picker reuses foreground reads, keeps cached rows and bounds timeout to \(elapsed)")
     }
 
     static func harmonyConnections(_ adb: ADB, _ ios: IOSBridge, _ work: URL) async throws {
@@ -575,7 +673,14 @@ extension Regression {
         await center.connectHarmonyWireless(address: key)
         guard center.wirelessSuccess, let wifi = center.selected, wifi.device.hdcOwned == true,
               wifi.device.samePhone(as: usb.device), wifi.selectedDevice == key else { throw Failed("HDC Wi-Fi") }
-        await wifi.loadPackages(for: key)
+        try require(wifi.packages.first?.name == game && wifi.package.isEmpty, "HDC USB catalog did not follow Wi-Fi")
+        try mark("slow-catalog")
+        await wifi.prepareApplicationPicker(afterForegroundAttempt: false)
+        try require(wifi.loadingPackages && wifi.packages.first?.name == game &&
+                    wifi.applicationProgress == nil, "HDC background refresh hid USB catalog")
+        for _ in 0..<80 where wifi.loadingPackages { try await Task.sleep(for: .milliseconds(20)) }
+        try clear("slow-catalog")
+        try require(wifi.packages.count == 2 && usb.packages.count == 1, "HDC refreshed an unrelated transport")
         let selected = await wifi.refreshForegroundApp(select: true)
         try require(selected && wifi.targetPackage == game && wifi.activeApp?.name == "示例游戏", "HDC foreground page")
         apple.onAppArtwork?([InstalledApp(id: game, name: "示例游戏", version: "iOS", icon: Data([3]))])

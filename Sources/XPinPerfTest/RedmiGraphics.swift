@@ -38,7 +38,7 @@ struct RedmiGraphics: Sendable {
     private static let telemetryFilter = #"""
     $1+0<event || $1+0>now+1 {next}
     $2==hal && $5=="FrameMaster-DualDpuHandler:" && ($6=="handleGameMemc" || $6=="sendDualdpuCmd") {
-      last="invalid"; enabled=""; mode=""; rates=""
+      last="invalid"; enabled=""; mode=""
       if ($6=="sendDualdpuCmd" && $7=="featureId" && $9=="DUALDPU_GAMEMEMC," &&
           (($10=="status=0" && $NF=="cmd=\"SceneID:0000\"") || ($10=="status=1" && $NF~/^cmd="Category:0,/))) {
         tid=$3; request=$NF; ok=0
@@ -58,13 +58,9 @@ struct RedmiGraphics: Sendable {
       if ($7=="getMemcEnable") enabled=value
       if ($7=="getMemcMode") mode=value
     }
-    $2==driver && $5=="IC_LOG" && match($0,/\(Rx0:[0-9]+,Tx0:[0-9]+,/) {
-      rates=substr($0,RSTART+5,RLENGTH-6); sub(/,Tx0:/," ",rates)
-    }
     END {
       if (last!="") print "d2_command=" last
       if (enabled!="" && enabled==mode) print "d2_memc=" enabled
-      if (rates!="") print "d2_rates=" rates
     }
     """#
 
@@ -88,37 +84,29 @@ struct RedmiGraphics: Sendable {
         event="$sec.${stamp##*.}"
         awk -v e="$event" -v start="$start" -v now="$now" 'BEGIN{exit !(e+0>=start+0 && e+0<now)}' || exit 0
         hal=$(pidof vendor.xiaomi.hardware.displayfeature_aidl-service)
-        driver=$(pidof vendor.novatek.hardware.visdisplaysrv-service)
         client=$(pidof com.novatek.novavis)
         frc=$(settings --user current get global gamebooster_frc_switch_cross_process 2>/dev/null)
         from=$sec
         \#(delta)
         data=$(logcat -b main -d -v epoch -T "$from.000" FrameMaster-DualDpuHandler:D NVTICController:I \
-          VisdisplaySetting_AIDLClient:I IC_LOG:I '*:S' 2>/dev/null |
-          awk -v hal="$hal" -v driver="$driver" -v client="$client" -v event="$event" -v now="$now" '\#(telemetryFilter)') || exit 0
+          VisdisplaySetting_AIDLClient:I '*:S' 2>/dev/null |
+          awk -v hal="$hal" -v client="$client" -v event="$event" -v now="$now" '\#(telemetryFilter)') || exit 0
         [ "$(pidof "$app" 2>/dev/null)" = "$pid" ] || exit 0
-        printf 'd2_session=%s %s %s %s %s %s %s\nd2_policy=%s\nd2_clock=%s\nd2_frc=%s\n%s\n' \
-          "$app" "$pid" "$born" "$hal" "$driver" "$client" "$event" "${policy#* }" "$now" "$frc" "$data"
+        printf 'd2_session=%s %s %s %s %s %s\nd2_policy=%s\nd2_clock=%s\nd2_frc=%s\n%s\n' \
+          "$app" "$pid" "$born" "$hal" "$client" "$event" "${policy#* }" "$now" "$frc" "$data"
         """#
     }
 
-    let session: String
     let clock: Int
-    let interpolation: GraphicsEnhancement.Status
-    let superResolution: GraphicsEnhancement.Resolution
-    let mode: AndroidGraphicsProbe.Mode?
-    let outputFPS: Double?
-    let ldsr: Bool
-    private let command: String?
+    let state: GraphicsEnhancement
 
-    init?(_ values: [String: String], layer: GameResolution.Layer, pid: Int, previous: AndroidGraphicsProbe.Snapshot?) {
-        guard !layer.scene, let session = values["d2_session"], let now = Int(values["d2_clock"] ?? ""),
+    init?(_ values: [String: String], package: String, pid: Int) {
+        guard let session = values["d2_session"], let now = Int(values["d2_clock"] ?? ""),
               now > 0, now < Int.max - 10 else { return nil }
         let id = session.split(separator: " ", omittingEmptySubsequences: false)
-        guard id.count == 7, id[0] == layer.package, Int(id[1]) == pid,
-              id[2...5].allSatisfy({ (Int($0) ?? 0) > 0 }), Set(id[3...5]).count == 3,
-              let event = Double(id[6]), event > 0, event < Double(now) else { return nil }
-        self.session = session
+        guard id.count == 6, id[0] == package, Int(id[1]) == pid,
+              id[2...4].allSatisfy({ (Int($0) ?? 0) > 0 }), id[3] != id[4],
+              let event = Double(id[5]), event > 0, event < Double(now) else { return nil }
         clock = now
         let memc: Bool, sr: Bool
         switch values["d2_policy"] {
@@ -128,15 +116,9 @@ struct RedmiGraphics: Sendable {
         case "off": (memc, sr) = (false, false)
         default: return nil
         }
-        // Reuse acknowledgments only on uninterrupted observations of the
-        // same game, layer, services and strategy. Never carry over FPS.
-        let prior = previous?.redmi
-        let continuous = previous?.resolution?.layer == layer && prior?.session == session &&
-            previous.map { $0.readAt.duration(to: .now) < .seconds(6) } == true &&
-            prior.map { (0...7).contains(now - $0.clock) } == true
-        command = values["d2_command"] ?? (continuous ? prior?.command : nil)
-        var target = 0
-        if let command {
+        // A failed or contradictory activation invalidates this observation.
+        // Joyose still identifies the active strategy after the command rolls out.
+        if let command = values["d2_command"] {
             if command == "SceneID:0000" {
                 guard !sr && !memc else { return nil }
             } else {
@@ -150,19 +132,10 @@ struct RedmiGraphics: Sendable {
                       fields["LDSR"] == (sr ? "1" : "0"),
                       let input = Int(fields["InputFPS"] ?? ""), let output = Int(fields["TargetFPS"] ?? ""),
                       memc ? (input > 0 && input < output && output <= 480) : (input == 0 && output == 0) else { return nil }
-                target = output
             }
         }
-        superResolution = sr ? .on : .off
-        ldsr = sr && command != nil
         let verified = values["d2_frc"] == (memc ? "1" : "0") && values["d2_memc"] == values["d2_frc"]
-        interpolation = verified ? (memc ? .on : .off) : .unknown
-        mode = verified && memc ? .init(method: 1, request: target, source: .displayChip) : nil
-        // Rx0 includes overlays. Use it as a veto, never as the native game FPS.
-        let rates = (values["d2_rates"] ?? "").split(separator: " ")
-        if verified, memc, rates.count == 2, let rx = Int(rates[0]), let tx = Int(rates[1]),
-           rx > 0, rx < tx, tx <= 480, target == 0 || Double(tx) <= 1.03 * Double(target) {
-            outputFPS = Double(tx)
-        } else { outputFPS = nil }
+        state = GraphicsEnhancement(interpolation: verified ? (memc ? .on : .off) : .unknown,
+                                    superResolution: sr ? .on : .off)
     }
 }

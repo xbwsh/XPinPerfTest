@@ -44,7 +44,7 @@ extension Monitor {
 extension SampleRecording {
     nonisolated func analysisRun(displayName: String) async throws -> AnalysisRun {
         var fps = AnalysisTrace(.fps), low = AnalysisTrace(.low), power = AnalysisTrace(.power)
-        var cpu = AnalysisTrace(.cpu), temp = AnalysisTrace(.temperature)
+        var totalCPU = AnalysisTrace(.cpu), temp = AnalysisTrace(.temperature)
         var frames: [AnalysisFrame] = []
         var previous: Sample?
         var lastPower: Int?
@@ -57,7 +57,7 @@ extension SampleRecording {
             let layerBreak = previous.map { !sample.sameFrameSegment(as: $0) || sample.fps.layer != $0.fps.layer } ?? false
             fps.append(gap ? nil : sample.fps.value, at: t, split: split || layerBreak)
             low.append(gap ? nil : sample.lowFPS.value, at: t, split: split || layerBreak)
-            cpu.append(gap || sample.cpuRequested == false ? nil : sample.cpu.value, at: t, split: split)
+            totalCPU.append(gap || sample.cpuRequested == false ? nil : sample.cpu.value, at: t, split: split)
             temp.append(gap || sample.temperatureRequested == false ? nil : sample.batteryCelsius, at: t, split: split)
             let before = cadence.valid
             cadence.add(sample)
@@ -82,7 +82,7 @@ extension SampleRecording {
         let detail = [platform, application.isEmpty ? bundleID : application, appVersion,
                       startedAt.formatted(date: .numeric, time: .standard)].filter { !$0.isEmpty }.joined(separator: " · ")
         return try AnalysisRun(kind: .performance, title: displayName.isEmpty ? device : displayName, detail: detail,
-                               duration: samples.recordingDuration, traces: [fps, low, power, cpu, temp],
+                               duration: samples.recordingDuration, traces: [fps, low, power, totalCPU, temp],
                                frames: frames, reportedLow: removedCount == 0 ? samples.cumulativeLow?.value : nil, notes: notes)
     }
 }

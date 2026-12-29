@@ -116,10 +116,10 @@ final class Monitor: ObservableObject, Identifiable {
         draftPackage = newValue
         resetLayers()
         // Confirming the already visible game shouldn't blank its preview.
-        // Only the exact package from a verified layer can claim it.
+        // Only the same verified foreground package can claim it.
         if let window = graphicsWindow, window.target == prior, prior.preview,
            prior.package.isEmpty, prior.layer == nil, window.isFresh,
-           window.current.resolution?.layer.package == targetPackage {
+           window.current.package == targetPackage {
             graphicsWindow?.target = graphicsTarget
         } else if graphicsWindow?.target != graphicsTarget {
             graphicsWindow = nil
@@ -274,6 +274,7 @@ final class Monitor: ObservableObject, Identifiable {
     @Published private(set) var packageMessage = ""
     @Published private(set) var loadingPackages = false
     @Published private(set) var foregroundApp: InstalledApp?
+    @Published private(set) var foregroundMessage = ""
     @Published private(set) var foregroundLoading = false
     @Published private(set) var choosingForeground = false
     @Published private var resolvingTarget = false
@@ -332,8 +333,10 @@ final class Monitor: ObservableObject, Identifiable {
     private var layerRefreshInFlight = false
     private var session: Task<Void, Never>?
     private var packageRequest: UUID?
-    private var iosPackageTask: Task<[InstalledApp], Error>?
+    private var packageTask: Task<[InstalledApp], Error>?
+    private var harmonyCatalogUpdated: ContinuousClock.Instant?
     private var foregroundRequest: UUID?
+    private var harmonyForegroundRead: (device: TestDevice, task: Task<String?, Error>)?
     private var recordingMetadata = RecordingMetadata()
     private var queue = DeliveryQueue()
     private var flushTask: Task<Void, Never>?
@@ -392,7 +395,8 @@ final class Monitor: ObservableObject, Identifiable {
             harmonyStream?.close()
             sessionMessage = ""
         }
-        if running, recovery != nil, connection == .checking || device.transportID != newDevice.transportID {
+        let changedHost = device.platform == .android && device.sharedADBProtocol != newDevice.sharedADBProtocol
+        if running, changedHost || (recovery != nil && (connection == .checking || device.transportID != newDevice.transportID)) {
             linkRevision += 1
             fpsRevision += 1
             sessionMessage = ""
@@ -439,9 +443,11 @@ final class Monitor: ObservableObject, Identifiable {
         graphicsWindow = nil
         packages = knownApp(recordedBundleID).map { [$0] } ?? []
         invalidateForeground()
-        iosPackageTask?.cancel()
-        iosPackageTask = nil
+        packageTask?.cancel()
+        packageTask = nil
         packageRequest = nil
+        harmonyCatalogUpdated = nil
+        packageMessage = ""
         loadingPackages = false
         targetTask?.cancel()
         targetTask = nil
@@ -472,6 +478,7 @@ final class Monitor: ObservableObject, Identifiable {
 
     var applicationProgress: String? {
         guard !isArchived, connection == .online else { return nil }
+        if selectedPlatform == .harmonyOS, !packages.isEmpty { return nil }
         if choosingForeground { return "正在识别前台应用…" }
         if resolvingTarget && activeApp?.icon == nil || (loadingPackages && activeApp == nil && !targetPackage.isEmpty) {
             if selectedPlatform == .harmonyOS { return "正在读取应用信息…" }
@@ -602,36 +609,31 @@ final class Monitor: ObservableObject, Identifiable {
     func pollHarmonyForeground(for target: TestDevice) async {
         guard !Task.isCancelled, let hdc, !foregroundLoading, harmonyForegroundTarget == target else { return }
         let request = foregroundRequest
-        let sampler = HarmonySampler(hdc: hdc, device: target, package: "")
-        guard let app = await sampler.foregroundPackage(), !Task.isCancelled, !foregroundLoading,
+        guard let app = try? await readHarmonyForeground(on: target, via: hdc), !Task.isCancelled, !foregroundLoading,
               harmonyForegroundTarget == target, request == foregroundRequest,
               app != targetPackage || foregroundApp?.id != app else { return }
         updateForeground(app)
+    }
+
+    // A click can arrive while an idle poll is still waiting for HDC.
+    private func readHarmonyForeground(on target: TestDevice, via hdc: HDC) async throws -> String? {
+        if let read = harmonyForegroundRead, read.device == target { return try await read.task.value }
+        let task = Task { try await hdc.foregroundApplication(on: target) }
+        harmonyForegroundRead = (target, task)
+        defer { if harmonyForegroundRead?.task == task { harmonyForegroundRead = nil } }
+        return try await task.value
     }
 
     // The panel owns the polling task. Keep its result on this monitor only,
     // never in the recording's samples, statistics or exported metadata.
     private struct GraphicsWindow {
         var target: AndroidGraphicsProbe.Target
-        let previous: AndroidGraphicsProbe.Snapshot?
         let current: AndroidGraphicsProbe.Snapshot
         let collected = ContinuousClock.now
-        var measured: OnePlusGraphics.Measurement?
         var isFresh: Bool { collected.duration(to: .now) < .seconds(target.preview ? 4 : 3) }
     }
     @Published private var graphicsWindow: GraphicsWindow?
     private var finalGraphics: (target: AndroidGraphicsProbe.Target, value: GraphicsEnhancement)?
-    private var graphicsCheck: Task<OnePlusGraphics.Measurement?, Never>?
-    private var nativeSchedule = OnePlusGraphics.Schedule()
-    @Published var measureNativeFPS = UserDefaults.standard.object(forKey: "onePlusMeasureNativeFPS") as? Bool ?? true {
-        didSet {
-            UserDefaults.standard.set(measureNativeFPS, forKey: "onePlusMeasureNativeFPS")
-            graphicsWindow?.measured = nil
-            nativeSchedule = .init()
-            if !measureNativeFPS { graphicsCheck?.cancel() }
-        }
-    }
-
     private var graphicsTarget: AndroidGraphicsProbe.Target {
         .init(device: device, package: targetPackage, layer: selectedFPSLayer ?? currentFPS?.layer,
               record: recordID, revision: fpsRevision, preview: !running && !hasRecording)
@@ -651,22 +653,12 @@ final class Monitor: ObservableObject, Identifiable {
     // Reuse the same monitor's fresh observation without extending its lifetime.
     func graphicsBaseline(for target: AndroidGraphicsProbe.Target) -> AndroidGraphicsProbe.Snapshot? {
         guard let window = graphicsWindow, window.isFresh, graphicsProbe?.target == target else { return nil }
-        if window.target == target { return window.current }
-        // The D2 command is acknowledged just once. On entering capture or
-        // resolving the automatic layer, validate it against a fresh hardware
-        // session in RedmiGraphics. A preview never supplies a frame counter.
-        let prior = window.target
-        guard !target.preview, window.current.redmi?.ldsr == true,
-              prior.device == target.device, prior.record == target.record, prior.revision == target.revision,
-              prior.package == target.package, prior.layer == nil,
-              let layer = window.current.resolution?.layer, layer.package == target.package,
-              target.layer == nil || target.layer == layer.name else { return nil }
-        return window.current
+        return window.target == target ? window.current : nil
     }
 
     /// Use the same foreground read even on phones without enhancement
     /// counters. A manual selection or recording always wins a race with it.
-    func observePanel(_ observation: AndroidGraphicsProbe.Observation?, after previous: AndroidGraphicsProbe.Snapshot?,
+    func observePanel(_ observation: AndroidGraphicsProbe.Observation?,
                       for target: AndroidGraphicsProbe.Target) {
         guard !Task.isCancelled, graphicsProbe?.target == target else { return }
         if target.preview, followsForeground, !foregroundLoading, let app = observation?.foreground,
@@ -675,43 +667,22 @@ final class Monitor: ObservableObject, Identifiable {
             // A query for the former target stops at the focus check. A
             // first, untargeted query can already contain valid game data.
             if target.package.isEmpty, targetPackage == app, let current = observation?.snapshot,
-               current.resolution?.layer.package == app {
-                observeGraphics(current, after: nil, for: graphicsTarget)
+               current.package == app {
+                observeGraphics(current, for: graphicsTarget)
             }
             return
         }
-        observeGraphics(observation?.snapshot, after: previous, for: target)
+        observeGraphics(observation?.snapshot, for: target)
     }
 
-    func observeGraphics(_ current: AndroidGraphicsProbe.Snapshot?, after previous: AndroidGraphicsProbe.Snapshot?,
+    func observeGraphics(_ current: AndroidGraphicsProbe.Snapshot?,
                          for target: AndroidGraphicsProbe.Target) {
         guard graphicsProbe?.target == target else { return }
         guard let current else {
             graphicsWindow = nil
             return
         }
-        var window = GraphicsWindow(target: target, previous: previous, current: current)
-        if current.onePlus != nil, let prior = graphicsWindow, prior.target == target,
-           current.matches(prior.current), previous != nil, current.submissionRate(after: prior.current) != nil {
-            window.measured = prior.measured
-        }
-        graphicsWindow = window
-    }
-
-    /// Run only for the visible OFRC layer. A short, filtered trace is
-    /// independent of the normal frame sampler and manual frame verification.
-    func checkNativeFPS(_ probe: AndroidGraphicsProbe) async {
-        guard running, !probe.target.preview, measureNativeFPS, !verifyingFrames, graphicsCheck == nil, !Task.isCancelled,
-              let window = graphicsWindow, window.target == probe.target, graphicsProbe?.target == probe.target,
-              let layer = probe.target.layer, layer == window.current.surface?.name,
-              nativeSchedule.begin(window.current, after: window.previous) else { return }
-        let task = Task { try? await probe.measureOnePlus(window.current) }
-        graphicsCheck = task
-        let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        graphicsCheck = nil
-        guard !Task.isCancelled, !task.isCancelled, measureNativeFPS,
-              graphicsProbe?.target == probe.target, graphicsWindow?.collected == window.collected else { return }
-        graphicsWindow?.measured = result
+        graphicsWindow = GraphicsWindow(target: target, current: current)
     }
 
     var graphicsReading: GraphicsEnhancement? {
@@ -721,18 +692,7 @@ final class Monitor: ObservableObject, Identifiable {
             return finalGraphics.value
         }
         guard let window = graphicsWindow, window.target == graphicsTarget, window.isFresh else { return nil }
-        if window.target.preview {
-            return AndroidGraphicsProbe.status(previous: window.previous, current: window.current)
-        }
-        // The chart drops raw intervals. Only use the original if it is still
-        // the last visible sample and no edit or layer change separates it.
-        let sample = timeline.originals.last.flatMap { raw -> Sample? in
-            guard let last = history.last, last.id == raw.id, !last.followsCut,
-                  raw.fpsRevision == fpsRevision else { return nil }
-            return raw
-        }
-        return AndroidGraphicsProbe.report(previous: window.previous, current: window.current, sample: sample,
-                                           measurement: measureNativeFPS ? window.measured : nil)
+        return window.current.state
     }
 
     func selectFPSLayer(_ layer: String?) {
@@ -785,16 +745,52 @@ final class Monitor: ObservableObject, Identifiable {
         }
     }
 
+    var pickerConnectionMessage: String? {
+        switch connection {
+        case .online: nil
+        case .checking: "正在核对设备连接…"
+        case .offline: "设备已断开，请重新连接。"
+        }
+    }
+
+    func reuseHarmonyPackages(from source: Monitor) {
+        guard selectedPlatform == .harmonyOS, source.selectedPlatform == .harmonyOS,
+              !isArchived, !source.isArchived, source.connection == .online,
+              let serial = device.hardwareSerial, serial == source.device.hardwareSerial,
+              packages.isEmpty, !source.packages.isEmpty else { return }
+        // A new transport always revalidates its own copy on first use.
+        packages = source.packages
+    }
+
+    private func requestPickerPackages() {
+        guard !loadingPackages else { return }
+        if !packages.isEmpty {
+            guard selectedPlatform == .harmonyOS else { return }
+            if let updated = harmonyCatalogUpdated, updated.duration(to: .now) < .seconds(10) { return }
+        }
+        // A row can be chosen and the popover dismissed before its label arrives.
+        let id = selectedDevice
+        Task { await self.loadPackages(for: id) }
+    }
+
+    func prepareApplicationPicker(afterForegroundAttempt: Bool) async {
+        guard !running, connection == .online, !Task.isCancelled else { return }
+        // The Harmony foreground button already started both reads in parallel.
+        if selectedPlatform == .harmonyOS && afterForegroundAttempt { return }
+        requestPickerPackages()
+        await refreshForegroundApp()
+    }
+
     func loadPackages(for device: String) async {
         guard selectedDevice == device, !device.isEmpty, connection == .online, !loadingPackages else { return }
-        iosPackageTask?.cancel()
+        packageTask?.cancel()
         let request = UUID()
         packageRequest = request
         packageMessage = ""
         loadingPackages = true
         defer {
             if packageRequest == request {
-                iosPackageTask = nil
+                packageTask = nil
                 loadingPackages = false
             }
         }
@@ -824,27 +820,40 @@ final class Monitor: ObservableObject, Identifiable {
                         packageMessage = result.catalogError ?? ""
                         return
                     }
-                case .iPhone:
-                    guard let ios else { return }
-                    let query = Task { try await ios.apps(device: device) }
-                    iosPackageTask = query
+                case .iPhone, .harmonyOS:
+                    let source = self.device
+                    let query: Task<[InstalledApp], Error>
+                    if devicePlatform == .harmonyOS {
+                        guard let hdc else { return }
+                        query = Task { try await hdc.apps(on: source) }
+                    } else {
+                        guard let ios else { return }
+                        query = Task { try await ios.apps(device: device) }
+                    }
+                    packageTask = query
                     let result = try await withTaskCancellationHandler {
                         try await query.value
                     } onCancel: { query.cancel() }
                     guard packageRequest == request, selectedDevice == device, !Task.isCancelled else { return }
-                    applyPackages(result)
-                    return
-                case .harmonyOS:
-                    guard let hdc else { return }
-                    let result = try await hdc.apps(device: device)
-                    guard packageRequest == request, selectedDevice == device, !Task.isCancelled else { return }
+                    if devicePlatform == .harmonyOS {
+                        guard source.hardwareSerial == self.device.hardwareSerial else { return }
+                        harmonyCatalogUpdated = .now
+                    }
                     applyPackages(result)
                     return
                 }
             } catch is CancellationError {
                 return
             } catch {
-                guard packageRequest == request, selectedDevice == device else { return }
+                guard packageRequest == request, selectedDevice == device, !Task.isCancelled else { return }
+                if devicePlatform == .harmonyOS {
+                    if case CommandError.timeout = error {
+                        packageMessage = packages.isEmpty ? "应用列表查询超时，请重试。" : "应用列表查询超时，已保留上次列表。"
+                    } else {
+                        packageMessage = (error as? HarmonyAppIssue)?.errorDescription ?? "应用列表查询失败，请检查调试授权后重试。"
+                    }
+                    return
+                }
                 lastError = error.localizedDescription
             }
             if attempt < attempts - 1 {
@@ -883,8 +892,11 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     private func invalidateForeground() {
+        harmonyForegroundRead?.task.cancel()
+        harmonyForegroundRead = nil
         foregroundRequest = nil
         foregroundApp = nil
+        foregroundMessage = ""
         foregroundLoading = false
         choosingForeground = false
     }
@@ -895,16 +907,21 @@ final class Monitor: ObservableObject, Identifiable {
             choosePackage(app, follow: true)
             if select, same, !resolvingTarget { resolveTarget(immediately: true) }
         }
+        foregroundMessage = ""
         foregroundApp = knownApp(app) ?? InstalledApp(id: app, name: app)
     }
 
     @discardableResult
     func refreshForegroundApp(select: Bool = false) async -> Bool {
-        guard !running, connection == .online, selectedPlatform != .iPhone else { return false }
+        guard !running, connection == .online, selectedPlatform != .iPhone, !Task.isCancelled else { return false }
+        // A reopened picker can take over a cancelled view's in-flight read.
+        // Never supersede a foreground button that is choosing a target.
+        if selectedPlatform == .harmonyOS, choosingForeground { return false }
         let device = selectedDevice
         let request = UUID()
         foregroundRequest = request
         let platform = selectedPlatform
+        foregroundMessage = ""
         foregroundLoading = true
         choosingForeground = select
         defer {
@@ -914,20 +931,36 @@ final class Monitor: ObservableObject, Identifiable {
             }
         }
         var packageName: String?
+        var failure = ""
         switch platform {
         case .android:
             guard let adb else { return false }
             packageName = await adb.foregroundPackage(device: device)
         case .harmonyOS:
             guard let hdc else { return false }
-            let sampler = HarmonySampler(hdc: hdc, device: self.device, package: "")
-            packageName = await sampler.foregroundPackage()
+            if select { requestPickerPackages() }
+            let source = self.device
+            do {
+                packageName = try await readHarmonyForeground(on: source, via: hdc)
+                if packageName == nil { failure = "未识别到前台应用，请打开应用或从列表选择。" }
+            } catch is CancellationError {
+                return false
+            } catch CommandError.timeout {
+                failure = "前台查询超时，请重试。"
+            } catch {
+                failure = (error as? HarmonyAppIssue)?.errorDescription ?? "前台查询失败，请检查调试授权后重试。"
+            }
+            guard source.hardwareSerial == self.device.hardwareSerial else { return false }
         case .iPhone:
             // The current iOS bridge has no reliable foreground-application query.
             packageName = nil
         }
         guard foregroundRequest == request, !running, connection == .online, selectedDevice == device, !Task.isCancelled else { return false }
-        guard let packageName, !packageName.isEmpty else { foregroundApp = nil; return false }
+        guard let packageName, !packageName.isEmpty else {
+            foregroundApp = nil
+            foregroundMessage = failure
+            return false
+        }
         updateForeground(packageName, select: select)
         return true
     }
@@ -980,10 +1013,7 @@ final class Monitor: ObservableObject, Identifiable {
     private(set) var capabilities = CaptureCapabilities()
     private func beginRecording() {
         finalGraphics = nil
-        if graphicsWindow?.target.preview != true || graphicsWindow?.current.redmi?.ldsr != true {
-            graphicsWindow = nil
-        }
-        nativeSchedule = .init()
+        graphicsWindow = nil
         invalidateVerification()
         flushDelivery(discard: true)
         capabilities = CaptureCapabilities()
@@ -1020,6 +1050,9 @@ final class Monitor: ObservableObject, Identifiable {
     /// A real transport interruption is handled by the existing identity-checked
     /// reconnect logic. Keep the same cursor across transport ID changes.
     private func cachedAndroid(start: Double, archive: URL) async {
+        guard let recorders = adb?.activeRecorders else { return }
+        recorders.enter()
+        defer { recorders.leave() }
         while !Task.isCancelled, let initial = adb {
             let worker = AndroidRecorder(package: targetPackage, layer: selectedFPSLayer)
             let generation = resetGeneration
@@ -1464,9 +1497,6 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     private func clearRecording() {
-        // Clearing a recording doesn't change the current game's quality.
-        graphicsCheck?.cancel()
-        nativeSchedule = .init()
         finalGraphics = nil
         graphicsWindow = nil
         invalidateVerification()
@@ -1607,8 +1637,6 @@ final class Monitor: ObservableObject, Identifiable {
                 }
             }
             do {
-                // Let a bounded OFRC check finish before the manual trace.
-                if let check = self?.graphicsCheck { _ = await check.value }
                 try Task.checkCancellation()
                 let trace = try await capture(target, app, adb, hdc, ios)
                 // Let the normal sampler flush its last complete window.
@@ -1636,7 +1664,6 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     func stop() {
-        graphicsCheck?.cancel()
         if verifyingFrames { invalidateVerification() }
         session?.cancel()
         harmonyStream?.close()
@@ -1644,8 +1671,7 @@ final class Monitor: ObservableObject, Identifiable {
         cachedThrough = nil
         flushDelivery()
         if running, let window = graphicsWindow {
-            // Revalidate freshness at stop. Never fall back to a previous good
-            // reading when the final probe or the last FPS sample failed.
+            // Keep only a fresh status for this recording.
             finalGraphics = hasRecording ? graphicsReading.map { (window.target, $0) } : nil
             graphicsWindow = nil
         }

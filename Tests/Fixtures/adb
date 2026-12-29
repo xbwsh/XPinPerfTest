@@ -111,6 +111,18 @@ case "$1" in
         if test -f target-present; then echo 'target _adb-tls-connect._tcp 192.0.2.3:44444'; fi
         ;;
     -t|-s)
+        print_identity() {
+            case "$1" in
+                10|12|19) echo "XPIN_SERIAL=serial9" ;;
+                11) if test -f unreadable-serial; then echo 'XPIN_SERIAL=unknown'; else echo 'XPIN_SERIAL=serial11'; fi ;;
+                2) if test -f reused; then echo 'XPIN_SERIAL=replacement'; else echo 'XPIN_SERIAL=serial2'; fi ;;
+                *) echo "XPIN_SERIAL=serial$1" ;;
+            esac
+        }
+        if [[ "$3" == shell && "$4" == *XPIN_SERIAL=* && "$4" != *XPIN_MODEL=* && "$4" != *service.adb.tcp.port* ]]; then
+            print_identity "$2"
+            set -- "$1" "$2" "$3" "${4#*$'\n'}"
+        fi
         case "$*" in
             '-t 77 shell '*'dumpsys -t 2 activity activities'*)
                 case "$*" in
@@ -133,12 +145,7 @@ case "$1" in
                 ;;
             *'dumpsys battery'*) printf 'voltage: 4000\ntemperature: 328\nstatus: 3\nXPIN_CURRENT=-500000\n' ;;
             *getprop*)
-                case "$2" in
-                    10|12|19) echo "XPIN_SERIAL=serial9" ;;
-                    11) if test -f unreadable-serial; then echo 'XPIN_SERIAL=unknown'; else echo 'XPIN_SERIAL=serial11'; fi ;;
-                    2) if test -f reused; then echo 'XPIN_SERIAL=replacement'; else echo 'XPIN_SERIAL=serial2'; fi ;;
-                    *) echo "XPIN_SERIAL=serial$2" ;;
-                esac
+                print_identity "$2"
                 echo "XPIN_MODEL=code$2"
                 echo "XPIN_OS=15"
                 echo "ro.product.marketname=phone$2"

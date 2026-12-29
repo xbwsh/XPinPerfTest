@@ -15,6 +15,11 @@ struct Regression {
     static func main() async {
         do {
             let work = URL(fileURLWithPath: CommandLine.arguments[1])
+            if CommandLine.arguments.count == 4, CommandLine.arguments[2] == "--shared-adb",
+               let version = Int(CommandLine.arguments[3]) {
+                try await sharedADB(work, version: version)
+                return
+            }
             let mock = ADB(executable: work.appendingPathComponent("adb"))
             let ios = IOSBridge(executable: work.appendingPathComponent("bridge"))
             if CommandLine.arguments.contains("--interrupt-store") {
@@ -487,7 +492,7 @@ struct Regression {
         let monitor = Monitor(device: device, adb: adb, ios: nil, catalog: nil)
         guard let probe = monitor.graphicsProbe else { throw Failed("no foreground probe for a generic Android") }
         let first = try await probe.observe(previous: nil)
-        monitor.observePanel(first, after: nil, for: probe.target)
+        monitor.observePanel(first, for: probe.target)
         try require(monitor.followsForeground && monitor.package == "org.test.app" && monitor.canStart &&
                     monitor.foregroundApp?.id == monitor.package && first?.snapshot == nil && !monitor.hasRecording,
                     "app without enhancement or SurfaceView was not selected")
@@ -500,12 +505,12 @@ struct Regression {
                     "untrusted or ambiguous focus response")
         let next = Observation(foreground: "org.second.app", snapshot: nil)
         let current = monitor.graphicsProbe!.target
-        monitor.observePanel(next, after: nil, for: current)
-        monitor.observePanel(first, after: nil, for: current)
+        monitor.observePanel(next, for: current)
+        monitor.observePanel(first, for: current)
         try require(monitor.package == "org.second.app" && monitor.followsForeground, "late focus displaced newer app")
         let pinned = monitor.graphicsProbe!.target
         monitor.package = "org.second.app"
-        monitor.observePanel(first, after: nil, for: pinned)
+        monitor.observePanel(first, for: pinned)
         try require(!monitor.followsForeground && monitor.package == "org.second.app" && monitor.graphicsProbe == nil,
                     "manual pin ignored or unsupported Android kept polling a hidden surface")
         let delayed = Task { await monitor.refreshForegroundApp(select: true) }
@@ -519,33 +524,33 @@ struct Regression {
                     "opening picker undid manual target")
         _ = await monitor.refreshForegroundApp(select: true)
         try require(monitor.followsForeground && monitor.package == "org.new.app", "foreground button did not resume following")
-        monitor.observePanel(first, after: nil, for: monitor.graphicsProbe!.target)
+        monitor.observePanel(first, for: monitor.graphicsProbe!.target)
         let old = monitor.graphicsProbe!.target
         monitor.start()
         defer { monitor.stop() }
-        monitor.observePanel(next, after: nil, for: old)
+        monitor.observePanel(next, for: old)
         try require(monitor.running && !monitor.followsForeground && monitor.package == "org.test.app", "capture followed focus")
         for _ in 0..<80 where !monitor.hasRecording { try await Task.sleep(for: .milliseconds(50)) }
         monitor.stop()
-        monitor.observePanel(next, after: nil, for: old)
+        monitor.observePanel(next, for: old)
         _ = await monitor.refreshForegroundApp()
         try require(monitor.hasRecording && !monitor.followsForeground && monitor.package == "org.test.app",
                     "passive focus replaced a stopped recording")
         monitor.resetRecording()
         try require(monitor.followsForeground, "cleared recording did not release target")
         monitor.disconnect()
-        monitor.observePanel(next, after: nil, for: old)
+        monitor.observePanel(next, for: old)
         try require(!monitor.followsForeground && monitor.package == "org.test.app", "disconnect accepted stale focus")
         for platform in [DevicePlatform.iPhone, .harmonyOS] {
             var phone = device
             phone.platform = platform
             let other = Monitor(device: phone, adb: adb, ios: nil, catalog: nil)
-            other.observePanel(first, after: nil, for: probe.target)
+            other.observePanel(first, for: probe.target)
             try require(!other.followsForeground && other.package.isEmpty && other.graphicsProbe == nil, "other platform followed Android focus")
         }
         let usb = Monitor(device: TestDevice(id: "basic", state: "device", transport: "USB"), adb: adb, ios: nil, catalog: nil)
         guard let basic = usb.graphicsProbe else { throw Failed("missing basic focus probe") }
-        usb.observePanel(try await basic.observe(previous: nil), after: nil, for: basic.target)
+        usb.observePanel(try await basic.observe(previous: nil), for: basic.target)
         try require(usb.package == "org.new.app" && usb.graphicsReading == nil, "USB focus required graphics metadata")
         usb.package = "org.manual.app"
         try require(usb.graphicsProbe == nil, "kept looking up focus for a pinned target with no graphics metadata")
@@ -1712,7 +1717,7 @@ struct Regression {
         let mdns = "target _adb-tls-connect._tcp 192.0.2.3:44444"
         try require(ADB.mdnsWirelessAddresses(mdns, excluding: ["target._adb-tls-connect._tcp"]).isEmpty,
                     "mDNS name reconnected a suppressed phone")
-        try require(try await adb.connectDiscoveredWireless(host: "192.0.2.99").isEmpty, "connected another host")
+        try require(try await adb.connectDiscoveredWireless(host: "192.0.2.99") == nil, "connected another host")
         await center.pairAndroidWireless(address: "192.0.2.3:40001", code: "123456")
         try require(center.wirelessRetry?.address == "192.0.2.3:44444",
                     "pairing retry did not use the discovered connection port")

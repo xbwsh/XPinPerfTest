@@ -1,4 +1,5 @@
 import Foundation
+import XPinCore
 
 struct Reading: Codable, Sendable {
     var value: Double?
@@ -108,6 +109,7 @@ actor Sampler: PollingSampler {
     private var nextLayerSearch = 0.0
     private var frameRevision: Int?
     private var batteryUnits = BatteryUnits()
+    private var identityFailure: ADBIdentityError?
 
     init(adb: ADB, device: String, package: String) {
         self.adb = adb
@@ -125,7 +127,18 @@ actor Sampler: PollingSampler {
         if !metrics.contains(.cpu) { cpuBaseline = nil }
         async let cpu: Reading = metrics.contains(.cpu) ? self.cpu() : .disabled
         async let power = self.power(temperature: metrics.contains(.temperature))
-        return await (frames, cpu, power)
+        let result = await (frames, cpu, power)
+        // Frame polling runs independently. A mismatched read invalidates
+        // this tick, including frames collected before the other reads returned.
+        if let error = identityFailure {
+            identityFailure = nil
+            resetSamplingState()
+            batteryUnits = BatteryUnits()
+            let missing = Reading(detail: error.localizedDescription)
+            batch.unavailable(missing.detail, layer: layer)
+            return (batch.take(), metrics.contains(.cpu) ? missing : .disabled, missing)
+        }
+        return result
     }
 
     private func resetFrames() {
@@ -159,6 +172,7 @@ actor Sampler: PollingSampler {
                     }
                 } catch {
                     if token == generation {
+                        if let failure = error as? ADBIdentityError { identityFailure = failure }
                         batch.unavailable(error.localizedDescription, layer: manualLayer)
                         nextLayerSearch = 0
                     }
@@ -195,7 +209,7 @@ actor Sampler: PollingSampler {
     }
 
     static func layers(adb: ADB, device: String, package: String) async throws -> [String] {
-        let output = try await adb.shell(device, "dumpsys SurfaceFlinger --list", timeout: 8)
+        let output = try await adb.samplingShell(device, "dumpsys SurfaceFlinger --list", timeout: 8)
         let names = output.split(separator: "\n").map(Self.layerName).filter {
             ownsLayer($0, package: package)
         }
@@ -224,15 +238,19 @@ actor Sampler: PollingSampler {
     }
 
     private func findFrameCandidates(in layers: [String]) async throws -> [FrameCandidate] {
-        let candidates = await withTaskGroup(of: FrameCandidate?.self) { group in
+        let candidates = try await withThrowingTaskGroup(of: FrameCandidate?.self) { group in
             for (rank, layer) in layers.prefix(6).enumerated() {
                 group.addTask {
-                    guard let times = try? await self.frameTimes(layer), let latest = times.last else { return nil }
-                    return FrameCandidate(rank: rank, layer: layer, times: times, latest: latest)
+                    do {
+                        let times = try await self.frameTimes(layer)
+                        guard let latest = times.last else { return nil }
+                        return FrameCandidate(rank: rank, layer: layer, times: times, latest: latest)
+                    } catch let failure as ADBIdentityError { throw failure }
+                    catch { return nil }
                 }
             }
             var results: [FrameCandidate] = []
-            for await result in group {
+            for try await result in group {
                 if let result { results.append(result) }
             }
             return results.sorted { $0.rank < $1.rank }
@@ -242,7 +260,7 @@ actor Sampler: PollingSampler {
     }
 
     private func frameTimes(_ layer: String) async throws -> [Int64] {
-        let output = try await adb.shell(device, "dumpsys SurfaceFlinger --latency \(ADB.quote(layer))", timeout: 6)
+        let output = try await adb.samplingShell(device, "dumpsys SurfaceFlinger --latency \(ADB.quote(layer))", timeout: 6)
         return Self.presentationTimes(output)
     }
 
@@ -257,9 +275,10 @@ actor Sampler: PollingSampler {
 
     func cpu() async -> Reading {
         do {
-            let output = try await adb.shell(device, "head -n 1 /proc/stat 2>/dev/null", timeout: 6)
+            let output = try await adb.samplingShell(device, "head -n 1 /proc/stat 2>/dev/null", timeout: 6)
             return CPUCounters.reading(output, baseline: &cpuBaseline)
         } catch {
+            if let failure = error as? ADBIdentityError { identityFailure = failure }
             cpuBaseline = nil
             return Reading(detail: error.localizedDescription)
         }
@@ -267,7 +286,7 @@ actor Sampler: PollingSampler {
 
     func power(temperature: Bool) async -> Reading {
         do {
-            let output = try await adb.shell(device, """
+            let output = try await adb.samplingShell(device, """
                 read -r uptime rest < /proc/uptime 2>/dev/null && echo "XPIN_BOOT=$uptime"
                 dumpsys battery 2>/dev/null
                 cur=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)
@@ -283,6 +302,7 @@ actor Sampler: PollingSampler {
             }
             return value
         } catch {
+            if let failure = error as? ADBIdentityError { identityFailure = failure }
             return Reading(detail: error.localizedDescription)
         }
     }
