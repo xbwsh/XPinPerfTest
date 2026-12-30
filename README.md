@@ -54,7 +54,7 @@ Android 和 Harmony 设备默认选中检测到的前台应用，确认包名即
 
 ## 版本信息
 
-点击左下角「设置」可切换外观、查看应用版本、更新渠道、内置 XPinCore 的版本和提交号，复制版本信息或检查本应用更新。XPinCore 随各自应用更新，两款软件可以使用不同的核心版本。核心版本的 `-dev` 表示构建来自标签之后的提交或包含本地修改。
+点击左下角「设置」可切换外观、查看应用版本、更新渠道、内置 XPinCore 的版本和提交号，复制版本信息。正式版还可检查本应用更新。XPinCore 随各自应用更新，两款软件可以使用不同的核心版本。核心版本的 `-dev` 表示构建来自标签之后的提交或包含本地修改。
 
 ## 设备连接诊断
 
@@ -163,7 +163,7 @@ open "/Applications/XPin PerfTest.app"
 
 ## 更新
 
-### 日常更新
+### 正式版更新
 
 在左下角「设置」中查看版本号，更新入口位于旁边。启动时静默检查，也可以点击「检查更新」。应用并行查询 [Gitee](https://gitee.com/xbwsh/XPinPerfTest) 和 [GitHub](https://github.com/xbwsh/XPinPerfTest)，展示两个通道的结果。选择版本号较高的版本。同版本且附件均完整时优先 Gitee，Gitee 缺件时使用 GitHub 的完整附件。如果新版没有适配本机的完整附件，弹窗会提供手动下载入口。
 
@@ -175,13 +175,13 @@ open "/Applications/XPin PerfTest.app"
 
 ### 打包与验证
 
-开发构建使用 `--dev`，显示 `-dev` 后缀，同版本正式版优先。打包脚本拒绝开发版，构建和打包都会校验 iPhone 组件与主程序的版本一致。运行 `./scripts/build-app.sh` 构建正式版后，可用 `./scripts/package-release.sh` 生成本机架构的 DMG、zip、SHA-256 和签名文件。Ed25519 私钥放在仓库外的 `~/.config/xpinperftest/update-signing-key.pem`，可通过 `XPIN_UPDATE_SIGNING_KEY` 指定。公钥内嵌在 [Updater.swift](Sources/XPinPerfTest/Updater.swift)。打包在临时目录完成，检查通过后才替换输出文件。
+正式版从干净的 `main` 构建，使用同级 XPinCore 的正式标签。打包脚本拒绝开发版，构建和打包都会校验 iPhone 组件与主程序的版本一致。运行 `./scripts/build-app.sh` 构建正式版后，可用 `./scripts/package-release.sh` 生成本机架构的 DMG、zip、SHA-256 和签名文件。Ed25519 私钥放在仓库外的 `~/.config/xpinperftest/update-signing-key.pem`，可通过 `XPIN_UPDATE_SIGNING_KEY` 指定。公钥内嵌在 [Updater.swift](Sources/XPinPerfTest/Updater.swift)。打包在临时目录完成，检查通过后才替换输出文件。
 
 发布时只上传 `dist/XPinPerfTest-*` 中对应版本和架构的四个文件。Gitee 发布令牌保存在 `~/.config/xpinperftest/gitee-token`。
 
 `./scripts/publish-gitee.sh <版本> --check` 仅离线检查发布文件。实际发布用 `./scripts/publish-gitee.sh <版本> "<更新说明>" --attach`，令牌可放在 `~/.config/xpinperftest/gitee-token`。脚本先核验本地文件，再读取线上状态。只补齐缺失附件，遇到同名内容不同或无法核对时停止，不会先删除远端附件。
 
-双平台发布时先发 GitHub，最后运行 Gitee 发布脚本并带上 `--attach`。确认附件齐全后，脚本会从当前源码构建本应用的开发版并同步到 `/Applications`，保留 `dist/` 下的正式版。离线校验、仅创建发布页或上传失败均不会触发同步。仅发 GitHub 或同步失败时，可单独运行 `./scripts/build-app.sh --sync-dev`。已运行的应用重新打开后生效。
+正式发布标签必须指向当前 `main`。双平台发布时先用 `./scripts/publish-github.sh <版本> --publish "<更新说明>"` 发布 GitHub，再用 Gitee 脚本上传附件。发布脚本不会替换本机应用。完成后运行 `git xpin dev` 回到开发分支，需要更新本机应用时再执行 `git xpin install`。
 
 ## 设备连接
 
@@ -415,6 +415,12 @@ XPin PerfTest 使用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识
 ## iPhone 无线发现验证
 
 可选测试 `cargo test --manifest-path ios/Cargo.toml --locked device::tests::paired_bonjour -- --ignored --exact` 需要已信任且在 Wi-Fi 广播的 iPhone。默认从系统列表获取候选设备。系统未列出手机时，可仅为这次测试设置 `XPIN_TEST_IOS_UDID` 指定一台已信任设备。测试仍需通过真实无线连接和身份核对，设备标识请勿提交到仓库。
+
+## 开发与正式版
+
+日常开发使用三个仓库的 `dev` 分支。首次使用或快捷命令更新后，在同级 XPinCore 的 `dev` 运行 `./xpin.sh setup`。可在任一仓库用 `git xpin status` 查看版本，用 `git xpin main` 和 `git xpin dev` 一起切换三个仓库。切换只改变源码，未提交的改动会阻止切换。已验证的开发提交用 `git xpin sync` 同步到 GitHub 和 Gitee。
+
+开发版显示 `-dev`，在设置中可核对应用和核心库提交。开发版不检查或安装正式版更新。用 `./scripts/build-app.sh --sync-dev` 更新本机这一款，用 `git xpin install` 更新两款。需要试用正式版时，`git xpin preview perf` 会核验本地已有的四个发布文件并打开 DMG。先退出同名应用，再从磁盘映像试用，两种版本共用本机记录。只有明确要求正式发布时才合并到 `main`。详见 [XPinCore 分支说明](https://github.com/xbwsh/XPinCore/blob/dev/README.md#开发分支与正式分支)。
 
 ## 构建时依赖 XPinCore
 

@@ -74,52 +74,58 @@ struct Dashboard: View {
                     ConnectionDiagnosticsButton(empty: center.hasSearched && !center.refreshing && center.connected.isEmpty && center.discoveredDevices.isEmpty,
                                                 snapshot: center.diagnostics)
                     Spacer(minLength: 2)
-                    Button {
-                        Task { await handleUpdateButton() }
-                    } label: {
-                        if preparingUpdate {
-                            HStack(spacing: 5) {
-                                if let progress = updateProgress {
-                                    ProgressView(value: progress)
-                                        .progressViewStyle(.linear)
-                                        .frame(minWidth: 24, maxWidth: 54)
-                                    Text("\(Int((progress * 100).rounded()))%")
-                                        .font(.system(.caption, design: .monospaced))
-                                } else {
-                                    ProgressView().controlSize(.small)
-                                    Text("更新中").help(preparingStage)
+                    if UpdateService.isDevelopment {
+                        Label("开发版", systemImage: "hammer")
+                            .font(.caption).foregroundStyle(XPin.muted)
+                            .help("开发版通过本机源码更新")
+                    } else {
+                        Button {
+                            Task { await handleUpdateButton() }
+                        } label: {
+                            if preparingUpdate {
+                                HStack(spacing: 5) {
+                                    if let progress = updateProgress {
+                                        ProgressView(value: progress)
+                                            .progressViewStyle(.linear)
+                                            .frame(minWidth: 24, maxWidth: 54)
+                                        Text("\(Int((progress * 100).rounded()))%")
+                                            .font(.system(.caption, design: .monospaced))
+                                    } else {
+                                        ProgressView().controlSize(.small)
+                                        Text("更新中").help(preparingStage)
+                                    }
                                 }
+                            } else if checkingUpdate {
+                                HStack(spacing: 4) {
+                                    ProgressView().controlSize(.small)
+                                    Text("检查中")
+                                }
+                            } else if let prepared = pendingPrepared {
+                                UpdateVersionLabel(action: "安装", version: prepared.release.version)
+                            } else if let release = availableRelease {
+                                UpdateVersionLabel(action: "更新", version: release.version)
+                            } else {
+                                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
                             }
-                        } else if checkingUpdate {
-                            HStack(spacing: 4) {
-                                ProgressView().controlSize(.small)
-                                Text("检查中")
-                            }
-                        } else if let prepared = pendingPrepared {
-                            UpdateVersionLabel(action: "安装", version: prepared.release.version)
-                        } else if let release = availableRelease {
-                            UpdateVersionLabel(action: "更新", version: release.version)
-                        } else {
-                            Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
                         }
+                        .buttonStyle(.plain).foregroundStyle(accent).lineLimit(1)
+                        .font(.caption)
+                        .disabled(checkingUpdate || preparingUpdate)
+                        .help("检查 Gitee 和 GitHub 上的最新版本")
+                        .popover(isPresented: $showUpdatePopover, arrowEdge: .top) {
+                            updateResultPopover
+                        }
+                        Button {
+                            chooseLocalUpdate()
+                        } label: {
+                            Image(systemName: "folder").frame(width: 22, height: 24).contentShape(Rectangle())
+                                .accessibilityLabel("从文件更新…")
+                        }
+                        .buttonStyle(.plain).foregroundStyle(accent).lineLimit(1)
+                        .font(.caption)
+                        .disabled(checkingUpdate || preparingUpdate)
+                        .help("选择已下载的更新 zip（同目录需有同名 .sig 签名文件）")
                     }
-                    .buttonStyle(.plain).foregroundStyle(accent).lineLimit(1)
-                    .font(.caption)
-                    .disabled(checkingUpdate || preparingUpdate)
-                    .help("检查 Gitee 和 GitHub 上的最新版本")
-                    .popover(isPresented: $showUpdatePopover, arrowEdge: .top) {
-                        updateResultPopover
-                    }
-                    Button {
-                        chooseLocalUpdate()
-                    } label: {
-                        Image(systemName: "folder").frame(width: 22, height: 24).contentShape(Rectangle())
-                            .accessibilityLabel("从文件更新…")
-                    }
-                    .buttonStyle(.plain).foregroundStyle(accent).lineLimit(1)
-                    .font(.caption)
-                    .disabled(checkingUpdate || preparingUpdate)
-                    .help("选择已下载的更新 zip（同目录需有同名 .sig 签名文件）")
                 }
                 .xpinSidebarTools()
             }
@@ -170,6 +176,7 @@ struct Dashboard: View {
         }
         .task {
             guard automaticTasks else { return }
+            guard !UpdateService.isDevelopment else { return }
             await Task.detached(priority: .utility) { UpdateInstaller.pruneDownloads() }.value
             let log = UpdateTransaction.failureLog
             if let error = try? String(contentsOf: log, encoding: .utf8) {

@@ -2050,6 +2050,12 @@ struct Regression {
     }
 
     static func releases() throws {
+        for flag in ["draft", "prerelease"] {
+            let data = try JSONSerialization.data(withJSONObject: ["tag_name": "v0.2.19", flag: true])
+            for gitee in [false, true] {
+                try require((try? UpdateService.parseRelease(data, gitee: gitee)) == nil, "non-public release accepted")
+            }
+        }
         func release(_ site: String, _ version: String, complete: Bool) throws -> UpdateRelease {
             let base = "XPinPerfTest-\(version)-arm64.zip"
             let names = complete ? [base, base + ".sig", base + ".sha256"] : [base]

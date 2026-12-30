@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 app="dist/XPinPerfTest.app"
+bash ../XPinCore/check-release.sh "$PWD" --package "$app"
 if [ ! -d "$app" ]; then
     echo "先运行 ./scripts/build-app.sh 构建应用" >&2
     exit 1

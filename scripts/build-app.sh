@@ -14,8 +14,12 @@ case "${1:-}" in
     "") channel=release ;;
     *) echo "用法：$0 [--dev|--sync-dev|--local-dev]" >&2; exit 1 ;;
 esac
-./scripts/build-app-catalog.sh
+if [[ "$channel" == release ]]; then
+    bash ../XPinCore/check-release.sh "$PWD"
+fi
 source ../XPinCore/build-output.sh
+revision=$(xpin_source_revision)
+./scripts/build-app-catalog.sh
 xpin_prepare_dist
 work=$(mktemp -d "$PWD/dist/.xpin-build.XXXXXXXX")
 dest="dist/XPinPerfTest.app"
@@ -103,6 +107,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 /usr/bin/plutil -insert XPinBuildChannel -string "$channel" "$app/Contents/Info.plist"
+/usr/bin/plutil -insert XPinSourceRevision -string "$revision" "$app/Contents/Info.plist"
 ./scripts/check-ios.sh "$app"
 bash ../XPinCore/version-resource.sh "$app"
 codesign --force --sign - "$app"
@@ -113,7 +118,7 @@ if [[ "${1:-}" == --local-dev ]]; then
     xcrun swift "$core_dir/install-dev.swift" "$app" "$PWD/.build/Local.noindex"
     exit 0
 fi
-# After publishing, install from staging and keep the release bundle and symbols intact.
+# Install from staging, leaving the release bundle and symbols intact.
 if [[ "${1:-}" == --sync-dev ]]; then
     xcrun swift "$core_dir/install-dev.swift" "$app"
     exit 0
