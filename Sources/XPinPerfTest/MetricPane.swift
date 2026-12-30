@@ -331,7 +331,7 @@ struct MetricPane: View {
             }
         }
         let stats = interaction.selection.map { MetricSummary(monitor.history.samples(in: $0), metric: key) }
-        let peak = monitor.history.lazy.compactMap { $0[keyPath: key].value }.max() ?? 60
+        let peak = monitor.history.lazy.compactMap { $0.chartValue(for: key) }.max() ?? 60
         return MetricChart(height: height, title: metric.rawValue,
                     symbol: metric == .temperature ? "thermometer.medium" : "waveform.path",
                     unit: unit, color: metric == .temperature ? .pink : .orange,

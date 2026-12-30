@@ -12,6 +12,18 @@ struct ChartPoint: Identifiable, Sendable {
 }
 
 extension Sample {
+    // Keep provisional values out of summaries, selections and exports.
+    func chartPreview(for metric: KeyPath<Sample, Reading>) -> Double? {
+        guard wirelessGap != true, delivery?.disconnected != true else { return nil }
+        if metric == \.lowFPS { return lowPreview }
+        if metric == \Sample.[OptionalMetric.lowTail] { return tailPreview }
+        return nil
+    }
+
+    func chartValue(for metric: KeyPath<Sample, Reading>) -> Double? {
+        self[keyPath: metric].value ?? chartPreview(for: metric)
+    }
+
     func missingMetricLabel(for metric: KeyPath<Sample, Reading>) -> String {
         if wirelessGap == true || delivery?.disconnected == true { return "断开" }
         if metric == \.lowFPS, let count = pendingLowIntervals {
@@ -98,7 +110,7 @@ extension Array where Element == Sample {
             if let last = endpoint, !sample.sameFrameSegment(as: last) || sample.fps.layer != last.fps.layer {
                 interrupted = true
             }
-            guard let value = sample[keyPath: metric].value, value.isFinite else {
+            guard let value = sample.chartValue(for: metric), value.isFinite else {
                 previous = nil
                 return nil
             }

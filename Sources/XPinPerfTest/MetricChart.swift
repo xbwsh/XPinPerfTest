@@ -24,7 +24,8 @@ struct MetricChart: View {
         let plot = MetricPlot(title: title, unit: unit, color: color, samples: samples,
                               metric: metric, revision: revision, axis: axis, visible: visible, ticks: ticks)
         let intervalLow = selection != nil && metric == \.lowFPS
-        let displayValue = intervalLow ? selectedLow : (selection != nil ? stats?.average : currentValue)
+        let preview = selection == nil ? samples.last?.chartPreview(for: metric) : nil
+        let displayValue = intervalLow ? selectedLow : (selection != nil ? stats?.average : currentValue ?? preview)
 
         VStack(alignment: .leading, spacing: height < 190 ? 5 : 9) {
             HStack(spacing: 6) {
@@ -34,11 +35,11 @@ struct MetricChart: View {
                     Text(selectedLow == nil ? "选区需 100 个帧间隔" : "选区")
                         .font(.caption).foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.8)
                         .help("选区内累计至少 100 个有效帧间隔后才能计算 1% Low。")
-                } else if metric == \.lowFPS, samples.first?.pendingLowIntervals != nil {
-                    Text("累计 100 个帧间隔后显示")
+                } else if preview != nil, let last = samples.last {
+                    Text("暂估 · " + last.missingMetricLabel(for: metric))
                         .font(.caption).foregroundStyle(muted).lineLimit(1).minimumScaleFactor(0.8)
                         .layoutPriority(-1)
-                        .help("1% Low 从保留的第一条采样重新累计。剪掉开头后，时间和累计进度都会从头计算。")
+                        .help("从保留的第一条采样重新累计。1% Low 不足 100 个、0.1% Low 不足 1000 个有效间隔时，曲线用最慢一帧暂估，不计入汇总。")
                 } else if let stats {
                     let coverage = stats.count < stats.total ? " · 有效 \(stats.count)/\(stats.total)" : ""
                     Text("选区\(coverage)")

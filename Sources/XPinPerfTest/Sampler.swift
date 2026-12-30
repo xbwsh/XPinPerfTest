@@ -83,6 +83,8 @@ struct Sample: Identifiable, Codable, Sendable {
     var originalSeconds: Double?
     var pendingLowIntervals: Int?
     var pendingTailIntervals: Int?
+    var lowPreview: Double?
+    var tailPreview: Double?
 
     func sameFrameSegment(as previous: Sample) -> Bool {
         fpsRevision == previous.fpsRevision && frameSegment == previous.frameSegment
@@ -714,6 +716,12 @@ struct SlowFrames: Sendable {
             slow.insert(promoted)
             sum += promoted
         }
+    }
+
+    // Before the first full percentile, ceil(N / divisor) is one frame.
+    var previewFPS: Double? {
+        guard intervalCount < divisor, sum > 0 else { return nil }
+        return 1_000_000_000 / Double(sum)
     }
 
     var lowFPS: Double? {

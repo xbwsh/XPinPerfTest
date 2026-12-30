@@ -109,6 +109,7 @@ struct RecordingTimeline: Sendable {
         var sample = raw
         sample.originalSeconds = raw.id > visible.count ? raw.seconds - originals[0].seconds : nil
         sample.pendingLowIntervals = nil
+        sample.lowPreview = nil
         sample.power = raw.power.scaledPower(dualCell: dualCell)
         if let previous = visible.last {
             sample.followsCut = previous.id + 1 != raw.id
@@ -135,6 +136,7 @@ struct RecordingTimeline: Sendable {
                 sample.lowFPS = Reading(value: low, detail: "全程累计 · 最慢 1% 帧间隔")
             } else {
                 sample.pendingLowIntervals = slowFrames.intervalCount
+                sample.lowPreview = slowFrames.previewFPS
                 sample.lowFPS = Reading(detail: "已累计 \(slowFrames.intervalCount)/\(SlowFrames.onePercent) 个有效帧间隔")
             }
         } else if canUndo, raw.lowFPS.value != nil {
@@ -166,6 +168,7 @@ struct RecordingTimeline: Sendable {
         sample.jankCount = janks
         sample.extraValues = nil
         sample.pendingTailIntervals = nil
+        sample.tailPreview = nil
         guard !derived.isEmpty, sample.wirelessGap != true else { return }
         if needsDistribution { times.sort() }
         var values: [String: Double] = [:]
@@ -175,6 +178,7 @@ struct RecordingTimeline: Sendable {
                 values[metric.rawValue] = tail.lowFPS
                 if raw.frameIntervalsNS != nil, tail.intervalCount < SlowFrames.oneTenthPercent {
                     sample.pendingTailIntervals = tail.intervalCount
+                    sample.tailPreview = tail.previewFPS
                 }
             case .jank where judged: values[metric.rawValue] = Double(janks)
             case .bigJank where judged: values[metric.rawValue] = Double(big)

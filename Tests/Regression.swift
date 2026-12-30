@@ -1135,6 +1135,7 @@ struct Regression {
             var row = Sample(id: id, seconds: Double(id), fps: id == 0 ? Reading(detail: "无帧") : reading,
                              fpsRevision: 0, cpu: .disabled, power: Reading(value: 1.4, detail: ""),
                              frameIntervalsNS: Array(repeating: 16_666_667, count: count))
+            if id == 1 { row.frameIntervalsNS?[0] = 50_000_000 }
             row.thermalPeaks = [41 + Double(id) * 0.1]
             timeline.append(row)
         }
@@ -1154,6 +1155,13 @@ struct Regression {
         try require(tick.first(where: { $0.kind == .tick })?.tickTime == 0, "zero label lost its time")
         try require(timeline.apply(.delete(0...0)) == 1, "single missing timestamp survived deletion")
         let first = timeline.visible[0]
+        for key: KeyPath<Sample, Reading> in [\.lowFPS, \Sample.[OptionalMetric.lowTail]] {
+            let point = timeline.visible.chartPoints(for: key).first
+            try require(rows[0].chartValue(for: key) == nil && point?.seconds == 0 && point?.value == 20 &&
+                        first.chartPreview(for: key) == 20, "Low preview must start at the first retained frame batch")
+        }
+        try require(timeline.selectionLow(timeline.visible[0...0]) == nil &&
+                    timeline.visible[1].lowPreview == nil, "preview leaked into official Low")
         try require(first.id == 1 && first.seconds == 0 && first.originalSeconds == 1 &&
                     first.fps.value == 60 && first.power.value == 1.4 &&
                     first.thermalPeaks == rows[1].thermalPeaks && first.lowFPS.value == nil &&
@@ -1163,6 +1171,8 @@ struct Regression {
         try require(timeline.apply(.delete(0...0)) == 1 && timeline.visible.first?.id == 2 &&
                     timeline.visible[0].pendingLowIntervals == 59 && timeline.visible[0].originalSeconds == 2,
                     "second cut failed to restart Low or preserve original time")
+        try require(abs((timeline.visible[0].lowPreview ?? 0) - 60) < 0.001 &&
+                    timeline.visible[0].tailPreview == timeline.visible[0].lowPreview, "removed slow frame leaked into preview")
         try require(timeline.apply(.undo) == 1 && timeline.apply(.undo) == 1 &&
                     timeline.visible.map(\.id) == rows.map(\.id) && timeline.visible[0].fps.value == nil &&
                     timeline.visible.map(\.thermalPeaks) == rows.map(\.thermalPeaks) &&

@@ -25,8 +25,9 @@ struct ChartHover: View {
                             let time = plot.visible.time(at: position.x)
                             let sample = cursor.sample(in: plot.samples, visible: plot.visible)
                             let x = size.width * plot.visible.fraction(at: sample?.seconds ?? time)
-                            let value = sample?[keyPath: plot.metric].value.flatMap { $0.isFinite ? $0 : nil }
-                            let reason = value == nil ? sample?.missingMetricLabel(for: plot.metric) ?? "无采样" : ""
+                            let value = sample?.chartValue(for: plot.metric).flatMap { $0.isFinite ? $0 : nil }
+                            let reason = value == nil ? sample?.missingMetricLabel(for: plot.metric) ?? "无采样"
+                                : (sample?.chartPreview(for: plot.metric) == nil ? "" : "暂估")
                             marker(x: x, value: value, size: size)
                                 .transition(.identity)
                             annotation(time: sample?.seconds ?? time, original: sample?.originalSeconds,
@@ -85,6 +86,7 @@ struct ChartHover: View {
                 Text(fps ? "FPS" : plot.title)
                 Spacer(minLength: 2)
                 if let value {
+                    if !reason.isEmpty { Text(reason).foregroundStyle(muted) }
                     Text(verbatim: plot.format(value)).fontWeight(.bold)
                     if !fps { Text(plot.unit).font(.system(size: 10)).foregroundStyle(muted) }
                 } else {
