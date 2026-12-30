@@ -738,7 +738,7 @@ extension Regression {
         wifi.stop()
         try require(!wifi.followsForeground && wifi.harmonyForegroundTarget == nil && wifi.package == game,
                     "HDC focus changed a stopped recording")
-        await wifi.export(format: .legacy) { _ in work.appendingPathComponent("harmony.xlsx") }
+        await wifi.export(format: .report) { _ in work.appendingPathComponent("harmony.xlsx") }
         try require(!wifi.hasUnexportedChanges && wifi.exportRecording.platform == "Harmony" &&
                     SampleExcelExporter.suggestedFilename(for: wifi.exportRecording).contains("-Harmony-"), "HDC Excel metadata")
         wifi.selectedRange = 0...wifi.recordingDuration

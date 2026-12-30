@@ -1412,7 +1412,7 @@ struct Regression {
         let report = SampleRecording(platform: "Android", device: "Phone", deviceModel: "", osVersion: "",
                                      application: "Game", appVersion: "", bundleID: "org.test.app",
                                      startedAt: start, samples: kept, dualCell: session.dualCell, removedCount: session.removedCount)
-        try SampleExcelExporter.workbookData(for: report).write(to: work.appendingPathComponent("edited.xlsx"))
+        try FrameExport.report.write(report, to: work.appendingPathComponent("edited.xlsx"))
         var live = session
         live.append(tick(6))
         session.apply(.delete(1...2)) // Crosses the earlier splice.
@@ -1615,7 +1615,7 @@ struct Regression {
         await apple.export(to: work)
         try require(apple.hasUnexportedChanges && apple.exportMessage.hasPrefix("导出失败"),
                     "failed write marked as exported")
-        await apple.export(format: .legacy) { _ in work.appendingPathComponent("report.xlsx") }
+        await apple.export(format: .report) { _ in work.appendingPathComponent("report.xlsx") }
         try require(apple.exportMessage.hasPrefix("已导出") && !apple.hasUnexportedChanges &&
                     center.unexported.first === android, "async export")
         apple.dualCell = true

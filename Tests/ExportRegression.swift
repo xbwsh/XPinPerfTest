@@ -55,7 +55,7 @@ extension Regression {
             return SampleExcelExporter.suggestedFilename(for: recording, format: format)
         }
 
-        for format in [FrameExport.report, .full, .legacy] {
+        for format in [FrameExport.report, .full] {
             let file = name("Android", " 一加 15 ", "PLK110", "Android 16 (A/B)", format: format)
             try require(file == "XPinPerfTest-Android-一加 15-Android 16 (A-B)-王者荣耀-20261230-134815.xlsx",
                         "Excel filename must include the marketing name and safe OS build: \(file)")
@@ -90,49 +90,14 @@ extension Regression {
         let read = try AnalysisImport.read(work.appendingPathComponent("edited.xlsx"), kind: .performance)
         try require(read.traces[.power]?.first?.value == 2.468 && read.traces[.power]?[2].link == .gap,
                     "analysis must not rescale dual-cell readings or bridge a cut")
-        let legacy = try AnalysisImport.read(work.appendingPathComponent("report.xlsx"), kind: .performance)
-        try require(AnalysisSummary(legacy).low == 48 && AnalysisSummary(legacy, range: 0...0.5).low == nil,
-                    "legacy cumulative Low is only valid for the complete report")
+        let compact = try AnalysisImport.read(work.appendingPathComponent("report.xlsx"), kind: .performance)
+        let expectedLow = 1_000_000_000.0 / 20_833_333 // bridge.swift frame interval in ns
+        try require(abs((AnalysisSummary(compact).low ?? 0) - expectedLow) < 1e-8 &&
+                    AnalysisSummary(compact, range: 0...0.5).low == nil,
+                    "compact cumulative Low is only valid for the complete report")
         let hp = try AnalysisImport.read(work.appendingPathComponent("harmony.xlsx"), kind: .performance)
-        try require(hp.title == "华为 测试机" && hp.traces[.fps]?.first?.value == 120, "Harmony import")
-        let raw = try await Workbook(work.appendingPathComponent("report.xlsx"))
-        try require(
-            raw.cells["B1"] == "A&B 游戏" && raw.cells["G1"]?.hasPrefix("XPinPerfTest") == true
-                && raw.cells["D1"] == "com.example.my-game", "Excel metadata and escaping")
-        try require(raw.number("C13") == 1_700_000_000_000 && raw.number("B14") == 1000, "Excel clocks")
-        try require(raw.number("AX13") == 2300 && raw.cells["AX14"] == nil, "Excel power units and gaps")
-        try require(
-            ["J9", "I13", "I14"].allSatisfy { raw.number($0) == 48 } && raw.cells["G14"] == nil
-                && raw.number("Q14") == 16, "Excel missing FPS and cumulative Low")
-        try require(raw.number("A9") == 60 && raw.number("G13") == 60 && raw.cells["A16"] == "Summary", "Excel summary")
-        let edited = try await Workbook(work.appendingPathComponent("edited.xlsx"))
-        try require(
-            edited.cells["F13"] == "双电芯 ×2 · 已删除 2 条采样" && edited.cells["F15"] == "剪辑接点"
-                && edited.cells["AX13"] == "2468.00", "Excel edited annotations")
-        try require(["AX13", "AG9", "AX19", "AX20"].allSatisfy { edited.styles[$0] == "2" }, "Excel power precision")
-        try require(
-            edited.number("A15") == 3 && edited.number("B15") == 2000 && edited.number("C15") == 1_700_000_004_000,
-            "Excel splice times")
-        try require(
-            ["A9", "J9", "I15"].allSatisfy { edited.number($0) == 60 } && edited.cells["I14"] == nil, "Excel edited FPS"
-        )
-        try require(
-            ["AG9", "AX13", "AX20"].allSatisfy { edited.number($0) == 2468 } && edited.cells["AX16"] == nil
-                && edited.cells["A18"] == "Summary" && edited.number("Q19") == 24, "Excel edited power")
-        let harmony = try await Workbook(work.appendingPathComponent("harmony.xlsx"))
-        try require(
-            harmony.cells["B1"] == "示例游戏" && harmony.cells["C1"] == "1.2.3"
-                && harmony.cells["D1"] == "com.example.game.hw", "Harmony Excel app")
-        try require(
-            harmony.cells["A5"] == "华为 测试机" && harmony.cells["B5"] == "DEV-01"
-                && harmony.cells["C5"]?.contains("HarmonyOS 7.0.0") == true, "Harmony Excel device")
-        try require(
-            harmony.cells["G13"] == nil && harmony.cells["Q13"] == nil
-                && ["G14", "A9", "J9"].allSatisfy { harmony.number($0) == 120 }, "Harmony Excel FPS")
-        try require(
-            harmony.number("Q14") == 40 && harmony.number("AX13") == 4400 && harmony.number("AG9") == 4400,
-            "Harmony Excel power")
-        print("PASS: Excel app metadata, clocks, actual frames, 1% Low, CPU, discharge, edit and precision")
+        try require(hp.title == "华为 测试机" && abs((hp.traces[.fps]?.first?.value ?? 0) - 120) < 0.001, "Harmony import")
+        print("PASS: native Excel import, 1% Low, dual-cell, edits and Harmony")
     }
 
     static func nativeWorkbooks(_ work: URL) async throws {
@@ -233,51 +198,29 @@ extension Regression {
         let record = Monitor.restored(saved)
         record.store = store
         try require(record.recordedThermalDeviceName == "测试机 #2", "thermal replay lost the original phone label")
-        for format in [FrameExport.report, .full, .legacy] {
+        for format in [FrameExport.report, .full] {
             let path = work.appendingPathComponent("temperature-\(format).xlsx")
             await record.export(format: format) { _ in path }
             let book = try await Workbook(path)
-            if format != .legacy {
-                let samples = try await Workbook(path, sheet: 2)
-                let first = "温枪 · 主板 & 镜头 最高温[℃]", second = "温枪 · 背面<右> 最高温[℃]"
-                try require(samples.metric(first, row: 6) == 33.15 && samples.metric(second, row: 6) == 40.5 &&
-                            samples.value(first, row: 7) == nil && samples.value(second, row: 7) == nil &&
-                            samples.metric(first, row: 8) == -5.25 && samples.metric(second, row: 8) == 42.35 &&
-                            samples.metric(first, row: 9) == 32.5 && samples.metric(second, row: 9) == 41.25 &&
-                            samples.metric("电池温度 [℃]", row: 7) == 28 && samples.metric("整机功耗 [W]", row: 7) == 2.5 &&
-                            samples.metric("测试用时 [s]", row: 7) == 1 && samples.metric("帧率 [FPS]", row: 7) == 60 &&
-                            samples.value("采样标记", row: 7)?.contains("剪辑接点") == true, "native temperature, cut and multiplier")
-                for (label, maximum) in [(first, 33.15), (second, 42.35)] {
-                    let row = book.cells.first { $0.value == label }?.key.dropFirst() ?? ""
-                    try require(book.number("F" + row) == maximum, "temperature maximum includes deleted sample")
-                }
-                continue
+            let samples = try await Workbook(path, sheet: 2)
+            let first = "温枪 · 主板 & 镜头 最高温[℃]", second = "温枪 · 背面<右> 最高温[℃]"
+            try require(samples.metric(first, row: 6) == 33.15 && samples.metric(second, row: 6) == 40.5 &&
+                        samples.value(first, row: 7) == nil && samples.value(second, row: 7) == nil &&
+                        samples.metric(first, row: 8) == -5.25 && samples.metric(second, row: 8) == 42.35 &&
+                        samples.metric(first, row: 9) == 32.5 && samples.metric(second, row: 9) == 41.25 &&
+                        samples.metric("电池温度 [℃]", row: 7) == 28 && samples.metric("整机功耗 [W]", row: 7) == 2.5 &&
+                        samples.metric("测试用时 [s]", row: 7) == 1 && samples.metric("帧率 [FPS]", row: 7) == 60 &&
+                        samples.value("采样标记", row: 7)?.contains("剪辑接点") == true, "native temperature, cut and multiplier")
+            for (label, maximum) in [(first, 33.15), (second, 42.35)] {
+                let row = book.cells.first { $0.value == label }?.key.dropFirst() ?? ""
+                try require(book.number("F" + row) == maximum, "temperature maximum includes deleted sample")
             }
-            try require(book.cells["BD12"] == "Voltage1[mV]" && book.cells["BE12"] == "温枪 · 主板 & 镜头 最高温[℃]" &&
-                        book.cells["BF12"] == "温枪 · 背面<右> 最高温[℃]" && book.cells["BG12"] == nil &&
-                        book.cells["BE18"] == book.cells["BE12"] && book.cells["BF18"] == book.cells["BF12"],
-                        "temperature columns must be the final pair in both Excel headers")
-            try require(book.number("B14") == 1000 && book.number("C14") == 1_700_000_002_000 &&
-                        book.number("G14") == 60 && book.number("AX14") == 2500 &&
-                        book.number("AU14") == nil,
-                        "thermal export changed FPS, battery temperature, correction or original clocks")
-            try require(book.number("BE13") == 33.15 && book.number("BF13") == 40.5 &&
-                        book.cells["BE14"] == nil && book.cells["BF14"] == nil &&
-                        book.number("BE15") == -5.25 && book.number("BF15") == 42.35 &&
-                        book.number("BE16") == 32.5 && book.number("BF16") == 41.25 &&
-                        book.number("BE20") == 33.15 && book.number("BF20") == 42.35,
-                        "thermal peaks moved across a cut, filled a gap or included a deleted maximum")
         }
         await record.undoDeletion()
         record.dualCell = false
         let restored = record.exportRecording
-        try require(restored.samples.map(\.thermalPeaks) == peaks && restored.thermalRegionNames == regions &&
-                    SampleExcelExporter.columnWidths(for: restored).count == 58,
+        try require(restored.samples.map(\.thermalPeaks) == peaks && restored.thermalRegionNames == regions,
                     "undo or changing power lost the original temperature columns")
-        let plain = SampleRecording(platform: "Android", device: "测试机", deviceModel: "", osVersion: "",
-                                    application: "测试应用", appVersion: "", bundleID: "", startedAt: start, samples: [])
-        try require(try SampleExcelExporter.sheetRows(for: plain)[11].count == 56 &&
-                    SampleExcelExporter.columnWidths(for: plain).count == 56, "unbound recording inherited temperature fields")
         print("PASS: region peaks across all Excel formats, gaps, cuts, undo and saved history")
     }
 }

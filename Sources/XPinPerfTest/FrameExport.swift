@@ -4,7 +4,6 @@ import XPinCore
 enum FrameExport: String, CaseIterable, Sendable {
     case report = "精简 Excel（概览与采样明细）"
     case full = "详细 Excel（含逐帧与诊断）"
-    case legacy = "兼容 Excel（Data_v4 单表）"
     case csv = "逐帧 CSV"
 
     var fileExtension: String { self == .csv ? "csv" : "xlsx" }
@@ -15,10 +14,6 @@ enum FrameExport: String, CaseIterable, Sendable {
     }
 
     func write(_ rec: SampleRecording, to url: URL, pageSize: Int = 1_048_574) throws {
-        if self == .legacy {
-            try SampleExcelExporter.workbookData(for: rec).write(to: url, options: .atomic)
-            return
-        }
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent().appendingPathComponent(".xpin-" + UUID().uuidString)
         try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -101,7 +96,7 @@ enum FrameExport: String, CaseIterable, Sendable {
             names.append(PerformanceReport.frames + (i == 0 ? "" : "_\(i+1)"))
         }
         var types = X.contentTypes, rels = X.workbookRelationships
-        var book = X.workbook.replacingOccurrences(of: "name=\"all\"", with: "name=\"\(PerformanceReport.overview)\"")
+        var book = X.workbook
         for (offset, name) in names.enumerated() {
             let id = offset + 2
             let sheet = "worksheets/sheet\(id).xml"

@@ -559,7 +559,7 @@ final class Monitor: ObservableObject, Identifiable {
 
     var targetPackage: String { package.trimmingCharacters(in: .whitespacesAndNewlines) }
     var recordingDuration: Double { unloaded?.duration ?? history.recordingDuration }
-    /// Whole-recording global 1% Low, matching PerfDog's summary value (J9):
+    /// Whole-recording global 1% Low:
     /// the last sample's cumulative 1% Low over all frame intervals collected
     /// across retained segments, excluding gaps between sources.
     var summaryLowFPS: Reading? { history.cumulativeLow }
