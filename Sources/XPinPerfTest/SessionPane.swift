@@ -19,6 +19,7 @@ struct CompactControlHeights: PreferenceKey, Equatable {
 struct SessionPane: View {
     @ObservedObject var center: DeviceCenter
     @ObservedObject var monitor: Monitor
+    let openThermal: (ThermalRecord?) -> Void
     var showBoard: (() -> Void)?
     var expand: (() -> Void)?
     var columnWidth: CGFloat = 354
@@ -105,14 +106,19 @@ struct SessionPane: View {
     private var titleBar: some View {
         let device = monitor.device
         let inline = compact && columnWidth >= 640
-        let layout = inline ? AnyLayout(HStackLayout(spacing: 12))
-                            : AnyLayout(VStackLayout(alignment: .leading, spacing: compact ? 5 : 7))
+        // Allow for both replay and capture without squeezing the model or OS.
+        let stackActions = !compact && columnWidth < (showBoard == nil ? 820 : 920)
+        let header = stackActions ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                                  : AnyLayout(HStackLayout(spacing: compact ? 8 : 10))
+        let layout = inline || stackActions ? AnyLayout(HStackLayout(spacing: 12))
+                                            : AnyLayout(VStackLayout(alignment: .leading, spacing: compact ? 5 : 7))
         let system = device.systemLabel
         let shortSystem = system.range(of: " (").map { String(system[..<$0.lowerBound]) } ?? system
-        let status = monitor.isArchived ? "历史记录" : monitor.connection == .offline ? "已断开" :
+        let issue = center.harmonyLinkIssue(for: monitor)
+        let status = issue?.label ?? (monitor.isArchived ? "历史记录" : monitor.connection == .offline ? "已断开" :
             monitor.connection == .checking ? "检测中" :
-            monitor.running ? "监控中" : monitor.history.isEmpty ? "待采集" : "已停止"
-        let color = monitor.isArchived || monitor.connection == .checking ? muted :
+            monitor.running ? "监控中" : monitor.history.isEmpty ? "待采集" : "已停止")
+        let color = issue != nil ? warningColor : monitor.isArchived || monitor.connection == .checking ? muted :
             monitor.connection == .offline ? warningColor : monitor.running ? accent : muted
         let badge = HStack(spacing: 5) {
             StatusDot(live: monitor.running && monitor.connection == .online)
@@ -121,17 +127,22 @@ struct SessionPane: View {
         .foregroundStyle(color).padding(.horizontal, 9).frame(height: 22)
         .background(color.opacity(0.1), in: Capsule())
         .fixedSize()
-        return HStack(spacing: compact ? 8 : 10) {
+        return header {
             layout {
                 HStack(spacing: compact ? 8 : 10) {
                     Text(center.displayName(for: device))
                         .font(.system(size: compact ? 17 : 23, weight: .semibold)).lineLimit(1)
                         .minimumScaleFactor(compact ? 0.82 : 1)
                         .truncationMode(compact ? .tail : .middle).help(center.displayLabel(for: device))
-                    if !compact || inline { badge }
+                    if compact && !inline {
+                        Spacer(minLength: 0)
+                        thermalButtons
+                    } else {
+                        badge
+                    }
                 }
                 .frame(minHeight: compact ? 22 : nil, alignment: .leading)
-                if inline { Spacer(minLength: 0) }
+                if inline || stackActions { Spacer(minLength: 0) }
                 HStack(spacing: 8) {
                     Label {
                         Text(device.transport ?? "USB")
@@ -148,43 +159,56 @@ struct SessionPane: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
             if inline {
                 Divider().frame(height: 18).padding(.horizontal, 3)
-            } else if !compact {
+            } else if !compact && !stackActions {
                 Spacer(minLength: 5)
             }
-            if let expand {
-                Button(action: expand) {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .frame(width: 23, height: 24).contentShape(Rectangle())
-                }.buttonStyle(.plain).foregroundStyle(muted)
-                    .help("单独查看这台设备").accessibilityLabel("单独查看这台设备")
-                Menu {
-                    ForEach(FrameExport.allCases, id: \.self) { format in
-                        Button(format.rawValue) { center.exportExcel(monitor, format: format) }
-                            .disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
-                    }
-                    Divider()
-                    Button(monitor.running || !monitor.hasRecording ? "重置" : "删除记录", role: .destructive) {
-                        if monitor.running { showResetConfirm = true } else { deletion = monitor.recordID }
-                    }
-                    .disabled(!monitor.canReset || monitor.exporting)
-                } label: {
-                    Image(systemName: exported ? "checkmark.circle.fill" : "ellipsis.circle")
-                        .frame(width: 23, height: 24)
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help("导出或重置这台设备的记录").accessibilityLabel("设备记录操作")
-                .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion, edge: .bottom))
-            } else {
-                if let showBoard {
-                    Button(action: showBoard) { Label("多机并排", systemImage: "rectangle.split.3x1") }
-                        .buttonStyle(MonitorButtonStyle()).fixedSize()
-                }
-                ThermalControl(monitor.thermal, testing: monitor.running,
-                               configurable: !monitor.isArchived && monitor.connection != .offline)
-                    .disabled(monitor.editing || monitor.exporting)
-                recordActions
+            HStack(spacing: compact ? 8 : 10) {
+                titleActions(inline: inline, stackActions: stackActions)
             }
+            .fixedSize(horizontal: !stackActions, vertical: false)
         }.frame(minHeight: inline ? 30 : nil)
+    }
+
+    @ViewBuilder private func titleActions(inline: Bool, stackActions: Bool) -> some View {
+        if let showBoard {
+            Button(action: showBoard) { Label("多机并排", systemImage: "rectangle.split.3x1") }
+                .buttonStyle(MonitorButtonStyle()).fixedSize()
+        }
+        if !compact || inline { thermalButtons }
+        if stackActions { Spacer(minLength: 0) }
+        if let expand {
+            Button(action: expand) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .frame(width: 23, height: 24).contentShape(Rectangle())
+            }.buttonStyle(.plain).foregroundStyle(muted)
+                .help("单独查看这台设备").accessibilityLabel("单独查看这台设备")
+            Menu {
+                ForEach(FrameExport.allCases, id: \.self) { format in
+                    Button(format.rawValue) { center.exportExcel(monitor, format: format) }
+                        .disabled(monitor.history.isEmpty || monitor.exporting || monitor.editing)
+                }
+                Divider()
+                Button(monitor.running || !monitor.hasRecording ? "重置" : "删除记录", role: .destructive) {
+                    if monitor.running { showResetConfirm = true } else { deletion = monitor.recordID }
+                }
+                .disabled(!monitor.canReset || monitor.exporting)
+            } label: {
+                Image(systemName: exported ? "checkmark.circle.fill" : "ellipsis.circle")
+                    .frame(width: 23, height: 24)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("导出或重置这台设备的记录").accessibilityLabel("设备记录操作")
+            .modifier(DeleteRecordConfirmation(center: center, monitor: monitor, deletion: $deletion, edge: .bottom))
+        } else {
+            recordActions
+        }
+    }
+
+    private var thermalButtons: some View {
+        DeviceThermalButtons(session: monitor.thermal, running: monitor.running,
+                             configurable: !monitor.isArchived && monitor.connection != .offline,
+                             compact: compact, open: openThermal)
+            .disabled(monitor.editing || monitor.exporting)
     }
 
     @ViewBuilder private var recordActions: some View {
@@ -250,15 +274,15 @@ struct SessionPane: View {
                        monitor.selectedFPSLayer != nil || !monitor.running || monitor.currentFPS?.layer == nil {
                         message(monitor.layerMessage, color: muted)
                     }
-                    if monitor.awaitingHarmonyIdentity {
-                        message("正在确认 Harmony 设备身份，请解锁手机并确认调试授权。", color: warningColor)
+                    if let issue = center.harmonyLinkIssue(for: monitor) {
+                        message(issue.message, color: warningColor)
                     } else if !monitor.sessionMessage.isEmpty {
                         message(monitor.sessionMessage, color: monitor.running ? muted : warningColor)
                     }
                 } else if monitor.selectedPlatform != .iPhone || !monitor.sessionMessage.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
-                        if monitor.awaitingHarmonyIdentity {
-                            message("正在确认 Harmony 设备身份，请解锁手机并确认调试授权。", color: warningColor)
+                        if let issue = center.harmonyLinkIssue(for: monitor) {
+                            message(issue.message, color: warningColor)
                         } else if monitor.selectedPlatform == .android {
                             layerControls
                             GraphicsEnhancementPane(monitor: monitor)
@@ -462,8 +486,10 @@ struct SessionPane: View {
         .buttonStyle(MonitorButtonStyle(tint: monitor.running ? destructiveFill : accent))
         .fixedSize()
         .motion(monitor.running, duration: 0.2)
-        .disabled(!monitor.running && (!monitor.canStart || monitor.choosingForeground || center.wirelessBusy ||
-                                      center.otherRecording(on: monitor) != nil || monitor.exporting))
+        .disabled(!monitor.running && center.startBlocker(for: monitor) != nil)
+        .help(monitor.thermal.enabled
+              ? (monitor.running ? "同时停止性能和温枪采集" : "同时采集性能和已绑定测温框的每秒最高温")
+              : (monitor.running ? "停止性能采集" : "开始性能采集"))
     }
 
     private var appTarget: some View {
@@ -848,7 +874,7 @@ struct DeleteRecordConfirmation: ViewModifier {
 }
 
 extension DeviceCenter {
-    func exportExcel(_ monitor: Monitor, format: FrameExport = .full) {
+    func exportExcel(_ monitor: Monitor, format: FrameExport = .report) {
         let id = monitor.recordID
         Task {
             guard monitor.recordID == id, !shuttingDown else { return }
@@ -859,12 +885,9 @@ extension DeviceCenter {
                 panel.title = format.rawValue
                 panel.prompt = "导出"
                 panel.canCreateDirectories = true
-                panel.nameFieldStringValue = SampleExcelExporter.suggestedFilename(for: preview)
+                panel.nameFieldStringValue = SampleExcelExporter.suggestedFilename(for: preview, format: format)
                 panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-                if format == .csv {
-                    panel.nameFieldStringValue = (panel.nameFieldStringValue as NSString).deletingPathExtension + ".csv"
-                }
-                if let type = UTType(filenameExtension: format == .csv ? "csv" : "xlsx") {
+                if let type = UTType(filenameExtension: format.fileExtension) {
                     panel.allowedContentTypes = [type]
                 }
                 return panel.runModal() == .OK ? panel.url : nil

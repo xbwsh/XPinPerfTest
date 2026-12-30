@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.regex.*;
+import java.util.zip.ZipFile;
 
 /**
  * Short-lived app_process worker. No network listener, package installation or global
@@ -21,7 +22,7 @@ public final class XPinRecorder {
     final CountDownLatch finished = new CountDownLatch(1);
     static final long SECOND = 1000000000L;
     final File root;
-    final String token, manual;
+    final String token, manual, hardware;
     final Pattern target;
     final List<String> windows = new ArrayList<>();
     volatile boolean stop;
@@ -30,11 +31,20 @@ public final class XPinRecorder {
     String layer = "";
     long nextScan;
 
-    XPinRecorder(File root, String token, String pkg, String manual) {
+    XPinRecorder(File root, String token, String pkg, String manual) throws IOException {
         this.root = root;
         this.token = token;
         this.manual = manual;
         target = Pattern.compile("(?<![a-zA-Z0-9_.])" + Pattern.quote(pkg) + "(?![a-zA-Z0-9_.])");
+        // The same bundled probe is used by direct ADB. Never accept scripts
+        // from the control channel, which carries only flags and sequence IDs.
+        try (ZipFile archive = new ZipFile(new File(root, "worker.zip"));
+             InputStream input = archive.getInputStream(archive.getEntry("XPinHardware.sh"))) {
+            ByteArrayOutputStream script = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            for (int n; (n = input.read(buffer)) != -1;) script.write(buffer, 0, n);
+            hardware = "\nxpin_pkg='" + pkg + "'\n" + script.toString("UTF-8");
+        }
     }
 
     static String encode(String value) {
@@ -67,7 +77,7 @@ public final class XPinRecorder {
                 if (parts.length == 2 && parts[1].equals("ping")) {
                     output.write("OK\n");
                 } else {
-                    if (parts.length != 3 || !parts[1].matches("bc?t?")) continue;
+                    if (parts.length != 3 || !parts[1].matches("b(t?|ct?h?)")) continue;
                     long from = Long.parseLong(parts[2]);
                     if (from < 0) continue;
                     flags = parts[1];
@@ -220,7 +230,8 @@ public final class XPinRecorder {
             String frames = takeWindows();
             // Use shell builtins for single-line files. Keep the same current
             // source and refresh cadence as direct recording on each device.
-            String script = (flags.contains("c") ? "read -r cpu 2>/dev/null < /proc/stat && echo \"$cpu\"\n" : "")
+            boolean details = flags.contains("h");
+            String script = (!details && flags.contains("c") ? "read -r cpu 2>/dev/null < /proc/stat && echo \"$cpu\"\n" : "")
                 + "dumpsys battery 2>/dev/null\n"
                 + "read -r c 2>/dev/null < /sys/class/power_supply/battery/current_now\n"
                 + "echo XPIN_CURRENT=$c\n"
@@ -230,7 +241,9 @@ public final class XPinRecorder {
                 + "n=${c#-}; case $n in ''|*[!0-9]*) n=0;; esac\n"
                 + "if ! { [ \"$n\" -ge 100000 ] && [ \"$n\" -le 50000000 ]; } 2>/dev/null; then "
                 + "echo XPIN_CURRENT_AVG=$(dumpsys battery get current_average 2>/dev/null); fi";
-            String data = XPinCommand.battery(script);
+            // Optional counters come last so they cannot invalidate a complete
+            // battery snapshot if a device node responds slowly.
+            String data = XPinCommand.battery(details ? script + hardware : script);
             if (data.contains("XPIN_CURRENT_NOW=")) requestRefresh();
             StringBuilder keep = new StringBuilder();
             if (resumed) keep.append("XPIN_RESUMED=1\n");
@@ -249,7 +262,7 @@ public final class XPinRecorder {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4 || !args[3].matches("bc?t?") || !args[0].matches("[0-9A-F-]{36}") || !args[1].matches("[a-zA-Z0-9_.]+")) return;
+        if (args.length != 4 || !args[3].matches("b(t?|ct?h?)") || !args[0].matches("[0-9A-F-]{36}") || !args[1].matches("[a-zA-Z0-9_.]+")) return;
         File dir = new File("/data/local/tmp/xpin-perf-" + args[0]);
         XPinRecorder recorder = new XPinRecorder(dir, args[0], args[1], args[2]);
         recorder.flags = args[3];

@@ -1,6 +1,60 @@
 import Foundation
 
 extension Regression {
+    static func hardwareChecks() throws {
+        try require(AndroidRecorder.flags([]) == "b" && AndroidRecorder.flags([.cpu, .temperature]) == "bct" &&
+                    AndroidRecorder.flags([.hardware]) == "bch" && AndroidRecorder.flags([.temperature, .hardware]) == "bcth" &&
+                    AndroidHardware.command(package: "bad;name") == nil, "opt-in recorder flags and target validation")
+        var decoder = AndroidCounters()
+        func sample(_ i: Int, birth: Int = 515) -> String {
+            """
+            status: 3
+            voltage: 4000
+            XPIN_CURRENT=-500000
+            cpu \(i*50) 0 \(i*10) \(i*130) \(i*10) 0 0 0 5 0
+            XPIN_CORE=0 \(i*40) 0 \(i*10) \(i*50) 0
+            XPIN_CORE=2 1 0 2 \(i*100) 0
+            XPIN_KHZ=2 2345600
+            XPIN_PROC=321 \(birth) \(i*12) \(i*8)
+            XPIN_RSS_KB=1048576
+            XPIN_GPU_PERCENT=0 %
+            XPIN_GPU_HZ=740000000
+            XPIN_GPU_MC=45300
+            XPIN_GPU_MC=52100
+            """
+        }
+        let a = decoder.read(sample(1), details: true, time: 0)
+        let b = decoder.read(sample(2), details: true, time: 1)
+        try require(a.cpu.value == nil && a.hardware?.appCPU == nil && a.hardware?.coreUsage.isEmpty == true &&
+                    abs((b.cpu.value ?? 0) - 30) < 0.0001 && b.hardware?.appCPU == 10 && b.hardware?.rssMiB == 1024 &&
+                    b.hardware?.coreUsage == [0:50, 2:0] && b.hardware?.coreMHz[2] == 2345.6 &&
+                    b.hardware?.gpuMHz == 740 && b.hardware?.gpuUsage == 0 && b.hardware?.gpuCelsius == 52.1,
+                    "normalized main process, sparse cores, units and GPU readings")
+        let changed = decoder.read(sample(3, birth: 999), details: true, time: 2)
+        try require(changed.hardware?.appCPU == nil && changed.hardware?.coreUsage[0] == 50, "PID reuse crossed baselines")
+        let missing = decoder.read("cpu 1 2 3 4 bad 6\nXPIN_GPU_HZ=600\nXPIN_GPU_MC=42\nXPIN_KHZ=0 NaN\nXPIN_GPU_PERCENT=102 %",
+                                   details: true, time: 3)
+        try require(missing.cpu.value == nil && missing.hardware?.coreMHz.isEmpty == true && missing.hardware?.gpuMHz == nil &&
+                    missing.hardware?.gpuUsage == nil && missing.hardware?.gpuCelsius == nil, "invalid node units or denied reads")
+        let restart = decoder.read(sample(5), details: true, time: 4)
+        let stall = decoder.read(sample(10), details: true, time: 9)
+        try require(restart.cpu.value == nil && restart.hardware?.coreUsage.isEmpty == true &&
+                    stall.hardware?.appCPU == nil && stall.cpu.value == nil, "hardware gap invalidates delta readings")
+        var ring = DeviceRing(token: "T", origin: 1_000_000_000)
+        let packets = (0..<4).map { i -> String in
+            let prefix = i == 2 ? "XPIN_RESUMED=1\n" : ""
+            let bytes = Data((prefix + sample(i+1)).utf8).base64EncodedString()
+            return "XP1|T|\(i)|\((1+i)*1_000_000_000)|bch|\(bytes)||end"
+        }
+        let rows = try ring.decode((["XPHEAD T 3"] + packets + ["XPEND"]).joined(separator: "\n"),
+                                   revision: 0, offset: 0, latency: 0.3)
+        try require(rows.map { $0.hardware?.appCPU } == [nil,10,nil,10] && rows[1].delivery?.recovered == true &&
+                    rows[1].power.value == 2 && rows[1].cpuRequested == true, "Android ring lost counters, power or resume boundary")
+        let restored = try JSONDecoder().decode(Sample.self, from: JSONEncoder().encode(rows[1]))
+        try require(restored.hardware?.coreUsage[0] == 50 && restored.hardware?.gpuCelsius == 52.1, "hardware not archived")
+        print("PASS opt-in Android CPU cores, process identity, GPU, RSS, invalid data, ring and Codable")
+    }
+
     static func inboxChecks() throws {
         let inbox = SampleInbox<Int>()
         for i in 0...10 { inbox.send(i, acquired: Double(i), now: 10) }

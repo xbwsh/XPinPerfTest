@@ -111,6 +111,7 @@ case "$1" in
         if test -f target-present; then echo 'target _adb-tls-connect._tcp 192.0.2.3:44444'; fi
         ;;
     -t|-s)
+        if test "$2" = 9 && test -f stale-target; then echo 'error: closed' >&2; exit 1; fi
         print_identity() {
             case "$1" in
                 10|12|19) echo "XPIN_SERIAL=serial9" ;;
@@ -161,6 +162,7 @@ case "$1" in
                 echo 16666667
                 awk 'BEGIN {for(i=1; i<=125; i++) printf "0 %d 0\n", i*16666667}'
                 ;;
+            *'XPIN_GPU_HZ='*) printf 'cpu 40 8 20 200 4\nXPIN_GPU_PERCENT=36 %%\nXPIN_RSS_KB=524288\nXPIN_KHZ=2 1800000\n' ;;
             *'/proc/stat'*) echo 'cpu 20 4 10 100 2' ;;
         esac
         ;;

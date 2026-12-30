@@ -12,6 +12,19 @@ struct ChartPoint: Identifiable, Sendable {
 }
 
 extension Sample {
+    func missingMetricLabel(for metric: KeyPath<Sample, Reading>) -> String {
+        if wirelessGap == true || delivery?.disconnected == true { return "断开" }
+        if metric == \.lowFPS, let count = pendingLowIntervals {
+            return "累计 \(count)/\(SlowFrames.onePercent)"
+        }
+        if metric == \Sample.[OptionalMetric.lowTail], let count = pendingTailIntervals {
+            return "累计 \(count)/\(SlowFrames.oneTenthPercent)"
+        }
+        if delivery?.frameOnly == true { return "仅帧" }
+        if metric == \.power && waitingForPowerRefresh { return "未刷新" }
+        return "缺测"
+    }
+
     fileprivate var repeatsDischarge: Bool {
         guard power.value == nil, power.batteryFlowWatts == nil,
               wirelessGap != true, delivery?.disconnected != true, delivery?.frameOnly != true,

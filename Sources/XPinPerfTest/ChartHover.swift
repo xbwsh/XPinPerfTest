@@ -23,16 +23,14 @@ struct ChartHover: View {
                         if let position = cursor.position, size.width > 0, size.height > 0,
                            !plot.samples.isEmpty {
                             let time = plot.visible.time(at: position.x)
-                            let nearby = cursor.sample(in: plot.samples, visible: plot.visible)
-                            let sample = nearby.flatMap { abs($0.seconds - time) <= 0.60 ? $0 : nil }
+                            let sample = cursor.sample(in: plot.samples, visible: plot.visible)
                             let x = size.width * plot.visible.fraction(at: sample?.seconds ?? time)
                             let value = sample?[keyPath: plot.metric].value.flatMap { $0.isFinite ? $0 : nil }
-                            let reason = sample?.wirelessGap == true ? "断开" :
-                                (sample?.delivery?.frameOnly == true ? "仅帧" :
-                                    (plot.metric == \Sample.power && sample?.waitingForPowerRefresh == true ? "未刷新" : "缺测"))
+                            let reason = value == nil ? sample?.missingMetricLabel(for: plot.metric) ?? "无采样" : ""
                             marker(x: x, value: value, size: size)
                                 .transition(.identity)
-                            annotation(time: sample?.seconds ?? time, x: x, value: value, reason: reason,
+                            annotation(time: sample?.seconds ?? time, original: sample?.originalSeconds,
+                                       x: x, value: value, reason: reason,
                                        cursorY: position.y * size.height, size: size)
                                 .transition(.opacity)
                         }
@@ -60,23 +58,27 @@ struct ChartHover: View {
         }
     }
 
-    private func annotation(time: Double, x: CGFloat, value: Double?, reason: String, cursorY: CGFloat, size: CGSize) -> some View {
+    private func annotation(time: Double, original: Double?, x: CGFloat, value: Double?, reason: String,
+                            cursorY: CGFloat, size: CGSize) -> some View {
         let gap: CGFloat = 10
-        let width = max(0, min(plot.metric == \Sample.fps ? 106 : 136, size.width / 2 - gap))
+        let low = plot.metric == \Sample.lowFPS || plot.metric == \Sample.[OptionalMetric.lowTail]
+        let preferred: CGFloat = low || original != nil ? 174 : plot.metric == \Sample.fps ? 106 : 136
+        let width = max(0, min(preferred, max(x, size.width - x) - gap))
         let height: CGFloat = 52
         let left = x + gap + width <= size.width ? x + gap : max(0, x - gap - width)
         let top = max(0, min(size.height - height, cursorY - height / 2))
-        return tooltip(time: time, value: value, reason: reason)
+        let stamp = elapsedTimeText(time) + (original.map { " · 原 " + elapsedTimeText($0) } ?? "")
+        return tooltip(stamp: stamp, value: value, reason: reason)
             .frame(width: width, height: height)
             .xpinTooltip()
             .offset(x: left, y: top)
             .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 
-    private func tooltip(time: Double, value: Double?, reason: String) -> some View {
+    private func tooltip(stamp: String, value: Double?, reason: String) -> some View {
         let fps = plot.metric == \Sample.fps
         return VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: elapsedTimeText(time))
+            Text(verbatim: stamp)
                 .font(.system(size: 11, weight: .medium)).foregroundStyle(muted)
             HStack(spacing: 4) {
                 Circle().fill(plot.color).frame(width: 7, height: 7)

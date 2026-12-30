@@ -137,7 +137,7 @@ struct MetricPane: View {
 
     private func option(_ metric: OptionalMetric) -> some View {
         Toggle(metric.rawValue, isOn: Binding(
-            get: { monitor.optionalMetrics.contains(metric) },
+            get: { monitor.optionalMetrics.contains(metric) || (metric == .cpu && monitor.optionalMetrics.contains(.hardware)) },
             set: { enabled in
                 if enabled { monitor.optionalMetrics.insert(metric) }
                 else { monitor.optionalMetrics.remove(metric) }
@@ -150,13 +150,19 @@ struct MetricPane: View {
                 Text("帧率 · 1% Low · 整机功耗")
             }
             Section(monitor.isArchived ? "已采集指标" : "可选采集") {
-                option(.cpu).disabled(monitor.isArchived && monitor.metricIndex.all.cpu.count == 0)
+                option(.cpu).disabled(monitor.optionalMetrics.contains(.hardware) ||
+                                      (monitor.isArchived && monitor.metricIndex.all.cpu.count == 0))
                 if monitor.selectedPlatform == .android {
                     option(.temperature).disabled(monitor.isArchived && !monitor.history.contains { $0.batteryCelsius != nil })
                 }
             }
+            if monitor.selectedPlatform == .android && !monitor.isArchived {
+                Section("Excel 附加采集") {
+                    option(.hardware)
+                }
+            }
             Section("由逐帧数据计算") {
-                ForEach(OptionalMetric.allCases.filter { $0 != .cpu && $0 != .temperature }, id: \.self) { metric in option(metric) }
+                ForEach(OptionalMetric.frameMetrics, id: \.self) { metric in option(metric) }
             }
             if compact {
                 Toggle("双电芯 ×2", isOn: $monitor.dualCell).disabled(monitor.exporting)
@@ -168,7 +174,7 @@ struct MetricPane: View {
             Label(monitor.isArchived ? "显示指标" : "采集指标", systemImage: "slider.horizontal.3")
         }
         .fixedSize().controlSize(.small).disabled(monitor.editing)
-        .help("只更改当前设备。CPU 和温度从开启后开始记录，帧统计可以回算。")
+        .help("只更改当前设备。硬件明细包含整机 CPU，从开启后开始记录，Excel 仅列出设备可读的项。帧统计可以回算。")
     }
 
     private var metricToolbar: some View {
@@ -257,7 +263,9 @@ struct MetricPane: View {
 
     private var cards: [Card] {
         let defaults: [Card] = [.fps, .low, .power]
-        return defaults + OptionalMetric.allCases.filter { monitor.optionalMetrics.contains($0) }.map(Card.extra)
+        var selected = monitor.optionalMetrics
+        if selected.remove(.hardware) != nil { selected.insert(.cpu) }
+        return defaults + OptionalMetric.allCases.filter { selected.contains($0) }.map(Card.extra)
     }
 
     @ViewBuilder private func card(_ item: Card, height: CGFloat, stats: MetricSummaries?) -> some View {
@@ -324,39 +332,39 @@ struct MetricPane: View {
         }
         let stats = interaction.selection.map { MetricSummary(monitor.history.samples(in: $0), metric: key) }
         let peak = monitor.history.lazy.compactMap { $0[keyPath: key].value }.max() ?? 60
-        return MetricChart(height: height, compact: compact, title: metric.rawValue,
+        return MetricChart(height: height, title: metric.rawValue,
                     symbol: metric == .temperature ? "thermometer.medium" : "waveform.path",
                     unit: unit, color: metric == .temperature ? .pink : .orange,
-                    samples: monitor.history, metric: key, reading: monitor.history.last?[keyPath: key],
+                    samples: monitor.history, metric: key, currentValue: monitor.history.last?[keyPath: key].value,
                     revision: monitor.sampleRevision, axis: metric == .stutter ? .cpu : .power(peak: max(1,peak)), stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport)
     }
 
     private func fpsChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, compact: compact, title: "帧率", symbol: "waveform.path.ecg", unit: "fps", color: accent,
-                    samples: monitor.history, metric: \.fps, reading: monitor.currentFPS,
+        MetricChart(height: height, title: "帧率", symbol: "waveform.path.ecg", unit: "fps", color: accent,
+                    samples: monitor.history, metric: \.fps, currentValue: monitor.currentFPS?.value,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.frameAxis, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport)
     }
 
     private func lowFPSChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, compact: compact, title: "1% Low", symbol: "arrow.down.to.line", unit: "fps", color: lowColor,
-                    samples: monitor.history, metric: \.lowFPS, reading: monitor.history.last?.lowFPS,
+        MetricChart(height: height, title: "1% Low", symbol: "arrow.down.to.line", unit: "fps", color: lowColor,
+                    samples: monitor.history, metric: \.lowFPS, currentValue: monitor.history.last?.lowFPS.value,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.frameAxis, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport, selectedLow: selectedLow)
     }
 
     private func powerChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, compact: compact, title: "整机功耗", symbol: "bolt.fill", unit: "W", color: powerColor,
-                    samples: monitor.history, metric: \.power, reading: monitor.metricIndex.displayedPower,
+        MetricChart(height: height, title: "整机功耗", symbol: "bolt.fill", unit: "W", color: powerColor,
+                    samples: monitor.history, metric: \.power, currentValue: monitor.metricIndex.displayedPower?.value,
                     revision: monitor.sampleRevision, axis: monitor.metricIndex.powerAxis, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport,
                     powerCadence: monitor.metricIndex.powerCadence)
     }
 
     private func cpuChart(_ height: CGFloat, _ stats: MetricSummary?) -> some View {
-        MetricChart(height: height, compact: compact, title: "CPU", symbol: "cpu", unit: "%", color: cpuColor,
-                    samples: monitor.history, metric: \.cpu, reading: monitor.history.last?.cpu,
+        MetricChart(height: height, title: "CPU", symbol: "cpu", unit: "%", color: cpuColor,
+                    samples: monitor.history, metric: \.cpu, currentValue: monitor.history.last?.cpu.value,
                     revision: monitor.sampleRevision, axis: .cpu, stats: stats,
                     selection: $interaction.selection, viewport: $interaction.viewport)
     }
@@ -373,8 +381,11 @@ struct MetricPane: View {
                 Spacer(minLength: 0)
                 if let window {
                     Text("\(window.count) 条采样").foregroundStyle(muted)
+                    deleteSelection.xpinToolButton().controlSize(.small)
                     Button { monitor.selectedRange = nil } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).help("清除选区").accessibilityLabel("清除选区")
+                } else if monitor.canUndoDeletion {
+                    undoDeletion.xpinToolButton().controlSize(.small)
                 } else if stats.fps.minimum != nil, stats.fps.maximum != nil {
                     Text("帧率 \(value(stats.fps.minimum)) – \(value(stats.fps.maximum))")
                         .monospacedDigit().foregroundStyle(muted)
@@ -417,6 +428,9 @@ struct MetricPane: View {
                 HStack(spacing: 5) {
                     Image(systemName: "rectangle.dashed").font(.caption2)
                     Text("选区信息").font(.caption.weight(.semibold))
+                    if let window, window.count == 1, let original = window.first?.originalSeconds {
+                        Text("· 原 \(elapsedTimeText(original))").font(.caption.monospacedDigit())
+                    }
                 }
                 .foregroundStyle(.secondary)
                 if let window {
@@ -435,7 +449,7 @@ struct MetricPane: View {
                     }
                 } else {
                     Text("全程统计").font(.system(size: 17, weight: .semibold))
-                    Text(monitor.history.isEmpty ? "等待采样" : "\(monitor.history.count) 条采样 · 拖动图表框选")
+                    Text(monitor.history.isEmpty ? "等待采样" : "\(monitor.history.count) 条采样 · 单击选点，拖动框选")
                         .font(.caption.monospacedDigit()).foregroundStyle(muted)
                 }
             }
@@ -456,22 +470,25 @@ struct MetricPane: View {
                     selectionStat(window == nil ? "1% Low" : "区间 1% Low", text(window == nil ? monitor.history.cumulativeLow?.value : selectedLow), "fps", lowColor)
                         .help("框选后仅计算区间内的逐帧间隔，至少需要 100 个。未框选和 Excel 汇总使用最后统计段的累计结果。")
                     selectionStat("平均功耗", text(stats.power.average, format: "%.2f"), "W", powerColor)
-                    if monitor.optionalMetrics.contains(.cpu) {
+                    if !monitor.optionalMetrics.isDisjoint(with: [.cpu, .hardware]) {
                         selectionStat("平均 CPU", text(stats.cpu.average), "%", cpuColor)
                     }
                 }
                 .frame(maxHeight: .infinity)
             }
             if window != nil {
-                Button {
-                    monitor.selectedRange = nil
-                } label: {
-                    Label("清除选区", systemImage: "xmark").fixedSize()
+                VStack(spacing: 8) {
+                    deleteSelection.xpinToolButton()
+                    Button {
+                        monitor.selectedRange = nil
+                    } label: {
+                        Label("清除选区", systemImage: "xmark").fixedSize()
+                    }
+                    .xpinToolButton()
+                    .disabled(monitor.editing)
+                    .help("取消高亮，恢复全程统计")
                 }
-                .xpinToolButton()
                 .controlSize(.small)
-                .disabled(monitor.editing)
-                .help("取消高亮，恢复全程统计")
             }
         }
         .padding(.horizontal, 18)
@@ -480,8 +497,8 @@ struct MetricPane: View {
         .frame(height: 110)
         .background(panel, in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).stroke(hairline))
-        .help(window == nil ? "全程统计使用所有保留的采样，缩放只改变显示范围。拖动图表查看区间，右键可删除选中时段。" :
-                  "按选区内各项有效读数统计。右键可删除选中时段。")
+        .help(window == nil ? "单击图表选中一条采样，拖动可框选多条。也可以点击 00:00 选中第一条。" :
+                  "删除会移除该时段的所有指标。保留的第一条采样从 00:00 开始，1% Low 重新累计。")
     }
 
     private func endpoint(_ window: ArraySlice<Sample>, start: Bool) -> some View {

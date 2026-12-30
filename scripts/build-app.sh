@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ! -f ../XPinCore/build-output.sh || ! -f ../XPinCore/Sources/XPinCore/DebugHostLauncher.swift ||
       ! -f ../XPinCore/Sources/XPinCore/HarmonyClient.swift || ! -f ../XPinCore/Sources/XPinCore/HarmonyBattery.swift ||
-      ! -f ../XPinCore/Sources/XPinCore/SharedADBHost.swift || ! -f ../XPinCore/Sources/XPinCore/AnalysisWorkspace.swift ||
+      ! -f ../XPinCore/Sources/XPinCore/SharedADBHost.swift || ! -f ../XPinCore/Sources/XPinCore/PerformanceReport.swift ||
       ! -f ../XPinCore/Sources/XPinCore/Thermal/ThermalSession.swift ]]; then
-    echo "需要同级 XPinCore 源码，须包含共享 ADB 直连、鸿蒙采集、本地分析和热像模块。请同步更新 XPinCore。" >&2
+    echo "请同步更新同级 XPinCore 源码，须包含 PerformanceReport 原生报表、共享 ADB、鸿蒙和热像模块。" >&2
     exit 1
 fi
 
@@ -33,6 +33,7 @@ app="$work/XPinPerfTest.app"
 mkdir -p "$app/Contents/Helpers"
 mkdir -p .build/module-cache "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 644 .build/catalog.zip "$app/Contents/Resources/catalog.zip"
+install -m 644 android/XPinHardware.sh "$app/Contents/Resources/XPinHardware.sh"
 ./scripts/build-ios.sh "$app"
 install -m 644 Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 install -m 644 Resources/SidebarIcon.png "$app/Contents/Resources/SidebarIcon.png"
@@ -95,7 +96,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
         <string>_adb._tcp</string>
         <string>_adb-tls-connect._tcp</string>
         <string>_adb-tls-pairing._tcp</string>
-        <string>_adb._tcp</string>
         <string>_xpin-cap._udp</string>
         <string>_apple-mobdev2._tcp</string>
     </array>

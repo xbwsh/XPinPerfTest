@@ -44,13 +44,19 @@ struct Regression {
             try await graphicsSessionChecks(mock)
             try measurementChecks()
             try await metricOptions(work)
+            try hardwareChecks()
             try await frameAnalytics(work)
             try correctedPower()
             try reviewRegressions(mock)
-            try await poolChecks()
+            try await poolChecks(work)
             try await androidPortTests(work)
             try await sidebarDiscovery(work)
+            try await sidebarDeviceGroups()
+            try await wirelessSearchResults(work)
+            try await androidWirelessSearch(work)
             try await historyLinks(work)
+            try await wirelessShortcuts(work)
+            try await iphoneRediscovery(work)
             try await recovery(ios, work)
             try androidWindows()
             try intervalStatistics()
@@ -60,6 +66,7 @@ struct Regression {
             try selectionLabels()
             try chartGaps()
             try hoverReadings()
+            try chartEdgeEdits()
             try chartScalesAndViewport()
             try liveMetricIndex()
             try threeRounds()
@@ -74,6 +81,8 @@ struct Regression {
             try await harmonyFrameLookup(work)
             try await harmonyConnections(mock, ios, work)
             try await harmonyWireless(work)
+            try await harmonyIdleHealth(work)
+            try await harmonyStalledWireless(work)
             try await harmonyShutdown(work)
             try await harmonyMove(work)
             try configurationLookup(work)
@@ -175,10 +184,16 @@ struct Regression {
         let extra = await sampler.readings(layer: nil, revision: 0, metrics: monitor.optionalMetrics)
         let after = try log()
         try require(after.contains("/proc/stat") && extra.power.temperatureC == 32.8, "enable device metrics")
+        let expanded = await sampler.readings(layer: nil, revision: 0, metrics: [.hardware])
+        try require(expanded.frames.hardware?.gpuUsage == 36 && expanded.frames.hardware?.rssMiB == 512 &&
+                    expanded.frames.hardware?.coreMHz[2] == 1800 && expanded.power.value == 2,
+                    "direct Android probe must run only with the hardware option")
+        let pending = try log()
         monitor.optionalMetrics = []
         let off = await sampler.readings(layer: nil, revision: 0, metrics: monitor.optionalMetrics)
         let last = try log()
-        try require(!last.dropFirst(after.count).contains("/proc/stat") && off.power.temperatureC == nil,
+        try require(!last.dropFirst(pending.count).contains("/proc/stat") && off.power.temperatureC == nil &&
+                    off.frames.hardware == nil,
                     "disabled sources still polled")
         var timeline = RecordingTimeline()
         let v = Reading(value: 60, detail: "")
@@ -418,7 +433,7 @@ struct Regression {
         }
     }
 
-    static func poolChecks() async throws {
+    static func poolChecks(_ work: URL) async throws {
         try require(try SharedADBCheck.version(Array("OKAY00040029".utf8)) == 41, "server protocol")
         try require((try? SharedADBCheck.version(Array("FAIL00040029".utf8))) == nil, "invalid ADB response")
         try SharedADBCheck.check(server: 41, client: 41)
@@ -440,7 +455,12 @@ struct Regression {
                                     transport: "Wi-Fi", hardwareSerial: "test-\(i)"))
         }
         prefs.set(try JSONEncoder().encode(peers), forKey: "wirelessPeers.v1")
-        let center = DeviceCenter(adb: nil, ios: nil, catalog: nil)
+        let tool = work.appendingPathComponent("pool-adb")
+        let services = peers.map { "adb-\($0.serial)-mdns _adb-tls-connect._tcp \($0.address)" }.joined(separator: "\n")
+        try "#!/bin/bash\n[[ \"$*\" == 'mdns services' ]] || exit 1\ncat <<'END'\n\(services)\nEND\n"
+            .write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let center = DeviceCenter(adb: ADB(executable: tool), ios: nil, catalog: nil)
         center.loadHistory(prefs)
         let meter = ProbeMeter()
         center.linkProbe = { _ in await meter.probe() }
@@ -738,6 +758,7 @@ struct Regression {
         guard let closed = center.pendingDevices.first else { throw Failed("lost listing") }
         try require(closed.hardwareSerial == nil && closed.name == "25102RKBEC" &&
                     center.sidebarPending.isEmpty && center.sidebarPeers == [peer] &&
+                    center.wirelessStatus(for: peer, pending: nil) == .notFound &&
                     center.availabilityFor(peer) == .unverified && center.devices.isEmpty,
                     "an unreadable Wi-Fi shell duplicated the saved REDMI or inherited its identity")
         await center.connectPending(closed)
@@ -752,11 +773,13 @@ struct Regression {
         await forgotten.beginShutdown().value
         try Data().write(to: dir.appendingPathComponent("ready"))
         await center.refreshDevices()
-        try require(center.sidebarPending.map(\.name) == [phone.name] && center.sidebarPeers.isEmpty,
+        try require(center.discoveredDevices.map(\.name) == [phone.name] &&
+                    center.sidebarPending.isEmpty && center.sidebarPeers == [peer],
                     "verified serial with only an ADB model code missed its saved name")
         let usb = TestDevice(id: "redmi", state: "device", model: phone.model, transport: "USB", hardwareSerial: "redmi")
         center.reconcile(.init(devices: [usb, phone]), admitNew: false)
-        try require(center.pendingDevices.count == 2 && center.sidebarPending == [phone], "USB and Wi-Fi aliases")
+        try require(center.pendingDevices.count == 2 && center.discoveredDevices == [phone] &&
+                    center.sidebarPending.isEmpty && center.sidebarPeers == [peer], "USB and Wi-Fi aliases")
         center.reconcile(.init(devices: [phone]), only: .android, onlyAddress: phone.id)
         try require(center.sidebarMonitors.count == 1 && center.sidebarPending.isEmpty && center.sidebarPeers.isEmpty,
                     "USB alias of an active Wi-Fi phone")
@@ -780,11 +803,7 @@ struct Regression {
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
         let dir = work.appendingPathComponent("history-links")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tool = dir.appendingPathComponent("adb")
-        let script = try String(contentsOf: work.appendingPathComponent("adb"), encoding: .utf8)
-        try script.replacingOccurrences(of: "192.0.2.3", with: "192.168.2.3").write(to: tool, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let tool = try wirelessADBFixture(work, in: dir)
         func center() -> DeviceCenter {
             let result = DeviceCenter(adb: ADB(executable: tool), ios: nil, catalog: nil)
             result.loadHistory(prefs)
@@ -819,7 +838,7 @@ struct Regression {
         try require(!passive.contains("connect ") && second.availability[row.id] == nil && !second.hasSearched, "passive startup connected")
         second.linkProbe = { _ in false }
         await second.checkHistory(force: true)
-        try require(second.availability[row.id] == .unavailable, "offline status")
+        try require(second.availability[row.id] == .unknown, "missing Android advertisement")
         await second.historyAction(row, action: .recheck)
         let checked = try String(contentsOf: calls, encoding: .utf8)
         try require(!checked.contains("connect ") && !checked.contains("kill-server") &&
@@ -1104,6 +1123,57 @@ struct Regression {
                     "long times colliding with duration")
         try require(try badges(0...3_600, width: 1_600, end: 3_600) == ["00:00", "1:00:00"], "hour boundary")
         print("PASS: right-aligned recording duration, selected sample times, reverse drag and tick collisions")
+    }
+
+    static func chartEdgeEdits() throws {
+        var timeline = RecordingTimeline()
+        timeline.configure([.lowTail])
+        let full = 0.0...118.0
+        let reading = Reading(value: 60, detail: "")
+        for id in 0...118 {
+            let count = id == 0 ? 0 : (id == 1 ? 61 : 59)
+            var row = Sample(id: id, seconds: Double(id), fps: id == 0 ? Reading(detail: "无帧") : reading,
+                             fpsRevision: 0, cpu: .disabled, power: Reading(value: 1.4, detail: ""),
+                             frameIntervalsNS: Array(repeating: 16_666_667, count: count))
+            row.thermalPeaks = [41 + Double(id) * 0.1]
+            timeline.append(row)
+        }
+        let rows = timeline.visible
+        try require(rows.chartSample(at: 0.15, in: full)?.id == 0 &&
+                    rows[0].missingMetricLabel(for: \.fps) == "缺测", "missing first value can't be selected")
+        try require(rows.chartSelection(from: 0.15, to: 2.1, in: full, width: 540) == 0...2 &&
+                    rows.chartSelection(from: 2.1, to: 0.15, in: full, width: 540) == 0...2 &&
+                    rows.chartSelection(from: 117.85, to: 116, in: full, width: 540) == 116...118,
+                    "first or last sample dropped near the edge")
+        try require(rows.chartSelection(from: 0.9, to: 2.2, in: full, width: 300) == 1...2 &&
+                    rows.chartSelection(from: 0.1, to: 1.9, in: 0.1...3.1, width: 300) == 1...1 &&
+                    rows.chartSelection(from: 1.1, to: 1.9, in: full, width: 540) == 1.1...1.9,
+                    "edge selection pulled in a neighbor, unseen row or empty gap")
+        let tick = ChartTimeLabel.layout(width: 540, duration: full.upperBound, ticks: [0, 30, 60, 90],
+                                         selection: nil) { full.fraction(at: $0) * 540 }
+        try require(tick.first(where: { $0.kind == .tick })?.tickTime == 0, "zero label lost its time")
+        try require(timeline.apply(.delete(0...0)) == 1, "single missing timestamp survived deletion")
+        let first = timeline.visible[0]
+        try require(first.id == 1 && first.seconds == 0 && first.originalSeconds == 1 &&
+                    first.fps.value == 60 && first.power.value == 1.4 &&
+                    first.thermalPeaks == rows[1].thermalPeaks && first.lowFPS.value == nil &&
+                    first.missingMetricLabel(for: \.lowFPS) == "累计 61/100" &&
+                    first.missingMetricLabel(for: \Sample.[OptionalMetric.lowTail]) == "累计 61/1000" &&
+                    timeline.visible[1].lowFPS.value != nil, "Low warmup or associated readings wrong after cut")
+        try require(timeline.apply(.delete(0...0)) == 1 && timeline.visible.first?.id == 2 &&
+                    timeline.visible[0].pendingLowIntervals == 59 && timeline.visible[0].originalSeconds == 2,
+                    "second cut failed to restart Low or preserve original time")
+        try require(timeline.apply(.undo) == 1 && timeline.apply(.undo) == 1 &&
+                    timeline.visible.map(\.id) == rows.map(\.id) && timeline.visible[0].fps.value == nil &&
+                    timeline.visible.map(\.thermalPeaks) == rows.map(\.thermalPeaks) &&
+                    timeline.visible.allSatisfy { $0.originalSeconds == nil }, "undo lost a row")
+        let gap = [rows[0], rows[3]]
+        try require(gap.chartSample(at: 0.8, in: full) == nil && gap.chartSample(at: 2.1, in: full) == nil,
+                    "click picked a sample where hover showed no reading")
+        var offline = first
+        offline.wirelessGap = true
+        try require(offline.missingMetricLabel(for: \.lowFPS) == "断开", "warmup masked wireless loss")
+        print("PASS: exact 00:00 click, both drag directions, gaps, retained thermal rows and Low warmup after undo")
     }
 
     static func hoverReadings() throws {
@@ -1474,6 +1544,8 @@ struct Regression {
         try require(!list.complete && list.apps.count == 1, "silent catalog failure")
 
         await apple.loadPackages(for: apple.selectedDevice)
+        apple.package = ""
+        try require(center.startBlocker(for: apple) != nil, "performance capture must require a target app")
         apple.package = "com.apple.Preferences"
         try require(apple.canStart && apple.activeApp?.name == "设置" &&
                     apple.activeApp?.matchesSearch("Settings") == true, "iPhone Settings missing")
@@ -1492,6 +1564,8 @@ struct Regression {
         try require(apple.applicationProgress == nil && apple.activeApp?.icon == Data(apple.package.utf8),
                     "cached iPhone icon was lost on reselection")
         android.package = "org.test.app"
+        try require(center.startBlocker(for: android) == nil && center.startBlocker(for: apple) == nil,
+                    "performance capture must accept valid targets")
         let delayed = Task { await android.refreshForegroundApp(select: true) }
         try await Task.sleep(for: .milliseconds(80))
         center.start(android)
@@ -1517,6 +1591,7 @@ struct Regression {
         try require(center.selected === android && center.notice == nil && center.monitoring.count == 2,
                     "unrelated or current row locked")
         usb.package = "org.test.app"
+        try require(center.startBlocker(for: usb) != nil, "capture must respect a recording on another transport")
         center.start(usb)
         try require(!usb.running && center.otherRecording(on: usb) === android, "USB/wireless duplicate")
         let found = await delayed.value
@@ -1540,7 +1615,7 @@ struct Regression {
         await apple.export(to: work)
         try require(apple.hasUnexportedChanges && apple.exportMessage.hasPrefix("导出失败"),
                     "failed write marked as exported")
-        await apple.export(to: work.appendingPathComponent("report.xlsx"))
+        await apple.export(format: .legacy) { _ in work.appendingPathComponent("report.xlsx") }
         try require(apple.exportMessage.hasPrefix("已导出") && !apple.hasUnexportedChanges &&
                     center.unexported.first === android, "async export")
         apple.dualCell = true

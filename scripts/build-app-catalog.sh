@@ -14,4 +14,5 @@ mkdir -p .build
     -d "$work" android/XPinAppCatalog.java android/XPinRecorder.java android/XPinRing.java android/XPinCommand.java
 JAVA_HOME="$jdk" "$sdk/build-tools/$tools/d8" --min-api 26 \
     --lib "$sdk/platforms/$platform/android.jar" --output "$work/catalog.zip" "$work"/*.class
+/usr/bin/zip -q -j "$work/catalog.zip" android/XPinHardware.sh
 install -m 644 "$work/catalog.zip" .build/catalog.zip

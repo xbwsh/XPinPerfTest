@@ -8,6 +8,7 @@ struct DeviceWorkspace: View {
     let selected: Monitor
     @AppStorage("multiDeviceView") private var parallel = true
     @State private var hidden = Set<UUID>()
+    @State private var thermal: (device: UUID, replay: ThermalRecord?)?
     @State private var controlHeights = CompactControlHeights()
     @State private var chartHeight: CGFloat = 164
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -40,7 +41,16 @@ struct DeviceWorkspace: View {
             // A second phone can open the board without a tap on the mode switch.
             let collapsedWidth = available ? min(width, column) : width / 2
             ZStack(alignment: .topLeading) {
-                if available, parallel {
+                if let thermal, thermal.device == selected.id {
+                    if let file = thermal.replay {
+                        ThermalReplayPage(file, backTitle: "返回性能", deviceName: selected.recordedThermalDeviceName) {
+                            self.thermal = nil
+                        }
+                    } else {
+                        DeviceThermalPage(center: center, monitor: selected) { self.thermal = nil }
+                            .id(selected.id)
+                    }
+                } else if available, parallel {
                     columns(visible, capacity: capacity, width: column, slot: slot)
                         .padding(.top, toolbarHeight)
                         .transition(.opacity)
@@ -49,10 +59,12 @@ struct DeviceWorkspace: View {
                         .overlay(alignment: .bottom) { Divider() }
                         .transition(.move(edge: .top).combined(with: .opacity))
                 } else {
-                    SessionPane(center: center, monitor: selected, showBoard: available ? {
+                    SessionPane(center: center, monitor: selected, openThermal: {
+                        openThermal(selected, replay: $0)
+                    }, showBoard: available ? {
                         if visible.count < 2 { hidden.removeAll() }
                         parallel = true
-                    } : nil)
+                    } : nil, columnWidth: width)
                     .id(selected.id)
                     .background(canvas)
                     .transition(.devicePane(from: origin, column: collapsedWidth, width: width, top: toolbarHeight))
@@ -63,11 +75,20 @@ struct DeviceWorkspace: View {
             .clipped()
             .animation(layoutAnimation, value: parallel && devices.count > 1)
         }
-        .onChange(of: selected.id) { hidden.remove($0) }
+        .onChange(of: selected.id) { id in
+            hidden.remove(id)
+            if thermal?.device != id { thermal = nil }
+        }
         .onChange(of: devices.map(\.id)) { ids in
             hidden.formIntersection(ids)
             if included.count < 2 { hidden.removeAll() }
         }
+    }
+
+    private func openThermal(_ monitor: Monitor, replay: ThermalRecord?) {
+        center.select(monitor)
+        guard center.selected === monitor else { return }
+        thermal = (monitor.id, replay)
     }
 
     private func toolbar(_ devices: [Monitor], visible: [Monitor]) -> some View {
@@ -125,7 +146,9 @@ struct DeviceWorkspace: View {
                 ScrollView(.horizontal, showsIndicators: overflows) {
                     HStack(spacing: 0) {
                         ForEach(devices) { monitor in
-                            SessionPane(center: center, monitor: monitor, expand: {
+                            SessionPane(center: center, monitor: monitor, openThermal: {
+                                openThermal(monitor, replay: $0)
+                            }, expand: {
                                 expand(monitor)
                             }, columnWidth: width,
                                controlHeights: controlHeights, chartHeight: chartHeight)

@@ -186,8 +186,21 @@ struct FrameStatistics: Sendable {
     var intervals: [Int64] = []
     var slowest: [FrameEvent] = []
     var events: [FrameEvent] = []
-    var judgedSamples = Set<Int>()
-    var batchDuration: [Int: Double] = [:]
+    struct Batch: Sendable {
+        var count = 0, jank = 0, big = 0
+        var duration = 0.0, peak = 0.0, stalled = 0.0
+        var judged = false
+
+        mutating func add(_ event: FrameEvent) {
+            count += 1
+            duration += event.ms
+            peak = max(peak, event.ms)
+            if event.jank != nil { judged = true }
+            if event.jank == true { jank += 1; stalled += event.ms }
+            if event.big { big += 1 }
+        }
+    }
+    var batches: [Int: Batch] = [:]
     var quality: [CaptureMetric: MetricCoverage] = [:]
     var jank = 0, big = 0, judged = 0, long50 = 0, long100 = 0, long200 = 0
     var duration = 0.0, stalled = 0.0
@@ -239,8 +252,8 @@ struct FrameStatistics: Sendable {
             guard range?.contains(e.sampleTime) != false else { return }
             intervals.append(e.ns)
             duration += Double(e.ns) / 1e9
-            batchDuration[e.sample, default: 0] += e.ms
-            if e.jank != nil { judged += 1; judgedSamples.insert(e.sample) }
+            batches[e.sample, default: Batch()].add(e)
+            if e.jank != nil { judged += 1 }
             if e.jank == true {
                 events.append(e)
                 jank += 1

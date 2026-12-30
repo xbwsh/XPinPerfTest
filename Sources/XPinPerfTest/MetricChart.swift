@@ -2,14 +2,13 @@ import SwiftUI
 
 struct MetricChart: View {
     let height: CGFloat
-    let compact: Bool
     let title: String
     let symbol: String
     let unit: String
     let color: Color
     let samples: [Sample]
     let metric: KeyPath<Sample, Reading>
-    let reading: Reading?
+    let currentValue: Double?
     let revision: UInt64
     let axis: MetricAxis
     let stats: MetricSummary?
@@ -25,45 +24,32 @@ struct MetricChart: View {
         let plot = MetricPlot(title: title, unit: unit, color: color, samples: samples,
                               metric: metric, revision: revision, axis: axis, visible: visible, ticks: ticks)
         let intervalLow = selection != nil && metric == \.lowFPS
-        let displayValue: Double? = intervalLow ? selectedLow : (selection != nil ? stats?.average : reading?.value)
-        let detailText: String? = {
-            guard !compact else { return nil }
-            if intervalLow {
-                return selectedLow == nil ? "区间需至少 100 个有效帧间隔" : "区间最慢 1% · 曲线为累计读数"
-            }
-            if let stats {
-                guard stats.total > 0 else { return "选区内无采样" }
-                guard let low = stats.minimum, let high = stats.maximum else { return "选区内无有效读数" }
-                return "选区均值 · 范围 \(plot.format(low))–\(plot.format(high))"
-            }
-            return reading?.detail
-        }()
+        let displayValue = intervalLow ? selectedLow : (selection != nil ? stats?.average : currentValue)
 
         VStack(alignment: .leading, spacing: height < 190 ? 5 : 9) {
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Image(systemName: symbol).foregroundStyle(color)
-                        Text(title).font(.system(size: 14, weight: .semibold))
-                        if intervalLow {
-                            Text("选区").font(.caption).foregroundStyle(color)
-                        } else if let stats {
-                            let coverage = stats.count < stats.total ? " · 有效 \(stats.count)/\(stats.total)" : ""
-                            Text("选区\(coverage)")
-                                .font(.caption).foregroundStyle(color)
-                                .lineLimit(1).minimumScaleFactor(0.8)
-                                .help("选区共 \(stats.total) 条采样，\(title)有 \(stats.count) 条有效读数。缺测不参与统计。")
-                        } else if let cadence = powerCadence, cadence.total > 0 {
-                            Text(cadence.shortText)
-                                .font(.caption).foregroundStyle(color)
-                                .lineLimit(1).minimumScaleFactor(0.85).layoutPriority(-1)
-                                .help(cadence.explanation)
-                        }
-                    }
-                    if let detailText {
-                        Text(detailText).font(.caption).foregroundStyle(muted)
-                            .lineLimit(1).truncationMode(.tail).help(detailText)
-                    }
+            HStack(spacing: 6) {
+                Image(systemName: symbol).foregroundStyle(color)
+                Text(title).font(.system(size: 14, weight: .semibold))
+                if intervalLow {
+                    Text(selectedLow == nil ? "选区需 100 个帧间隔" : "选区")
+                        .font(.caption).foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.8)
+                        .help("选区内累计至少 100 个有效帧间隔后才能计算 1% Low。")
+                } else if metric == \.lowFPS, samples.first?.pendingLowIntervals != nil {
+                    Text("累计 100 个帧间隔后显示")
+                        .font(.caption).foregroundStyle(muted).lineLimit(1).minimumScaleFactor(0.8)
+                        .layoutPriority(-1)
+                        .help("1% Low 从保留的第一条采样重新累计。剪掉开头后，时间和累计进度都会从头计算。")
+                } else if let stats {
+                    let coverage = stats.count < stats.total ? " · 有效 \(stats.count)/\(stats.total)" : ""
+                    Text("选区\(coverage)")
+                        .font(.caption).foregroundStyle(color)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .help(selectionHelp(stats, plot: plot))
+                } else if let cadence = powerCadence, cadence.total > 0 {
+                    Text(cadence.shortText)
+                        .font(.caption).foregroundStyle(color)
+                        .lineLimit(1).minimumScaleFactor(0.85).layoutPriority(-1)
+                        .help(cadence.explanation)
                 }
                 Spacer(minLength: 0)
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -72,7 +58,7 @@ struct MetricChart: View {
                         .monospacedDigit().foregroundStyle(color)
                     Text(unit).font(.caption).foregroundStyle(muted)
                 }.fixedSize()
-            }.frame(height: detailText == nil ? 32 : 41)
+            }.frame(height: 32)
             GeometryReader { space in
                 let width = max(1, space.size.width - MetricPlot.leading - MetricPlot.trailing)
                 let height = max(1, space.size.height - 44)
@@ -99,6 +85,12 @@ struct MetricChart: View {
         .frame(height: height)
         .background(panel, in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).stroke(hairline))
+    }
+
+    private func selectionHelp(_ stats: MetricSummary, plot: MetricPlot) -> String {
+        let counts = "选区共 \(stats.total) 条采样，\(title)有 \(stats.count) 条有效读数。缺测不参与统计。"
+        guard let low = stats.minimum, let high = stats.maximum else { return counts }
+        return "\(counts)范围 \(plot.format(low))–\(plot.format(high)) \(unit)"
     }
 }
 
@@ -157,36 +149,49 @@ private struct ChartSelection: View {
                             .frame(width: width, height: height)
                     }
                 }
-                .contentShape(Rectangle())
-                .gesture(drag(width: width))
+                .contentShape(Path(CGRect(x: -5, y: 0, width: width + 10, height: height + 22)))
+                .gesture(select(width: width, height: height, labels: labels))
                 .onChange(of: dragging == nil) { ended in
                     if ended { dragAnchor = nil }
                 }
         }
     }
 
-    private func drag(width: CGFloat) -> some Gesture {
+    private func select(width: CGFloat, height: CGFloat, labels: [ChartTimeLabel]) -> some Gesture {
+        // The 00:00 text extends right of its tick. Clicking the label should
+        // select the first row even on a very dense chart.
+        func time(_ point: CGPoint) -> Double {
+            if point.y >= height, let label = labels.first(where: { abs($0.center - point.x) <= $0.width / 2 }),
+               let tick = label.tickTime { return tick }
+            return visible.time(at: point.x / width)
+        }
         func range(_ value: DragGesture.Value) -> ClosedRange<Double> {
-            let anchor = dragAnchor ?? visible.time(at: value.startLocation.x / width)
+            let anchor = dragAnchor ?? time(value.startLocation)
             let current = visible.time(at: value.location.x / width)
             return min(anchor, current)...max(anchor, current)
         }
         func update(_ value: DragGesture.Value) {
             let region = range(value)
-            let snapped = plot.samples.chartSelection(from: region.lowerBound, to: region.upperBound)
+            let snapped = plot.samples.chartSelection(from: region.lowerBound, to: region.upperBound,
+                                                      in: visible, width: width)
             if selection != snapped { selection = snapped }
         }
-        return DragGesture(minimumDistance: 2)
+        let drag = DragGesture(minimumDistance: 2)
             .updating($dragging) { value, state, _ in state = range(value) }
             .onChanged { value in
                 // Incoming samples can move the time axis during a live drag.
                 // Keep the timestamp through mouse-up, even if GestureState resets first.
-                if dragAnchor == nil { dragAnchor = visible.time(at: value.startLocation.x / width) }
+                if dragAnchor == nil { dragAnchor = time(value.startLocation) }
                 update(value)
             }
             .onEnded { value in
                 if dragAnchor != nil { update(value) }
                 dragAnchor = nil
             }
+        let click = SpatialTapGesture().onEnded { value in
+            let sample = plot.samples.chartSample(at: time(value.location), in: visible)
+            selection = sample.map { $0.seconds...$0.seconds }
+        }
+        return drag.exclusively(before: click)
     }
 }

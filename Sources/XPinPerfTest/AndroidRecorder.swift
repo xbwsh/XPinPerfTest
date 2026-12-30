@@ -13,7 +13,8 @@ actor AndroidRecorder {
     let layer: String?
     nonisolated var path: String { "/data/local/tmp/xpin-perf-" + token }
     static func flags(_ metrics: Set<OptionalMetric>) -> String {
-        "b" + (metrics.contains(.cpu) ? "c" : "") + (metrics.contains(.temperature) ? "t" : "")
+        "b" + (metrics.isDisjoint(with: [.cpu, .hardware]) ? "" : "c") +
+            (metrics.contains(.temperature) ? "t" : "") + (metrics.contains(.hardware) ? "h" : "")
     }
 
     func start(_ adb: ADB, _ device: String, archive: URL, metrics: Set<OptionalMetric>) async throws -> Int64 {
@@ -161,7 +162,7 @@ struct DeviceRecord: Sendable {
         let f = line.split(separator: "|", omittingEmptySubsequences: false)
         guard f.count == 8, f[0] == "XP1", f[1] == token, f[7] == "end",
               let seq = Int(f[2]), seq >= 0, let clock = Int64(f[3]), clock > 0,
-              ["b","bc","bt","bct"].contains(String(f[4])),
+              ["b","bc","bt","bct","bch","bcth"].contains(String(f[4])),
               let bytes = Data(base64Encoded: String(f[5])), let data = String(data: bytes, encoding: .utf8) else { return nil }
         var windows: [(String,[Int64])] = []
         for window in f[6].split(separator: ";") {
@@ -213,7 +214,7 @@ struct DeviceRing: Sendable {
     private(set) var next = 0
     private var previous: Int64 = 0
     private var batch = AndroidFrameBatch()
-    private var baseline: CPUCounters?
+    private var counters = AndroidCounters()
     private var units = BatteryUnits()
 
     init(token: String, origin: Int64) {
@@ -245,29 +246,29 @@ struct DeviceRing: Sendable {
             last = r.clock
         }
         let lost = first - next
-        if lost > 0 { batch.reset(); baseline = nil }
+        if lost > 0 { batch.reset(); counters = AndroidCounters() }
         var result: [Sample] = []
         for i in first...head {
             guard let r = rows[i] else { continue }
             if r.data.hasPrefix("XPIN_RESUMED=1\n") {
                 batch.reset()
-                baseline = nil
+                counters = AndroidCounters()
             }
             for (layer, times) in r.windows { batch.add(times, layer: layer) }
             if r.windows.isEmpty { batch.unavailable("设备未返回图层帧时间", layer: batch.layer) }
             let frames = batch.take()
             let cpuOn = r.flags.contains("c"), tempOn = r.flags.contains("t")
-            if !cpuOn { baseline = nil }
-            let cpu: Reading = cpuOn ? CPUCounters.reading(r.data, baseline: &baseline) : .disabled
+            if !cpuOn { counters = AndroidCounters() }
+            let snapshot = cpuOn ? counters.read(r.data, details: r.flags.contains("h"), time: Double(r.clock) / 1e9) : nil
             var power = Sampler.parsePower(r.data, temperature: tempOn, units: &units,
                                            timestamp: Double(r.clock) / 1e9)
             power.tagAndroidPower(at: Double(r.clock) / 1e9)
             let age = Double(last - r.clock) / 1e9
             var sample = Sample(id: 0, seconds: offset + Double(r.clock - origin) / 1e9,
-                                fps: frames.fps, fpsRevision: revision, cpu: cpu, power: power,
+                                fps: frames.fps, fpsRevision: revision, cpu: snapshot?.cpu ?? .disabled, power: power,
                                 frameIntervalsNS: frames.intervals, continuousAndroidIntervals: true,
                                 frameSegment: frames.segment, batchInfo: frames.info,
-                                cpuRequested: cpuOn, temperatureRequested: tempOn)
+                                cpuRequested: cpuOn, temperatureRequested: tempOn, hardware: snapshot?.hardware)
             sample.delivery = DeliveryInfo(source: "Android 内存缓存", sequence: i, latency: i == head ? latency : nil,
                 buffered: age, recovered: i < head, missing: i == first ? lost : 0)
             result.append(sample)

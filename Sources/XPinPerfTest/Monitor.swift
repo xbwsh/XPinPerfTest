@@ -34,7 +34,7 @@ final class ChartCursor: ObservableObject {
 
     func sample(in samples: [Sample], visible: ClosedRange<Double>) -> Sample? {
         guard let position else { return nil }
-        return samples.hoverSample(at: visible.time(at: position.x), in: visible)
+        return samples.chartSample(at: visible.time(at: position.x), in: visible)
     }
 }
 
@@ -251,11 +251,16 @@ final class Monitor: ObservableObject, Identifiable {
     }
     private var wakeLock: CaptureWakeLock?
     private var announcedKey: String?
+    private func beginThermal(at start: Date) {
+        recordingMetadata.thermalRegionNames = thermal.enabled ? thermal.regionNames : nil
+        thermal.begin(in: store?.directoryURL, id: recordID, at: start, samplePeaks: true)
+    }
+
     @Published private(set) var running = false {
         didSet {
             guard running != oldValue else { return }
             if running {
-                thermal.begin(in: store?.directoryURL, id: recordID, at: recordingMetadata.startedAt)
+                beginThermal(at: recordingMetadata.startedAt)
             } else {
                 thermal.stop()
                 if !hasRecording, thermal.hasCapture, let store {
@@ -304,6 +309,7 @@ final class Monitor: ObservableObject, Identifiable {
     private let ios: IOSBridge?
     private let hdc: HDC?
     private(set) var misses = 0
+    @Published private(set) var harmonyUnresponsive = false
     private var linkRevision = 0
     var recovery: WirelessRecovery? {
         WirelessRecovery(device, session: device.adbSessionID, transport: device.transportID)
@@ -402,6 +408,7 @@ final class Monitor: ObservableObject, Identifiable {
             sessionMessage = ""
         }
         misses = 0
+        if harmonyUnresponsive { harmonyUnresponsive = false }
         if connection != .online { connection = .online }
         if transportLeases.isEmpty { protectTransport() }
         if newDevice != device {
@@ -411,7 +418,7 @@ final class Monitor: ObservableObject, Identifiable {
         }
     }
 
-    func missedScan(complete: Bool, background: Bool) {
+    func missedScan(complete: Bool, background: Bool, noHarmonyReply: Bool = false) {
         guard connection != .offline else { return }
         // Discovery can miss the device while the helper is rebuilding its
         // verified tunnel. A status message is not a sample or a heartbeat.
@@ -423,9 +430,14 @@ final class Monitor: ObservableObject, Identifiable {
         }
         // A failed discovery command is not a confirmed loss of a live transport.
         if !complete, recovery != nil { return }
-        if complete { misses += 1 }
-        let threshold = running ? (device.isWireless ? 6 : 2) : (background ? 2 : 1)
-        if !complete || misses < threshold || awaitingCachedAndroid || awaitingHarmonyStream {
+        if harmonyUnresponsive != noHarmonyReply { harmonyUnresponsive = noHarmonyReply }
+        // A listed but silent handset gets a second check before retiring an
+        // idle connection. A failed host-wide listing never counts as a miss.
+        // Active captures retain their existing stream and recovery policy.
+        let counted = complete || (noHarmonyReply && !running)
+        if counted { misses += 1 }
+        let threshold = running ? (device.isWireless ? 6 : 2) : (background || noHarmonyReply ? 2 : 1)
+        if !counted || misses < threshold || awaitingCachedAndroid || awaitingHarmonyStream {
             if running, recovery != nil, connection != .checking {
                 linkRevision += 1
                 sessionMessage = "无线连接中断，正在确认设备身份…"
@@ -464,6 +476,7 @@ final class Monitor: ObservableObject, Identifiable {
     var recordedAt: Date { unloaded?.date ?? history.first?.capturedAt ?? recordingMetadata.startedAt }
     var recordedApp: String { recordingMetadata.application }
     var recordedBundleID: String { recordingMetadata.bundleID }
+    var recordedThermalDeviceName: String { recordingMetadata.thermalDeviceName ?? device.modelName }
     private func knownApp(_ id: String) -> InstalledApp? {
         let listed = packages.first { $0.id == id }
         if let listed, listed.name != id || listed.icon != nil {
@@ -558,7 +571,9 @@ final class Monitor: ObservableObject, Identifiable {
                         application: recordingMetadata.application,
                         appVersion: recordingMetadata.appVersion,
                         bundleID: recordingMetadata.bundleID,
-                        startedAt: recordedAt, samples: history, dualCell: dualCell, removedCount: removedCount, originals: timeline.originals)
+                        startedAt: recordedAt, samples: history, dualCell: dualCell, removedCount: removedCount,
+                        originals: timeline.originals, thermalRegionNames: recordingMetadata.thermalRegionNames,
+                        thermalRecord: thermal.record)
     }
 
     var validPackage: Bool {
@@ -967,7 +982,7 @@ final class Monitor: ObservableObject, Identifiable {
 
     private var connectionLeases: [DeviceLease] = []
 
-    func start() {
+    func start(thermalDeviceName: String? = nil) {
         guard canStart, !running else { return }
         let leases: [DeviceLease]
         do {
@@ -984,7 +999,7 @@ final class Monitor: ObservableObject, Identifiable {
             onArchive(archivedRecording())
         }
         connectionLeases = leases
-        beginRecording()
+        beginRecording(thermalDeviceName: thermalDeviceName)
         switch selectedPlatform {
         case .android:
             guard let adb else { return }
@@ -1011,7 +1026,7 @@ final class Monitor: ObservableObject, Identifiable {
     }
 
     private(set) var capabilities = CaptureCapabilities()
-    private func beginRecording() {
+    private func beginRecording(thermalDeviceName: String?) {
         finalGraphics = nil
         graphicsWindow = nil
         invalidateVerification()
@@ -1024,7 +1039,8 @@ final class Monitor: ObservableObject, Identifiable {
         recordingMetadata = RecordingMetadata(platform: selectedPlatform.rawValue, device: deviceName,
                                               deviceModel: details.model, osVersion: details.os,
                                               application: appName, appVersion: app?.version ?? "",
-                                              bundleID: targetPackage, startedAt: Date())
+                                              bundleID: targetPackage, startedAt: Date(),
+                                              thermalDeviceName: thermal.enabled ? thermalDeviceName ?? device.modelName : nil)
         if selectedPlatform == .iPhone {
             recordingMetadata.referenceDevice = AppleReference.fingerprint(device.id)
         }
@@ -1288,13 +1304,16 @@ final class Monitor: ObservableObject, Identifiable {
                     let waiting = revision != fpsRevision || (harmony && fps.value == nil)
                     let geometry = revision == fpsRevision ? frames.geometry : nil
                     append(Sample(id: history.count, seconds: tick - start, fps: fps,
-                                  fpsRevision: revision, cpu: optionalMetrics.contains(.cpu) ? readings.cpu : .disabled,
+                                  fpsRevision: revision, cpu: readings.cpu,
                                   lowFPS: Reading(detail: waiting ? fps.detail : "等待 100 个有效帧间隔"),
                                   power: readings.power,
                                   frameIntervalsNS: revision == fpsRevision ? frames.intervals : [],
                                   continuousAndroidIntervals: harmony ? nil : true,
                                   frameSegment: frames.segment, batchInfo: revision == fpsRevision ? frames.info : nil,
+                                  cpuRequested: requested.contains(.cpu) || (!harmony && requested.contains(.hardware)),
+                                  temperatureRequested: !harmony && requested.contains(.temperature),
                                   gameOutput: geometry?.output, gameDisplay: geometry?.display,
+                                  hardware: frames.hardware,
                                   delivery: DeliveryInfo(source: harmony ? "HDC" : "ADB", latency: latency)), sampledAt: sampledAt)
                 }
                 if harmony {
@@ -1427,7 +1446,12 @@ final class Monitor: ObservableObject, Identifiable {
         for var raw in rows {
             if selectedPlatform != .iPhone { raw.powerSequence = UInt64(timeline.originals.count) }
             raw.profile = capabilities.observe(raw, device: device)
-            for part in raw.splitFrames(after: timeline.originals.last) { timeline.append(part) }
+            for var part in raw.splitFrames(after: timeline.originals.last) {
+                // Resolve temperatures after splitting buffered FPS batches. Arrival
+                // time and the edited display clock need not match capture time.
+                if let time = part.capturedAt { part.thermalPeaks = thermal.takePeaks(at: time) }
+                timeline.append(part)
+            }
         }
         checkpoint()
         sampleRevision &+= 1
@@ -1476,7 +1500,9 @@ final class Monitor: ObservableObject, Identifiable {
         record.recordingMetadata = recordingMetadata
         record.frameVerification = frameVerification
         record.timeline = timeline
-        record.optionalMetrics = optionalMetrics
+        var displayed = optionalMetrics
+        if displayed.remove(.hardware) != nil { displayed.insert(.cpu) }
+        record.optionalMetrics = displayed
         record.recordID = recordID
         record.thermal.restore(thermal.record)
         thermal.restore(nil)
@@ -1493,7 +1519,7 @@ final class Monitor: ObservableObject, Identifiable {
     func resetRecording() {
         guard canReset, retireRecording() else { return }
         clearRecording()
-        if running { thermal.begin(in: store?.directoryURL, id: recordID, at: Date()) }
+        if running { beginThermal(at: Date()) }
     }
 
     private func clearRecording() {
@@ -1531,7 +1557,7 @@ final class Monitor: ObservableObject, Identifiable {
         await export { _ in url }
     }
 
-    func export(format: FrameExport = .legacy, onFailure: ((String) -> Void)? = nil, chooseDestination: (SampleRecording) -> URL?) async {
+    func export(format: FrameExport = .report, onFailure: ((String) -> Void)? = nil, chooseDestination: (SampleRecording) -> URL?) async {
         guard !exporting, !editing, sampleCount > 0 else { return }
         exporting = true
         let archivedHeader = unloaded

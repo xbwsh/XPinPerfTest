@@ -738,7 +738,7 @@ extension Regression {
         wifi.stop()
         try require(!wifi.followsForeground && wifi.harmonyForegroundTarget == nil && wifi.package == game,
                     "HDC focus changed a stopped recording")
-        await wifi.export(to: work.appendingPathComponent("harmony.xlsx"))
+        await wifi.export(format: .legacy) { _ in work.appendingPathComponent("harmony.xlsx") }
         try require(!wifi.hasUnexportedChanges && wifi.exportRecording.platform == "Harmony" &&
                     SampleExcelExporter.suggestedFilename(for: wifi.exportRecording).contains("-Harmony-"), "HDC Excel metadata")
         wifi.selectedRange = 0...wifi.recordingDuration
@@ -945,6 +945,158 @@ extension Regression {
             }
         }
         print("PASS: Harmony live address changes, warmup, concurrent clients, custom ports and missing restart acknowledgement")
+    }
+
+    static func harmonyIdleHealth(_ work: URL) async throws {
+        let fm = FileManager.default
+        let dir = work.appendingPathComponent("hdc-idle-health")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        func file(_ name: String) -> URL { dir.appendingPathComponent(name) }
+        func mark(_ name: String) throws { try Data().write(to: file(name)) }
+        func calls() throws -> [String] {
+            try String(contentsOf: file("hdc-calls"), encoding: .utf8).components(separatedBy: "\n").filter { !$0.isEmpty }
+        }
+        try fm.copyItem(at: work.appendingPathComponent("hdc"), to: file("hdc"))
+        try mark("no-usb")
+        try mark("wifi")
+        let hdc = HDC(executable: file("hdc"))
+        let center = DeviceCenter(adb: nil, ios: nil, hdc: hdc, catalog: nil)
+        let address = "192.0.2.4:5555"
+        await center.connectHarmonyWireless(address: address)
+        guard let handset = center.selected, let peer = WirelessPeer(handset.device) else {
+            throw Failed("missing idle Harmony phone")
+        }
+        handset.package = "com.example.game.hw"
+        let verified = handset.device
+        try mark("warming")
+        let before = try calls().count
+        await center.refreshDevices(userInitiated: false)
+        let probes = try calls().dropFirst(before)
+        try require(handset.connection == .online && handset.device == verified && handset.canStart &&
+                    center.harmonyLinkIssue(for: handset) == nil &&
+                    probes.filter { $0.contains("\"bm get -u\"") }.count == 2 &&
+                    !probes.contains { $0.contains("param get") || $0.contains("tconn") },
+                    "temporary empty shell result invalidated a verified idle HDC link")
+        try mark("unidentified-wifi")
+        await center.refreshDevices(userInitiated: false)
+        try require(handset.connection == .checking && handset.misses == 1 && !handset.canStart &&
+                    center.harmonyLinkIssue(for: handset)?.label == "未响应" &&
+                    handset.device == verified && center.startBlocker(for: handset) != nil,
+                    "silent HDC listing was usable or lost its verified identity")
+        try fm.removeItem(at: file("unidentified-wifi"))
+        await center.refreshDevices(userInitiated: false)
+        try require(handset.connection == .online && center.selected === handset && handset.canStart &&
+                    handset.misses == 0 && center.harmonyLinkIssue(for: handset) == nil, "idle recovery lost selection")
+        try mark("failure")
+        for _ in 0..<2 { await center.refreshDevices(userInitiated: false) }
+        try require(handset.connection == .checking && handset.misses == 0 &&
+                    center.harmonyLinkIssue(for: handset)?.label == "检查失败", "host errors counted as device loss")
+        try fm.removeItem(at: file("failure"))
+        try mark("unidentified-wifi")
+        for _ in 0..<2 { await center.refreshDevices(userInitiated: false) }
+        try require(handset.connection == .offline && center.sidebarMonitors.isEmpty &&
+                    center.deviceMessage.contains("未响应") && center.shortcut(for: peer) == .retry &&
+                    center.reconnectHint(for: peer)?.contains("未响应") == true &&
+                    !(try calls().contains { $0.contains("tconn") }), "stale Connected entry stuck checking or redialed")
+        try fm.removeItem(at: file("unidentified-wifi"))
+        try mark("silent-after-handshake")
+        await center.reconnect(peer)
+        try require(center.connected.isEmpty && center.reconnectHint(for: peer)?.contains("未响应") == true &&
+                    !center.wirelessMessage.contains("解锁"), "silent wireless handshake reported as authorization failure")
+        try fm.removeItem(at: file("silent-after-handshake"))
+        try fm.removeItem(at: file("unidentified-wifi"))
+        await center.connectHarmonyWireless(address: address)
+        guard let restored = center.selected else { throw Failed("failed to reopen verified HDC link") }
+        try mark("replacement")
+        let start = try calls().count
+        await center.refreshDevices(userInitiated: false)
+        try require(restored.connection == .offline && center.connected.isEmpty &&
+                    (try calls().dropFirst(start).filter { $0.contains("\"bm get -u\"") }.count) == 1,
+                    "positive HDC identity change retried or retained old phone")
+        try fm.removeItem(at: file("no-usb"))
+        await center.refreshDevices()
+        guard let wired = center.harmonyUSB(for: peer) else { throw Failed("missing verified USB alternative") }
+        try require(wired.hardwareSerial == peer.serial && wired.transport == "USB" && center.connected.isEmpty,
+                    "automatic USB switch or matched replacement phone")
+        await center.connectPending(wired)
+        try require(center.selected?.device == wired && center.connected.count == 1 &&
+                    center.harmonyUSB(for: peer) == nil, "explicit USB selection failed")
+        await center.beginShutdown().value
+        print("PASS: HDC idle identity retry, stale Connected timeout, mismatch, verified USB alternative")
+    }
+
+    static func harmonyStalledWireless(_ work: URL) async throws {
+        let dir = work.appendingPathComponent("hdc-stalled-wireless")
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        func file(_ name: String) -> URL { dir.appendingPathComponent(name) }
+        func mark(_ name: String) throws { try Data().write(to: file(name)) }
+        func clear(_ name: String) throws { try fm.removeItem(at: file(name)) }
+        func calls() throws -> [String] {
+            try String(contentsOf: file("hdc-calls"), encoding: .utf8).components(separatedBy: "\n").filter { !$0.isEmpty }
+        }
+        try fm.copyItem(at: work.appendingPathComponent("hdc"), to: file("hdc"))
+        let hdc = HDC(executable: file("hdc"))
+        let center = DeviceCenter(adb: nil, ios: nil, hdc: hdc, catalog: nil)
+        let address = "192.0.2.4:5555"
+        try mark("hidden-listener")
+        try mark("needs-port")
+        await center.refreshDevices()
+        guard let source = center.pendingDevices.first else { throw Failed("missing HDC cable") }
+        let prompt = await center.switchPendingToWireless(source)
+        try require(prompt == nil && !center.wirelessSuccess && center.wirelessMessage.contains("监听") &&
+                    center.pendingDevices == [source], "open phone listener prompted a restart or lost USB")
+        _ = await center.switchPendingToWireless(source, confirmed: source)
+        try require(!center.wirelessSuccess && !(try calls()).contains(where: { $0.contains("tmode") || $0.contains("12345") }),
+                    "restarted a listening port or tried an unrelated socket")
+        try clear("hidden-listener")
+        try mark("late-listener")
+        _ = await center.switchPendingToWireless(source, confirmed: source)
+        try require(!center.wirelessSuccess && !(try calls()).contains(where: { $0.contains("tmode") }),
+                    "restarted a port that began listening while connecting")
+        try clear("late-listener")
+        try clear("needs-port")
+        _ = await center.switchPendingToWireless(source)
+        guard center.wirelessSuccess, let wifi = center.selected, let peer = WirelessPeer(wifi.device) else {
+            throw Failed("wireless handoff failed")
+        }
+        try mark("unidentified-wifi")
+        for _ in 0..<2 { await center.refreshDevices(userInitiated: false) }
+        try require(wifi.connection == .offline && center.connected.isEmpty && center.harmonyUSB(for: peer) == source &&
+                    center.shortcut(for: peer) == .retry && center.sidebarPending.isEmpty,
+                    "idle Wi-Fi loss did not restore the verified cable choice")
+        try clear("unidentified-wifi")
+        await center.reconnect(peer)
+        guard let second = center.selected, center.wirelessSuccess else { throw Failed("HDC reconnect failed") }
+        try mark("different-usb")
+        try mark("unidentified-wifi")
+        for _ in 0..<2 { await center.refreshDevices(userInitiated: false) }
+        try require(second.connection == .offline && center.harmonyUSB(for: peer) == nil &&
+                    center.connected.isEmpty, "offered the wrong USB handset")
+        try clear("different-usb")
+        try clear("unidentified-wifi")
+        try mark("stalled-wifi")
+        let before = try calls().count
+        let start = ContinuousClock.now
+        await center.reconnect(peer)
+        let elapsed = start.duration(to: .now)
+        let requests = try calls().dropFirst(before)
+        try require(!center.wirelessSuccess && center.wirelessMessage.contains("未响应") &&
+                    center.harmonyUSB(for: peer) == source && center.connected.isEmpty &&
+                    requests.filter { $0.contains(address) && $0.contains("bm get -u") }.count == 2 &&
+                    !requests.contains { $0.contains("tconn") || $0.contains("tmode") } && elapsed < .seconds(9),
+                    "silent Connected endpoint was retried twice or restarted: \(elapsed)")
+        try clear("stalled-wifi")
+        try mark("replacement")
+        await center.connectHarmonyWireless(address: "192.0.2.4", for: peer)
+        try require(!center.wirelessSuccess && center.connected.isEmpty && center.harmonyUSB(for: peer) == source,
+                    "an IP-only retry accepted the wrong phone or discarded USB")
+        try clear("replacement")
+        await center.connectHarmonyWireless(address: " 192.0.2.4 ", for: peer)
+        try require(center.wirelessSuccess && center.selected?.selectedDevice == address,
+                    "bare IP did not resolve to the verified HDC address")
+        await center.beginShutdown().value
+        print("PASS: HDC hidden listener, IP-only input, silent route bounded to \(elapsed), exact USB fallback")
     }
 
     static func harmonyShutdown(_ work: URL) async throws {

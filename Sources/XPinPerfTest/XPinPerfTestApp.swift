@@ -37,6 +37,8 @@ struct Dashboard: View {
     @ObservedObject var center: DeviceCenter
     @StateObject private var analysis = AnalysisWorkspace(.performance)
     @ViewState private var showAnalysis = false
+    @ViewState private var analysisReplay: (file: ThermalRecord, time: Int64)?
+    @ViewState private var exportingThermal = false
     var automaticTasks = true
     var requestInstall: ((PreparedUpdate) -> Void)?
     @ViewState private var checkingUpdate = false
@@ -64,11 +66,12 @@ struct Dashboard: View {
                 .padding(.bottom, 14)
 
                 DeviceSidebar(center: center, search: search, analysis: analysis, showAnalysis: $showAnalysis)
+                    .disabled(exportingThermal)
                 HStack(spacing: 8) {
                     SidebarSettings(checking: checkingUpdate || preparingUpdate) {
                         Task { await checkForUpdates(manual: true) }
                     }
-                    ConnectionDiagnosticsButton(empty: center.hasSearched && !center.refreshing && center.connected.isEmpty && center.sidebarPending.isEmpty,
+                    ConnectionDiagnosticsButton(empty: center.hasSearched && !center.refreshing && center.connected.isEmpty && center.discoveredDevices.isEmpty,
                                                 snapshot: center.diagnostics)
                     Spacer(minLength: 2)
                     Button {
@@ -122,8 +125,12 @@ struct Dashboard: View {
             }
             .xpinSidebar()
             ZStack {
-                if showAnalysis {
-                    AnalysisPane(analysis)
+                if showAnalysis, let replay = analysisReplay {
+                    let source = center.monitors.first { $0.thermal.record == replay.file }
+                    ThermalReplayPage(replay.file, initialUS: replay.time, backTitle: "返回分析",
+                                      deviceName: source?.recordedThermalDeviceName) { analysisReplay = nil }
+                } else if showAnalysis {
+                    AnalysisPane(analysis).onThermalReplay { analysisReplay = ($0, $1) }
                 } else if let monitor = center.selected {
                     if monitor.unloaded != nil {
                         ProgressView("正在载入测试记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -135,6 +142,8 @@ struct Dashboard: View {
                 }
             }
             .motion(showAnalysis)
+            .onPreferenceChange(ThermalReplayExporting.self) { exportingThermal = $0 }
+            .onChange(of: showAnalysis) { if !$0 { analysisReplay = nil } }
         }
         .background(canvas.ignoresSafeArea())
         .tint(accent)

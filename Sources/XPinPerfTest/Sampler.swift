@@ -74,8 +74,15 @@ struct Sample: Identifiable, Codable, Sendable {
     var gameOutput: GameResolution.Pixels?
     var gameDisplay: GameResolution.Pixels?
     var batteryCelsius: Double?
+    var hardware: AndroidHardware?
+    // One value per bound region, in the order captured by RecordingMetadata.
+    var thermalPeaks: [Double]?
     var delivery: DeliveryInfo?
     var wirelessGap: Bool? = nil
+    // Rebuilt for the visible timeline only. Raw recordings leave these nil.
+    var originalSeconds: Double?
+    var pendingLowIntervals: Int?
+    var pendingTailIntervals: Int?
 
     func sameFrameSegment(as previous: Sample) -> Bool {
         fpsRevision == previous.fpsRevision && frameSegment == previous.frameSegment
@@ -84,9 +91,12 @@ struct Sample: Identifiable, Codable, Sendable {
 
 enum OptionalMetric: String, CaseIterable, Sendable {
     case cpu = "整机 CPU", temperature = "电池温度"
+    case hardware = "硬件明细（分核、GPU、应用 CPU 与内存）"
     case frameTime = "帧时间峰值", lowTail = "0.1% Low"
     case jank = "Jank", bigJank = "BigJank", stutter = "卡顿率"
     case p95 = "P95 帧时间", p99 = "P99 帧时间", p999 = "P99.9 帧时间"
+
+    static let frameMetrics = allCases.filter { ![.cpu, .temperature, .hardware].contains($0) }
 }
 
 extension Reading {
@@ -102,7 +112,7 @@ actor Sampler: PollingSampler {
     private let adb: ADB
     private let device: String
     private let package: String
-    private var cpuBaseline: CPUCounters?
+    private var counters = AndroidCounters()
     private var batch = AndroidFrameBatch()
     private var manualLayer: String?
     private var generation = 0
@@ -123,11 +133,10 @@ actor Sampler: PollingSampler {
             manualLayer = layer
             resetFrames()
         }
-        let frames = batch.take()
-        if !metrics.contains(.cpu) { cpuBaseline = nil }
-        async let cpu: Reading = metrics.contains(.cpu) ? self.cpu() : .disabled
+        var frames = batch.take()
+        async let cpu = self.processor(metrics)
         async let power = self.power(temperature: metrics.contains(.temperature))
-        let result = await (frames, cpu, power)
+        let (snapshot, battery) = await (cpu, power)
         // Frame polling runs independently. A mismatched read invalidates
         // this tick, including frames collected before the other reads returned.
         if let error = identityFailure {
@@ -136,9 +145,10 @@ actor Sampler: PollingSampler {
             batteryUnits = BatteryUnits()
             let missing = Reading(detail: error.localizedDescription)
             batch.unavailable(missing.detail, layer: layer)
-            return (batch.take(), metrics.contains(.cpu) ? missing : .disabled, missing)
+            return (batch.take(), metrics.isDisjoint(with: [.cpu, .hardware]) ? .disabled : missing, missing)
         }
-        return result
+        frames.hardware = snapshot.hardware
+        return (frames, snapshot.cpu, battery)
     }
 
     private func resetFrames() {
@@ -148,7 +158,7 @@ actor Sampler: PollingSampler {
     }
 
     func resetSamplingState() {
-        cpuBaseline = nil
+        counters = AndroidCounters()
         resetFrames()
     }
 
@@ -273,14 +283,20 @@ actor Sampler: PollingSampler {
         return Set(timestamps).sorted()
     }
 
-    func cpu() async -> Reading {
+    private func processor(_ metrics: Set<OptionalMetric>) async -> (cpu: Reading, hardware: AndroidHardware?) {
+        guard !metrics.isDisjoint(with: [.cpu, .hardware]) else {
+            counters = AndroidCounters()
+            return (.disabled, nil)
+        }
+        let details = metrics.contains(.hardware)
+        let command = details ? AndroidHardware.command(package: package) : nil
         do {
-            let output = try await adb.samplingShell(device, "head -n 1 /proc/stat 2>/dev/null", timeout: 6)
-            return CPUCounters.reading(output, baseline: &cpuBaseline)
+            let output = try await adb.samplingShell(device, command ?? "head -n 1 /proc/stat 2>/dev/null", timeout: 6)
+            return counters.read(output, details: details, time: ProcessInfo.processInfo.systemUptime)
         } catch {
             if let failure = error as? ADBIdentityError { identityFailure = failure }
-            cpuBaseline = nil
-            return Reading(detail: error.localizedDescription)
+            counters = AndroidCounters()
+            return (Reading(detail: error.localizedDescription), details ? AndroidHardware() : nil)
         }
     }
 
@@ -478,6 +494,7 @@ struct FrameReadings: Sendable {
     let segment: Int
     var info: FrameBatchInfo?
     var geometry: HarmonySampler.Geometry?
+    var hardware: AndroidHardware?
 }
 
 /// Keep a separate scale per source for the lifetime of one sampler.
@@ -673,14 +690,17 @@ struct SlowFrames: Sendable {
         }
     }
 
+    static let onePercent = 100
+    static let oneTenthPercent = 1_000
     private let divisor: Int
-    init(tail: Int = 100) { divisor = tail }
+    init(tail: Int = SlowFrames.onePercent) { divisor = tail }
+    var intervalCount: Int { slow.count + other.count }
     private var slow = MinHeap()
     private var other = MinHeap() // Negative durations put the longest at the root.
     private var sum: Int64 = 0
 
     mutating func add(_ nanoseconds: Int64) {
-        let target = (slow.count + other.count) / divisor + 1
+        let target = intervalCount / divisor + 1
         if let cutoff = slow.first, nanoseconds > cutoff {
             let displaced = slow.removeFirst()
             sum += nanoseconds - displaced
@@ -697,7 +717,7 @@ struct SlowFrames: Sendable {
     }
 
     var lowFPS: Double? {
-        guard slow.count + other.count >= divisor, sum > 0 else { return nil }
+        guard intervalCount >= divisor, sum > 0 else { return nil }
         return Double(slow.count) * 1_000_000_000 / Double(sum)
     }
 }
@@ -763,7 +783,7 @@ struct FrameWindow {
     }
 }
 
-struct CPUCounters {
+struct CPUCounters: Sendable {
     let total: UInt64
     let idle: UInt64
 
@@ -771,20 +791,30 @@ struct CPUCounters {
         let current = CPUCounters(output)
         defer { baseline = current }
         guard let current else { return Reading(detail: "设备未提供 CPU 计数") }
-        guard let previous = baseline, current.total > previous.total, current.idle >= previous.idle else {
+        guard let value = current.usage(since: baseline) else {
             return Reading(detail: "正在建立 CPU 基线")
         }
-        let total = Double(current.total - previous.total)
-        let idle = Double(current.idle - previous.idle)
-        return Reading(value: max(0, min(100, 100 * (1 - idle / total))), detail: "整机 CPU · 所有核心平均")
+        return Reading(value: value, detail: "整机 CPU · 所有核心平均")
+    }
+
+    func usage(since previous: CPUCounters?) -> Double? {
+        guard let previous, total > previous.total, idle >= previous.idle else { return nil }
+        let elapsed = total - previous.total, waiting = idle - previous.idle
+        guard waiting <= elapsed else { return nil }
+        return 100 * (1 - Double(waiting) / Double(elapsed))
     }
 
     init?(_ output: String) {
-        guard let line = output.split(whereSeparator: { $0.isNewline }).first else { return nil }
-        let system = line.split(whereSeparator: { $0.isWhitespace })
-        guard system.first == "cpu", system.count >= 5 else { return nil }
-        let fields = system.dropFirst().prefix(8).compactMap { UInt64($0) }
-        guard fields.count >= 5 else { return nil }
+        guard let line = output.split(whereSeparator: \.isNewline).first(where: {
+            $0.hasPrefix("cpu ") || $0.hasPrefix("cpu\t")
+        }) else { return nil }
+        self.init(ticks: line.split(whereSeparator: \.isWhitespace).dropFirst())
+    }
+
+    init?(ticks: ArraySlice<Substring>) {
+        let fields = ticks.prefix(8).compactMap { UInt64($0) }
+        guard fields.count == min(ticks.count, 8), fields.count >= 5,
+              fields.allSatisfy({ $0 <= UInt64.max / 8 }) else { return nil }
         // Guest time is already included in the user and nice fields.
         total = fields.reduce(0, +)
         idle = fields[3] + fields[4]

@@ -15,16 +15,16 @@ struct RecordingTimeline: Sendable {
     private(set) var edits: [IndexSet] = []
     private var walker = FrameWalker()
     private var derived: Set<OptionalMetric> = []
-    private var tail = SlowFrames(tail: 1000)
+    private var tail = SlowFrames(tail: SlowFrames.oneTenthPercent)
 
     // Only derived metrics can be reconstructed from the mandatory frame batches.
     // CPU and battery temperature always retain their actual acquisition gaps.
     mutating func configure(_ enabled: Set<OptionalMetric>) {
-        let next = enabled.subtracting([.cpu, .temperature, .frameTime])
+        let next = enabled.intersection(OptionalMetric.frameMetrics).subtracting([.frameTime])
         guard next != derived else { return }
         derived = next
         walker = FrameWalker()
-        tail = SlowFrames(tail: 1000)
+        tail = SlowFrames(tail: SlowFrames.oneTenthPercent)
         for index in visible.indices {
             var row = visible[index]
             decorate(&row, raw: originals[row.id])
@@ -107,6 +107,8 @@ struct RecordingTimeline: Sendable {
 
     private mutating func present(_ raw: Sample) {
         var sample = raw
+        sample.originalSeconds = raw.id > visible.count ? raw.seconds - originals[0].seconds : nil
+        sample.pendingLowIntervals = nil
         sample.power = raw.power.scaledPower(dualCell: dualCell)
         if let previous = visible.last {
             sample.followsCut = previous.id + 1 != raw.id
@@ -131,8 +133,9 @@ struct RecordingTimeline: Sendable {
             sample.frameIntervalsNS = nil // Only the original needs the batch.
             if let low = slowFrames.lowFPS {
                 sample.lowFPS = Reading(value: low, detail: "全程累计 · 最慢 1% 帧间隔")
-            } else if raw.lowFPS.value != nil || raw.lowFPS.detail.isEmpty {
-                sample.lowFPS = Reading(detail: "等待 100 个有效帧间隔")
+            } else {
+                sample.pendingLowIntervals = slowFrames.intervalCount
+                sample.lowFPS = Reading(detail: "已累计 \(slowFrames.intervalCount)/\(SlowFrames.onePercent) 个有效帧间隔")
             }
         } else if canUndo, raw.lowFPS.value != nil {
             // Never reuse a pre-cut aggregate from a legacy bridge.
@@ -162,12 +165,17 @@ struct RecordingTimeline: Sendable {
         sample.peakMS = peak
         sample.jankCount = janks
         sample.extraValues = nil
+        sample.pendingTailIntervals = nil
         guard !derived.isEmpty, sample.wirelessGap != true else { return }
         if needsDistribution { times.sort() }
         var values: [String: Double] = [:]
         for metric in derived {
             switch metric {
-            case .lowTail: values[metric.rawValue] = tail.lowFPS
+            case .lowTail:
+                values[metric.rawValue] = tail.lowFPS
+                if raw.frameIntervalsNS != nil, tail.intervalCount < SlowFrames.oneTenthPercent {
+                    sample.pendingTailIntervals = tail.intervalCount
+                }
             case .jank where judged: values[metric.rawValue] = Double(janks)
             case .bigJank where judged: values[metric.rawValue] = Double(big)
             case .stutter where judged: values[metric.rawValue] = 100 * stalled / total
@@ -224,7 +232,7 @@ struct RecordingTimeline: Sendable {
     }
 
     private mutating func rebuild() {
-        tail = SlowFrames(tail: 1000)
+        tail = SlowFrames(tail: SlowFrames.oneTenthPercent)
         walker = FrameWalker()
         visible = []
         metrics = MetricIndex()
@@ -243,6 +251,26 @@ struct RecordingTimeline: Sendable {
 extension Array where Element == Sample {
     /// Elapsed time on the edited timeline, even when the last metric is missing.
     var recordingDuration: Double { last?.seconds ?? 0 }
+
+    /// Hover and single-click must identify the same row even when that metric is nil.
+    func chartSample(at time: Double, in visible: ClosedRange<Double>) -> Sample? {
+        guard let sample = hoverSample(at: time, in: visible), abs(sample.seconds - time) <= 0.60 else { return nil }
+        return sample
+    }
+
+    /// Allow a small inset at the first and last plotted points. Never pull
+    /// neighboring samples into a drag through a gap or outside a zoomed view.
+    func chartSelection(from anchor: Double, to current: Double, in visible: ClosedRange<Double>,
+                        width: Double) -> ClosedRange<Double> {
+        var start = Swift.min(anchor, current)
+        var end = Swift.max(anchor, current)
+        let inset = 6 * visible.span / Swift.max(1, width)
+        if let first, first.seconds == visible.lowerBound, start - first.seconds <= inset,
+           chartSample(at: start, in: visible)?.id == first.id { start = first.seconds }
+        if let last, last.seconds == visible.upperBound, last.seconds - end <= inset,
+           chartSample(at: end, in: visible)?.id == last.id { end = last.seconds }
+        return chartSelection(from: start, to: end)
+    }
 
     /// Use the same two samples as the selection steppers, even during a
     /// backwards drag. Keep the dragged region visible across an empty gap.

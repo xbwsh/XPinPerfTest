@@ -1,7 +1,13 @@
 import Foundation
+import XPinCore
 
 enum FrameExport: String, CaseIterable, Sendable {
-    case full = "完整 Excel（含逐帧）", legacy = "兼容 Excel（单表）", csv = "逐帧 CSV"
+    case report = "精简 Excel（概览与采样明细）"
+    case full = "详细 Excel（含逐帧与诊断）"
+    case legacy = "兼容 Excel（Data_v4 单表）"
+    case csv = "逐帧 CSV"
+
+    var fileExtension: String { self == .csv ? "csv" : "xlsx" }
 
     static var threshold: Double {
         let fps = UserDefaults.standard.integer(forKey: "frameTarget")
@@ -47,50 +53,55 @@ enum FrameExport: String, CaseIterable, Sendable {
                 chunk = String(skeleton.dropLast("</sheetData>\n</worksheet>".count))
             }
         }
-        try begin()
-        try rec.walk { e in
-            if self == .full && count >= min(1_048_574, max(1, pageSize)) { try finish(); try begin() }
-            count += 1
-            let s = rec.originals.indices.contains(e.sample) ? rec.originals[e.sample] : nil
-            let origin = s?.batchInfo?.source ?? "unknown"
-            let source = ["SurfaceFlinger", "CoreProfile", "RenderService"].contains(origin) ? origin : "unknown"
-            let fields: [String] = [e.time.map { String($0 * 1000) } ?? "", String(e.ms), String(e.segment), String(e.sample),
-                          e.jank == nil ? "warmup" : "valid", e.jank.map { $0 ? "1" : "0" } ?? "",
-                          e.jank == nil ? "" : (e.big ? "1" : "0"), e.time == nil ? "0" : "1",
-                          String(e.sampleTime * 1000), String(e.index), source]
-            if self == .csv {
-                chunk += fields.joined(separator: ",") + "\r\n"
-            } else {
-                let r = count + 2
-                chunk += "<row r=\"\(r)\">"
-                for (i,v) in fields.enumerated() where !v.isEmpty {
-                    let ref = X.columnName(i) + String(r)
-                    chunk += i == 4 || i == 10
-                        ? "<c r=\"\(ref)\" t=\"inlineStr\"><is><t>\(X.xmlEscape(v))</t></is></c>"
-                        : "<c r=\"\(ref)\"><v>\(v)</v></c>"
+        if self == .csv { try begin() }
+        // The common two-sheet report never materializes per-frame XML.
+        if self != .report {
+            try rec.walk { e in
+                if pages == 0 { try begin() }
+                if self == .full && count >= min(1_048_574, max(1, pageSize)) { try finish(); try begin() }
+                count += 1
+                let s = rec.originals.indices.contains(e.sample) ? rec.originals[e.sample] : nil
+                let origin = s?.batchInfo?.source ?? "unknown"
+                let source = ["SurfaceFlinger", "CoreProfile", "RenderService"].contains(origin) ? origin : "unknown"
+                let fields: [String] = [e.time.map { String($0 * 1000) } ?? "", String(e.ms), String(e.segment), String(e.sample),
+                              e.jank == nil ? "warmup" : "valid", e.jank.map { $0 ? "1" : "0" } ?? "",
+                              e.jank == nil ? "" : (e.big ? "1" : "0"), e.time == nil ? "0" : "1",
+                              String(e.sampleTime * 1000), String(e.index), source]
+                if self == .csv {
+                    chunk += fields.joined(separator: ",") + "\r\n"
+                } else {
+                    let r = count + 2
+                    chunk += "<row r=\"\(r)\">"
+                    for (i,v) in fields.enumerated() where !v.isEmpty {
+                        let ref = X.columnName(i) + String(r)
+                        chunk += i == 4 || i == 10
+                            ? "<c r=\"\(ref)\" t=\"inlineStr\"><is><t>\(X.xmlEscape(v))</t></is></c>"
+                            : "<c r=\"\(ref)\"><v>\(v)</v></c>"
+                    }
+                    chunk += "</row>"
                 }
-                chunk += "</row>"
+                if chunk.utf8.count > 262144 { try flush() }
             }
-            if chunk.utf8.count > 262144 { try flush() }
+            if pages > 0 { try finish() }
         }
         try Task.checkCancellation()
-        try finish()
-        if self == .full {
-            try Self.package(rec, pages: pages, dir: dir)
+        if self != .csv {
+            try Self.package(rec, detailed: self == .full, pages: pages, dir: dir)
         }
         try Task.checkCancellation()
         guard rename(output.path, url.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     }
 
-    private static func package(_ rec: SampleRecording, pages: Int, dir: URL) throws {
+    private static func package(_ rec: SampleRecording, detailed: Bool, pages: Int, dir: URL) throws {
         typealias X = SampleExcelExporter
-        typealias Cell = X.Cell
-        let target = threshold
-        let stats = FrameStatistics(rec, target: target)
-        try Task.checkCancellation()
-        var names = ["Metrics", "Quality"]
-        for page in 1...pages { names.append(page == 1 ? "@FrameInfo" : "@FrameInfo_\(page)") }
-        var types = X.contentTypes, book = X.workbook, rels = X.workbookRelationships
+        let report = try PerformanceWorkbook(rec, target: threshold)
+        var names = [PerformanceReport.samples]
+        if detailed { names.append("采集诊断") }
+        for i in 0..<pages {
+            names.append(PerformanceReport.frames + (i == 0 ? "" : "_\(i+1)"))
+        }
+        var types = X.contentTypes, rels = X.workbookRelationships
+        var book = X.workbook.replacingOccurrences(of: "name=\"all\"", with: "name=\"\(PerformanceReport.overview)\"")
         for (offset, name) in names.enumerated() {
             let id = offset + 2
             let sheet = "worksheets/sheet\(id).xml"
@@ -107,48 +118,45 @@ enum FrameExport: String, CaseIterable, Sendable {
         try put("_rels/.rels", X.rootRelationships)
         try put("xl/workbook.xml", book)
         try put("xl/_rels/workbook.xml.rels", rels)
-        try put("xl/styles.xml", X.styles)
+        try put("xl/styles.xml", ReportSheet.styles)
+        let folder = dir.appendingPathComponent("xl/worksheets")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try report.writeOverview(to: folder.appendingPathComponent("sheet1.xml"), detailed: detailed)
+        try report.writeSamples(to: folder.appendingPathComponent("sheet2.xml"), detailed: detailed)
+        if detailed { try put("xl/worksheets/sheet3.xml", try diagnostics(rec, stats: report.frames)) }
+        try Task.checkCancellation()
+        let zip = Process()
+        zip.currentDirectoryURL = dir
+        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip.arguments = ["-q","-X","-r","output.zip","[Content_Types].xml","_rels","xl"]
+        zip.environment = ["PATH": "/usr/bin:/bin"]
+        try zip.run()
+        zip.waitUntilExit()
+        if zip.terminationStatus != 0 { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private static func diagnostics(_ rec: SampleRecording, stats: FrameStatistics) throws -> String {
+        typealias X = SampleExcelExporter
+        typealias Cell = X.Cell
         func num(_ value: Double?) -> Cell? { X.numeric(value, digits: 6) }
-        var all = X.sheetRows(for: rec)
-        if stats.judged > 0 {
-            all[8][12] = num(Double(stats.jank) * 600 / stats.duration)
-            all[8][13] = num(Double(stats.big) * 600 / stats.duration)
-            all[8][14] = num(stats.stalled * 100 / stats.duration)
-        }
-        let events = Dictionary(grouping: stats.events, by: \.sample)
-        for (i,s) in rec.samples.enumerated() {
-            if let d = s.delivery {
-                var flags = [String]()
-                if case let .text(existing)? = all[i+12][5] { flags.append(existing) }
-                if d.recovered { flags.append(d.frameOnly ? "仅逐帧补录" : "设备数据补录") }
-                if d.disconnected || s.wirelessGap == true { flags.append("连接中断") }
-                if d.missing > 0 { flags.append("缓存缺包 ×\(d.missing)") }
-                if !flags.isEmpty { all[i+12][5] = .text(flags.joined(separator: " · ")) }
-            }
-            if stats.judgedSamples.contains(s.id) {
-                let group = events[s.id] ?? []
-                all[i+12][11] = .number(String(group.count))
-                all[i+12][12] = .number(String(group.filter(\.big).count))
-                if let ms = stats.batchDuration[s.id], ms > 0 {
-                    all[i+12][13] = num(group.reduce(0.0) { $0 + $1.ms } * 100 / ms)
-                }
-            }
-            all[i+12][46] = num(s.batteryCelsius)
-        }
-        try put("xl/worksheets/sheet1.xml", X.worksheet(all, widths: X.columnWidths, boldRows: [4,7,8,11,12,14+rec.samples.count]))
-        var metrics: [[Cell?]] = [[.text("XPin v1"), .text("Value")], [.text("达标阈值 FPS"), num(target)]]
-        for (name,value) in stats.summary + stats.transport.metrics { metrics.append([.text(name),num(value)]) }
-        try put("xl/worksheets/sheet2.xml", X.worksheet(metrics, widths: [30,22], boldRows: [1]))
-        var quality: [[Cell?]] = [["Metric","Valid","Total","Updates","Covered s","Coverage %","Max gap s","Status"].map { .text($0) }]
+        var quality: [[Cell?]] = [["采集指标","有效点","请求数","更新次数","覆盖时长 [s]","覆盖率 [%]","最长缺口 [s]","状态统计"].map { .text($0) }]
         for key in CaptureMetric.allCases {
             guard let q = stats.quality[key] else { continue }
             quality.append([.text(key.rawValue),.number(String(q.valid)),.number(String(q.total)),
                             q.unknown ? nil : .number(String(q.updates)),num(q.covered),num(q.percent),num(q.maxGap),
                             .text(q.reasons.keys.sorted().map { "\($0) \(q.reasons[$0] ?? 0)" }.joined(separator: " · "))])
         }
+        quality.append([])
+        let metricHeader = quality.count + 1
+        quality.append([.text("统计项"), .text("值")])
+        for (key, value) in stats.summary + stats.transport.metrics where value != nil {
+            quality.append([.text(key), num(value)])
+        }
+        quality.append([])
         let sampleHeader = quality.count + 1
-        quality.append(["sampleID","source","segment","breaks","lost","overlap","received epoch","power sequence","first end ns","last end ns","fpsRevision","clock","profile","通道","设备序号","请求耗时 ms","缓存跨度 s","补录","仅逐帧","丢包数","电池 UpdateTime","功耗状态"].map { .text($0) })
+        quality.append(["原始采样 ID","帧来源","帧分段","断点位置","丢失窗口","重叠帧","接收时刻 [Unix s]","功耗序号","首帧结束 [ns]","末帧结束 [ns]","帧版本","时钟","设备配置","通道","设备序号","请求耗时 [ms]","缓存跨度 [s]","补录","仅逐帧","丢包数","电池 UpdateTime","功耗状态"].map { .text($0) })
         for s in rec.samples {
+            try Task.checkCancellation()
             let b = s.batchInfo
             var row: [Cell?] = [.number(String(s.id)), .text(b?.source ?? "unknown"), .number(String(s.frameSegment)),
                             .text(b?.breaks.map(String.init).joined(separator: ",") ?? ""), b.map { .number(String($0.lost)) },
@@ -165,14 +173,7 @@ enum FrameExport: String, CaseIterable, Sendable {
             row.append(.text(s.power.detail))
             quality.append(row)
         }
-        try put("xl/worksheets/sheet3.xml", X.worksheet(quality, widths: [18,20,14,18,16,18,22,48,24,24,16,18,48,24,14,16,16,12,12,12,22,48], boldRows: [1,sampleHeader]))
-        let zip = Process()
-        zip.currentDirectoryURL = dir
-        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-        zip.arguments = ["-q","-X","-r","output.zip","[Content_Types].xml","_rels","xl"]
-        zip.environment = ["PATH": "/usr/bin:/bin"]
-        try zip.run()
-        zip.waitUntilExit()
-        if zip.terminationStatus != 0 { throw CocoaError(.fileWriteUnknown) }
+        return X.worksheet(quality, widths: [30,20,14,18,16,18,22,48,24,24,16,18,48,24,14,16,16,12,12,12,22,48],
+                           boldRows: [1, metricHeader, sampleHeader])
     }
 }

@@ -20,8 +20,11 @@ struct ConnectedDeviceRow: View {
 
     var body: some View {
         let device = monitor.device
-        let missing = center.missingLinks.contains(device)
-        let online = monitor.connection == .online && !missing && !center.checkingLinks.contains(device)
+        let issue = center.harmonyLinkIssue(for: monitor)
+        let usePassiveStatus = device.platform != .harmonyOS || !monitor.running
+        let missing = usePassiveStatus && center.missingLinks.contains(device)
+        let online = monitor.connection == .online && issue == nil && !missing &&
+            !(usePassiveStatus && center.checkingLinks.contains(device))
         let disconnecting = center.isDisconnecting(device)
         let canSwitch = online && device.transport == "USB"
         let unplug = online && selected && device.platform != .iPhone && device.isWireless &&
@@ -40,9 +43,17 @@ struct ConnectedDeviceRow: View {
                             Image(systemName: "chart.xyaxis.line").foregroundStyle(muted).help("有采集记录")
                         }
                         if missing { Text("离线") } else { DeviceLinkLabel(device) }
+                        if device.isWireless, online, !unplug, let id = center.automaticPeerID,
+                           ConnectionHistory.sidebarIdentity(device) == id {
+                            Image(systemName: "arrow.clockwise.circle.fill").foregroundStyle(accent)
+                                .help("启动时自动重连").accessibilityLabel("启动时自动重连")
+                        }
                         if disconnecting {
                             Spacer(minLength: 2)
                             DisconnectProgress()
+                        } else if let issue, !missing {
+                            Spacer(minLength: 2)
+                            Text(issue.label).foregroundStyle(warningColor).help(issue.message)
                         } else if !online && !missing {
                             Spacer(minLength: 2)
                             DeviceCheckIndicator()
@@ -52,7 +63,8 @@ struct ConnectedDeviceRow: View {
                     .frame(height: 24)
                     .minimumScaleFactor(0.9)
                     .padding(.trailing, showsBadge ? RowActions.inset :
-                             (!online && !disconnecting && device.disconnectsLocally ? RowActions.menu + RowActions.gap : 0))
+                             (!online && !disconnecting && (device.disconnectsLocally || monitor.connection == .online)
+                              ? RowActions.menu + RowActions.gap : 0))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -66,8 +78,8 @@ struct ConnectedDeviceRow: View {
                     if canSwitch {
                         wifiButton(device)
                     } else if unplug {
-                        Text("可拔线").connectionBadge()
-                            .help("已确认这台设备的 Wi-Fi 连接，可以拔掉 USB 数据线。")
+                        Text(device.platform == .harmonyOS ? "已切换" : "可拔线").connectionBadge()
+                            .help("当前使用 Wi-Fi，连接稳定后可拔掉 USB 数据线。")
                     }
                     DisconnectButton(center: center, device: device)
                 }
@@ -79,11 +91,12 @@ struct ConnectedDeviceRow: View {
 
     private func wifiButton(_ device: TestDevice) -> some View {
         let connected = center.devices.contains { $0.isWireless && $0.samePhone(as: device) }
-        let title = connected ? "切换至 Wi-Fi" : "一键无线连接"
+        let known = center.wirelessHistory(for: device) != nil
+        let title = connected ? "切换至 Wi-Fi" : known ? "无线重连" : "一键无线连接"
         let detail = connected ? "使用已连接的 Wi-Fi" : device.platform == .iPhone ?
             "请在访达中启用通过 Wi-Fi 显示此 iPhone。" : device.platform == .android ?
             "先尝试已有无线端口，需要重启手机调试服务时会请你确认。" :
-            "手机与 Mac 需连接同一 Wi-Fi。必要时会开启手机的 5555 端口，调试服务将短暂重连。"
+            "手机与 Mac 需连接同一 Wi-Fi。先使用手机已有的调试端口，无需手动设置。"
         return Button {
             switchWireless(device)
         } label: {
@@ -92,8 +105,8 @@ struct ConnectedDeviceRow: View {
                     ProgressView().controlSize(.small)
                 } else {
                     HStack(spacing: 3) {
-                        Image(systemName: "wifi")
-                        Text(connected ? "切换" : "转无线")
+                        if connected || !known { Image(systemName: "wifi") }
+                        Text(connected ? "切换" : known ? "无线重连" : "转无线")
                     }
                 }
             }
@@ -145,8 +158,8 @@ struct DisconnectButton: View {
     var body: some View {
         Button { presented = true } label: {
             LinkMenuIcon(presented: presented)
-                .accessibilityLabel("断开 \(center.displayLabel(for: device)) 的连接")
-                .help("断开 \(center.displayLabel(for: device)) 的连接")
+                .accessibilityLabel("管理连接 · \(center.displayLabel(for: device))")
+                .help("管理连接与断开设备")
         }
         .buttonStyle(.plain)
         .disabled(center.wirelessBusy || center.refreshing)
@@ -154,6 +167,30 @@ struct DisconnectButton: View {
             DisconnectPanel(center: center, device: device)
         }
         .onChange(of: device) { _ in presented = false }
+    }
+}
+
+struct AutomaticReconnectToggle: View {
+    @ObservedObject var center: DeviceCenter
+    let peer: WirelessPeer
+
+    var body: some View {
+        let enabled = center.automaticPeerID == peer.id
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("启动时自动重连", isOn: Binding(
+                get: { center.automaticPeerID == peer.id },
+                set: { center.setAutomaticReconnect($0, for: peer) }
+            ))
+            .toggleStyle(.switch).controlSize(.small)
+            .disabled(center.wirelessBusy || center.refreshing)
+            .help("启动时只尝试连接这一台手机，不会自动开始采集。手动断开后暂停。")
+            if enabled && peer.paused {
+                Text("已暂停，手动连回后恢复。").font(.callout).foregroundStyle(muted)
+            } else if !enabled, let other = center.remembered.first(where: { $0.id == center.automaticPeerID }) {
+                Text("开启后将替换「\(other.cardName(among: center.remembered))」。")
+                    .font(.callout).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -182,19 +219,23 @@ struct DisconnectPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(lock == nil ? "断开连接" : "采集中，无法断开", systemImage: lock == nil ? "link" : "lock.fill")
+            Label(lock == nil ? "管理连接" : "采集中，无法断开", systemImage: lock == nil ? "link" : "lock.fill")
                 .font(.headline)
             VStack(alignment: .leading, spacing: 4) {
                 Text(center.displayName(for: device)).font(.system(size: 14, weight: .semibold))
                 Text("\(device.platform.rawValue) · \(device.transport ?? "USB")").font(.caption).foregroundStyle(muted)
             }
             .fixedSize(horizontal: false, vertical: true)
+            if let peer = center.wirelessHistory(for: device) {
+                AutomaticReconnectToggle(center: center, peer: peer)
+                Divider()
+            }
             Text(lock ?? detail)
                 .font(.system(size: 12)).foregroundStyle(lock == nil ? muted : warningColor)
                 .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
             HStack(spacing: 8) {
                 Spacer()
-                Button(lock == nil ? "取消" : "知道了") { dismiss() }
+                Button(lock == nil ? "完成" : "知道了") { dismiss() }
                     .buttonStyle(MonitorButtonStyle()).keyboardShortcut(.cancelAction)
                 if lock == nil {
                     Button("断开") {

@@ -1,4 +1,5 @@
 import Foundation
+import XPinCore
 
 struct RecordingMetadata: Sendable, Codable {
     var platform = ""
@@ -10,6 +11,8 @@ struct RecordingMetadata: Sendable, Codable {
     var bundleID = ""
     var startedAt = Date()
     var referenceDevice: String?
+    var thermalRegionNames: [String]?
+    var thermalDeviceName: String?
 }
 
 struct SampleRecording: Sendable {
@@ -25,6 +28,26 @@ struct SampleRecording: Sendable {
     var dualCell = false
     var removedCount = 0
     var originals: [Sample] = []
+    var thermalRegionNames: [String]?
+    var thermalRecord: ThermalRecord?
+
+    var temperatureColumns: [String] {
+        (thermalRegionNames ?? thermalRecord?.regionNames ?? []).map { "温枪 · \($0) 最高温[℃]" }
+    }
+
+    // Before per-second peaks were checkpointed with the phone, the original
+    // region table was the only source. Join it by original ID across edits.
+    func legacyPeaks() throws -> [Int: [Double]] {
+        guard thermalRegionNames == nil, let thermalRecord else { return [:] }
+        let raw = originals.isEmpty ? samples : originals
+        guard let first = raw.first else { return [:] }
+        let anchor = (first.capturedAt ?? startedAt).addingTimeInterval(-first.seconds)
+        let ends = raw.map { $0.capturedAt ?? anchor.addingTimeInterval($0.seconds) }
+        let peaks = try thermalRecord.peakTemperatures(at: ends)
+        var byID: [Int: [Double]] = [:]
+        for (sample, values) in zip(raw, peaks) { byID[sample.id] = values }
+        return byID
+    }
 }
 
 extension Array where Element == Sample {
@@ -109,17 +132,45 @@ enum SampleExcelExporter {
         case power(String)
     }
 
-    static func suggestedFilename(for recording: SampleRecording) -> String {
+    static func suggestedFilename(for recording: SampleRecording, format: FrameExport = .report) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|")
-        var label = recording.application.trimmingCharacters(in: .whitespacesAndNewlines)
-            .components(separatedBy: forbidden).joined(separator: "-")
-        if label.isEmpty { label = recording.bundleID }
-        if label.isEmpty { label = "记录" }
-        let platform = recording.platform.isEmpty ? "XPinPerfTest" : recording.platform
-        return "XPinPerfTest-\(platform)-\(label)-\(formatter.string(from: recording.startedAt)).xlsx"
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+        func component(_ value: String) -> String? {
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                .components(separatedBy: forbidden).filter { !$0.isEmpty }.joined(separator: "-")
+            return text.isEmpty ? nil : text
+        }
+
+        let platform = component(recording.platform)
+        func deviceField(_ value: String) -> String? {
+            guard let text = component(value), text != platform, text.lowercased() != "unknown" else { return nil }
+            return text
+        }
+
+        var parts: [String] = []
+        if let platform { parts.append(platform) }
+        if format != .csv {
+            let code = deviceField(recording.deviceModel)
+            if platform == DevicePlatform.iPhone.rawValue, let code {
+                // Resolve the recorded product type using the sidebar's Apple model catalog.
+                let apple = TestDevice(id: "", state: "offline", model: code, platform: .iPhone)
+                if let name = deviceField(apple.modelName) { parts.append(name) }
+            } else if let name = deviceField(recording.device) ?? code {
+                parts.append(name)
+            }
+            if let system = deviceField(recording.osVersion) { parts.append(system) }
+        }
+        parts.append(component(recording.application) ?? component(recording.bundleID) ?? "记录")
+        let suffix = "\(formatter.string(from: recording.startedAt)).\(format.fileExtension)"
+        var filename: String { "XPinPerfTest-\(parts.joined(separator: "-"))-\(suffix)" }
+        // Long vendor build strings can push a filename past 255 bytes. Keep the timestamp intact.
+        var excess = filename.utf8.count - 255
+        while excess > 0, let i = parts.indices.max(by: { parts[$0].utf8.count < parts[$1].utf8.count }) {
+            excess -= parts[i].removeLast().utf8.count
+        }
+        return filename
     }
 
     static func workbookData(for recording: SampleRecording) throws -> Data {
@@ -131,8 +182,8 @@ enum SampleExcelExporter {
             ("xl/workbook.xml", Data(workbook.utf8)),
             ("xl/_rels/workbook.xml.rels", Data(workbookRelationships.utf8)),
             ("xl/styles.xml", Data(styles.utf8)),
-            ("xl/worksheets/sheet1.xml", Data(worksheet(sheetRows(for: recording),
-                                                          widths: columnWidths,
+            ("xl/worksheets/sheet1.xml", Data(worksheet(try sheetRows(for: recording),
+                                                          widths: columnWidths(for: recording),
                                                           boldRows: [4, 7, 8, 11, 12, summaryRow]).utf8)),
         ]
         return ZipArchive.make(entries)
@@ -170,14 +221,18 @@ enum SampleExcelExporter {
         "FPower[mW]", "ScreenShot", "Current1[mA]", "Power1[mW]", "Voltage1[mV]",
     ]
 
-    static let columnWidths: [Double] =
+    private static let baseWidths: [Double] =
         [6, 9, 15, 10, 8, 8, 8, 8, 10, 8, 8, 8, 8, 8, 9, 9, 9, 12, 12, 9, 9]
         + Array(repeating: 14, count: 8)
         + Array(repeating: 12, count: 8)
         + Array(repeating: 16, count: 8)
         + [9, 9, 9, 9, 10, 9, 10, 9, 10, 10, 10]
 
-    static func sheetRows(for recording: SampleRecording) -> [[Cell?]] {
+    static func columnWidths(for recording: SampleRecording) -> [Double] {
+        baseWidths + recording.temperatureColumns.map { min(72, max(24, Double($0.count * 2 + 2))) }
+    }
+
+    static func sheetRows(for recording: SampleRecording) throws -> [[Cell?]] {
         let summary = RecordingSummary(samples: recording.samples)
         let fpsValues = recording.samples.compactMap { $0.fps.value }.filter(\.isFinite)
         func percent(_ predicate: (Double) -> Bool) -> Double? {
@@ -228,7 +283,13 @@ enum SampleExcelExporter {
         rows.append(statRow)
         rows.append([])
         rows.append([.text("Data_v4")])
-        rows.append(dataHeaders.map { .text($0) })
+        // Append the same suffix to both Excel formats, including the summary.
+        // Existing PerfDog-compatible fields retain their original indices.
+        let temperatures = recording.temperatureColumns
+        let headers = dataHeaders + temperatures
+        let restored = try recording.legacyPeaks()
+        var maxima = [Double?](repeating: nil, count: temperatures.count)
+        rows.append(headers.map { .text($0) })
 
         let epochStart = recording.startedAt.timeIntervalSince1970
         for (index, sample) in recording.samples.enumerated() {
@@ -250,17 +311,24 @@ enum SampleExcelExporter {
             row[8] = numeric(sample.lowFPS.value, digits: 3)
             row[16] = numeric(sample.cpu.value, digits: 2)
             row[49] = power(sample.power.value)
+            let peaks = sample.thermalPeaks ?? restored[sample.id]
+            for column in temperatures.indices {
+                guard let peaks, peaks.count == temperatures.count, peaks[column].isFinite else {
+                    row.append(nil)
+                    continue
+                }
+                let high = peaks[column]
+                row.append(numeric(high, digits: 2))
+                maxima[column] = max(maxima[column] ?? high, high)
+            }
             rows.append(row)
         }
         rows.append([])
-        var summaryHeaderRow = Array<Cell?>(repeating: nil, count: dataHeaders.count)
+        var summaryHeaderRow: [Cell?] = headers.map { .text($0) }
         summaryHeaderRow[0] = .text("Summary")
-        for (index, header) in dataHeaders.enumerated() where index > 0 {
-            summaryHeaderRow[index] = .text(header)
-        }
         rows.append(summaryHeaderRow)
 
-        var avgRow = Array<Cell?>(repeating: nil, count: dataHeaders.count)
+        var avgRow = Array<Cell?>(repeating: nil, count: headers.count)
         avgRow[0] = .text("Avg")
         avgRow[6] = numeric(summary.averageFPS, digits: 3)
         avgRow[16] = numeric(summary.averageCPU, digits: 2)
@@ -272,6 +340,7 @@ enum SampleExcelExporter {
         maxRow[6] = numeric(summary.maxFPS, digits: 3)
         maxRow[16] = numeric(summary.maxCPU, digits: 2)
         maxRow[49] = power(summary.maxPower)
+        maxRow += maxima.map { numeric($0, digits: 2) }
         rows.append(maxRow)
         return rows
     }

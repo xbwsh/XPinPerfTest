@@ -43,33 +43,13 @@ extension Monitor {
 
 extension SampleRecording {
     nonisolated func analysisRun(displayName: String) async throws -> AnalysisRun {
-        var fps = AnalysisTrace(.fps), low = AnalysisTrace(.low), power = AnalysisTrace(.power)
-        var totalCPU = AnalysisTrace(.cpu), temp = AnalysisTrace(.temperature)
+        var traces = PerformanceReport.metrics.map(AnalysisTrace.init)
         var frames: [AnalysisFrame] = []
-        var previous: Sample?
-        var lastPower: Int?
-        var cadence = PowerCadence()
-        for (i, sample) in samples.enumerated() {
-            if i % 256 == 0 { try Task.checkCancellation() }
-            let t = sample.seconds
-            let gap = sample.wirelessGap == true
-            let split = sample.followsCut || gap || sample.delivery?.disconnected == true || (sample.delivery?.missing ?? 0) > 0
-            let layerBreak = previous.map { !sample.sameFrameSegment(as: $0) || sample.fps.layer != $0.fps.layer } ?? false
-            fps.append(gap ? nil : sample.fps.value, at: t, split: split || layerBreak)
-            low.append(gap ? nil : sample.lowFPS.value, at: t, split: split || layerBreak)
-            totalCPU.append(gap || sample.cpuRequested == false ? nil : sample.cpu.value, at: t, split: split)
-            temp.append(gap || sample.temperatureRequested == false ? nil : sample.batteryCelsius, at: t, split: split)
-            let before = cadence.valid
-            cadence.add(sample)
-            if cadence.valid > before {
-                let verified = lastPower.map { samples.continuousDischarge(from: $0, through: i) } ?? false
-                let stamped = sample.powerUpdatedAt != nil || lastPower.flatMap { samples[$0].powerUpdatedAt } != nil
-                // Already scaled by RecordingTimeline, exactly as displayed and exported.
-                power.append(sample.power.value, at: t, split: split || (stamped && !verified),
-                             verifiedRefresh: verified && lastPower.map { t - samples[$0].seconds > 1.5 } == true)
-                lastPower = i
-            } else { power.breakLine() }
-            previous = sample
+        try forEachPoint { point in
+            for index in traces.indices {
+                let value = point[traces[index].metric]
+                PerformanceReport.append(value, to: &traces[index], at: point.sample.seconds, marks: point.marks)
+            }
         }
         walk { event in
             frames.append(AnalysisFrame(time: event.sampleTime, milliseconds: event.ms, segment: event.segment))
@@ -82,7 +62,7 @@ extension SampleRecording {
         let detail = [platform, application.isEmpty ? bundleID : application, appVersion,
                       startedAt.formatted(date: .numeric, time: .standard)].filter { !$0.isEmpty }.joined(separator: " · ")
         return try AnalysisRun(kind: .performance, title: displayName.isEmpty ? device : displayName, detail: detail,
-                               duration: samples.recordingDuration, traces: [fps, low, power, totalCPU, temp],
+                               duration: samples.recordingDuration, traces: traces,
                                frames: frames, reportedLow: removedCount == 0 ? samples.cumulativeLow?.value : nil, notes: notes)
     }
 }

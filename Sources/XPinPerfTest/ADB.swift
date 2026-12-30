@@ -265,6 +265,9 @@ struct ADB: Sendable, AndroidLink {
             await identityCache.prune(to: Set(result.filter { $0.state == "device" }.map(IdentityCache.Key.init)))
         }
         let indices = result.indices.filter { result[$0].state == "device" && (inspect?.contains(result[$0].id) ?? true) }
+        // Full discovery must read the phone again even if a private ADB
+        // daemon still lists a dead Wi-Fi transport. Keep targeted polling cheap.
+        let recheckWireless = verifyWireless || inspect == nil
         for start in stride(from: 0, to: indices.count, by: 4) {
             try Task.checkCancellation()
             await withTaskGroup(of: (Int, DeviceIdentity).self) { group in
@@ -274,7 +277,7 @@ struct ADB: Sendable, AndroidLink {
                         // Only an owned Wi-Fi daemon has a stable session UUID.
                         // A protocol number cannot distinguish consecutive public daemons.
                         let cacheable = !device.isWireless || device.adbSessionID != nil
-                        if cacheable, !(verifyWireless && device.isWireless), let cached = await identityCache.get(device) {
+                        if cacheable, !(recheckWireless && device.isWireless), let cached = await identityCache.get(device) {
                             return (index, cached)
                         }
                         let identity = await pinned(to: device).lookupIdentity(device: device.id)
@@ -397,9 +400,10 @@ struct ADB: Sendable, AndroidLink {
     func advertisedServices() async -> String {
         guard let sharedCheck else { return (try? await run(["mdns", "services"], timeout: 3)) ?? "" }
         if let host = try? await sharedCheck.direct(executable),
-           let services = try? await host.mdnsServices(), !services.isEmpty { return services }
-        // Older daemons do not browse Android's TLS services. Resolve them on
-        // macOS, without starting another shared daemon or claiming any USB link.
+           let services = try? await host.mdnsServices(),
+           services.contains("_adb-tls-connect._tcp") || services.contains("_adb._tcp") { return services }
+        // A daemon may return just a header. Resolve on macOS without starting
+        // another shared daemon or claiming any USB link.
         return await AndroidBonjour.services()
     }
 

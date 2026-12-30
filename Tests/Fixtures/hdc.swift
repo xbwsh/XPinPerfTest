@@ -51,6 +51,7 @@ if args == ["list", "targets", "-v"] {
     print("Remove OK")
 } else if args == ["tconn", wifi] {
     if flag("auth-failed") { fail("[Fail]Connect failed: Auth failed") }
+    if flag("late-listener") { touch("hidden-listener") }
     if flag("needs-port") && !flag("listening") { fail("[Fail]Connect failed") }
     if flag("retry-once") && !flag("retried") {
         touch("retried")
@@ -92,6 +93,8 @@ if args == ["list", "targets", "-v"] {
     }
     var id = String(repeating: key == wifi && flag("replacement") ? "d" : "a", count: 64)
     if flag("unidentified") || (flag("unidentified-wifi") && key == wifi) { id = "" }
+    if flag("different-usb") && key == "serial2" { id = String(repeating: "e", count: 64) }
+    if flag("stalled-wifi") && key == wifi { Thread.sleep(forTimeInterval: 7) }
     let primary = command.hasPrefix("aa dump -a")
     let fallback = command.hasPrefix("hidumper -s AbilityManagerService")
     func appIdentity() {
@@ -133,9 +136,15 @@ if args == ["list", "targets", "-v"] {
         print("udid of current device is :\n" + id)
         print("wlan0     Link encap:Ethernet")
         if flag("reported-port") { print("XPIN_HDC_PORT=38457") }
+        if flag("hidden-listener") && command.contains("grep LISTEN") {
+            print("XPIN_HDC_PORT=Get parameter \"persist.hdc.port\" fail! errNum is:1002!")
+            print("tcp  0  0 0.0.0.0:5555  0.0.0.0:*  LISTEN  -")
+            print("tcp  0  0 0.0.0.0:12345 0.0.0.0:*  LISTEN  -")
+        }
         if !flag("no-ip") { print("          inet addr:192.0.2.4  Bcast:192.0.2.255  Mask:255.255.255.0") }
     } else if command == "bm get -u" {
         if key != "serial2" && flag("warming") && !flag("warm") { touch("warm"); exit(0) }
+        if key == wifi && flag("silent-after-handshake") { touch("unidentified-wifi") }
         print("udid of current device is :\n" + id)
     } else if command.hasPrefix("bm dump -a -l") {
         if flag("legacy") { fail("[Fail] unsupported option -l") }
